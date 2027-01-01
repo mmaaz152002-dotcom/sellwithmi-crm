@@ -106,7 +106,7 @@ Contact/Company → Deal (sales Kanban, product line items with prices)
 
 - `backend/app/` — FastAPI app: `main.py`, `config.py`, `db.py`, `models.py`,
   `permissions.py`, `security.py`, `schemas.py`, `deps.py`, `audit.py`,
-  `routers/auth.py`, `routers/admin_logs.py` (+ `system_log_service.py` capture/redaction/retention),
+  `mcp_registry.py`/`mcp_service.py`/`mcp_tools_read.py`/`mcp_tools_write.py`/`mcp_tools_email.py`/`mcp_tools_automations.py`/`mcp_tools_finance_projects.py`/`mcp_tools_admin.py`/`chat_service.py` (MCP + chatbot, one registry), `routers/mcp.py`, `routers/auth.py`, `routers/admin_logs.py` (+ `system_log_service.py` capture/redaction/retention),
   `routers/businesses.py`, `routers/contacts.py`, `routers/deals.py`,
   `routers/finance.py` (+ `finance_ledger.py` ledger/categories/analytics aggregates, `finance_import.py` CSV/XLSX parser), `routers/analytics.py`, `routers/email.py`, `routers/email_connections.py` (+ `email_connections_service.py`), `routers/inbox.py`, `routers/automations.py`, `routers/projects.py`, `email_service.py`, `inbox_service.py`, `automation_service.py`, `project_service.py` (templates/tasks/recurring/overdue scan), `bootstrap.py` (manual), `reset_fresh.py` (manual wipe), `worker.py` (email queue + replies + mailbox sync + automations + overdue tasks)
 - `backend/alembic/` migrations; `backend/tests/` pytest suite
@@ -123,6 +123,250 @@ Contact/Company → Deal (sales Kanban, product line items with prices)
 - `AGENTS.md`, `BACKEND.md`, `FRONTEND.md` — instruction files (repo root)
 
 ## Current status
+
+- MCP P6 admin/system tools (2027-01-02, backend only, not pushed,
+  no migration, no frontend): 13 tools in
+  `backend/app/mcp_tools_admin.py` (12 catalog + `crm_mcp_settings`
+  meta added to catalog; registry total 118, catalog 118 - full
+  catalog shipped, P7 resources/prompts remain). ALL P6 tools incl.
+  reads admin-only tier+floor, default OFF (group enable alone never
+  exposes; explicit tool enable; API keys rejected AND unlisted,
+  non-admin users likewise via can_satisfy_tier; proof tools keep
+  auto/default-off). Businesses get/create/update, users list/
+  invite/role/remove (last-owner/self/non-owner-owner guards, invite
+  token email-only), email status/health/DNS/test (never
+  credentials/usernames), LLM global+business get/update (key never
+  shown/settable), API keys list/create/rotate/revoke + webhooks
+  list/create/update/delete/rotate (new secret shown exactly once;
+  stripped from preview/audit/usage/idempotency replay/chat history+
+  LLM, chatbot direct response only; scopes capped by caller role),
+  jobs (exact DB counts, worker unknown_no_heartbeat), audit/admin-
+  logs search + clear (scoped to admin businesses + global rows),
+  MCP meta get/set master/channel/tool/group (floors enforced).
+  Latent chatbot bug fixed: PendingConfirmation.args collided with
+  BaseException.args (approve with args was broken); now tool_args.
+  Tests: `backend/tests/test_mcp_p6.py` (12); P0-P5 count/write/
+  listing assertions updated to 118/61. Docs: docs/MCP.md
+  status/1.2/3.9-3.10/6/7/8, docs/MCP-PROMPTS.md P6 built (13),
+  BACKEND.md MCP P6 section. Full backend pytest: 314 passed.
+  Next: P7 resources/prompts/hardening (not started); parent pushes.
+
+- MCP P5 finance/projects tools (2027-01-02, backend only, not
+  pushed, no migration, no frontend): 14 write tools in
+  `backend/app/mcp_tools_finance_projects.py` (thin adapter over
+  finance/projects router helpers + project_service; imported by
+  `mcp_registry.py`), registry total 105, catalog 117 (P5 added
+  `crm_manage_invoice` + `crm_import_ledger` to the catalog;
+  `crm_finance_categories` write side dual-mode). Finance 8
+  (ledger create/update/delete/bulk-atomic/import-execute,
+  subscription create/update/pause/resume/cancel/change-plan with
+  exact MRR preview, invoice create/update/send-mark-sent-only/
+  mark-paid-records-payment/void, record payment) all confirm floor
+  + required idempotency (replay/external_id never double-counts),
+  strict integer minor units (floats rejected), automatic payments
+  annotation-only/undeletable. Projects 6 auto except booking
+  confirm (project blank/template/from-deal, update, task
+  create/update-complete-move-assign-comment-checklist-delete,
+  log time manual + one-running-timer, booking page slug-unique).
+  Calendar event = task with start_at/due_at (no calendar entity).
+  Project/time money needs finance.view to set, stripped without.
+  Tests: `backend/tests/test_mcp_p5.py` (17); P0-P4 count
+  assertions updated to 105. Docs: docs/MCP.md status/1.2/3.7-3.8/
+  7.2/8, docs/MCP-PROMPTS.md P5 built (14 tools), BACKEND.md MCP P5
+  section. Full backend pytest: 302 passed. Next: P6 admin/system
+  (not started); parent pushes.
+
+- MCP P4 automations tools (2027-01-02, backend only, not pushed, no
+  migration, no frontend): 10 write tools in
+  `backend/app/mcp_tools_automations.py` (thin adapter over
+  automation_service validation/engine + routers.automations
+  serialize; imported by `mcp_registry.py`), registry total 91,
+  catalog 115. Tools: create-from-description (confirm, server-side
+  OpenRouter `automation` task, validated DRAFT only, never
+  auto-publishes, not_configured honest, structurally invalid AI
+  graph saves nothing), create (auto, draft-only), update (auto,
+  partial/full graph, pause-first live edits), edit nodes (auto,
+  add/remove/replace/duplicate/move by step path incl. branch/wait
+  columns, config merge with null-clear incl.
+  sending_account_id/subject_override), edit conditions (auto, entry
+  rows/groups + branch/goal node conditions), publish (confirm,
+  structured node-pinned validation errors block, exact audience
+  reach + optional sample simulate in preview), pause/resume
+  (confirm, resume re-validates, waiting enrollments held), enroll
+  (confirm + send rate + required idempotency, active-only, exact
+  eligible/skipped-conditions/skipped-reentry counts), clone
+  template/existing (confirm, draft), delete (confirm, soft).
+  Validate/simulate/runs/stats are the P1 reads (not duplicated).
+  Canvas steps JSON round-trips losslessly (branch/wait-for-event/
+  goal/send_custom_email). Tests: `backend/tests/test_mcp_p4.py`
+  (12: catalog, listing/disabled, structured graph + invalid/publish
+  blocked, NL fake-AI draft + validate/simulate, NL not-configured/
+  invalid AI, update/node/condition edits, publish/pause/enroll
+  flow, pause holds waiting, clone/delete, permission/scope/
+  isolation, chatbot confirm pause, audit redaction); P0-P3 count
+  assertions updated to 91. Docs: docs/MCP.md status/1.2/3.6 (15
+  tools)/8 + Q2 resolved, docs/MCP-PROMPTS.md P4 built (10 tools),
+  BACKEND.md MCP P4 section. Full backend pytest: 285 passed.
+  Next: P6 admin/system (not
+  started); parent pushes.
+
+- Automation builder UI deep review + fix (2027-01-02, not pushed, no
+  migration): node-config panel is drag-resizable (left-edge handle,
+  320-1180px + viewport cap, keyboard arrows/Home, double-click reset),
+  normal (400px default) and email-editor (860px default) widths
+  remembered per user in localStorage (lib/automationPanel.ts, node
+  tests), full-screen expand toggle for email steps (Esc exits), phones
+  get a bottom sheet. EmailBlockEditor layout is container-query based
+  (settings column only >=760px container) so it works in the panel,
+  campaigns, sequences and templates alike. Every step/trigger config
+  reviewed vs automation_service: trigger labels/descriptions + product/
+  campaign/sequence filters, all condition fields with grouped pickers
+  (owner/company/pipeline by name, multi-select "is one of", custom
+  dropdown/checkbox), wait days/hours/minutes + timezone-correct until,
+  send-email explicit Template/Custom mode + sender picker (campaign
+  identities, default fallback) + subject override, create-deal owner,
+  move/won stage matched by name in the deal pipeline (lost stages
+  hidden for move), mark-lost competitor, custom-field
+  dropdown/multi/date/url, sequence inactive warning, webhook payload
+  preview + secret generator, AI action explanations, searchable insert
+  palette with descriptions, move up/down bounds, groups-only entry
+  gate node, Automations page human process results + searchable
+  test/enroll contact picker. Backend: chosen template is authoritative
+  (stale custom subject/body in config never overrides it;
+  subject_override only), publish validation adds sender/owner/AI/
+  notify/score/task bounds. Tests: frontend build + node tests (31,
+  incl. 4 panel), backend automation suites 23 passed (incl. 2 new
+  test_automation_ui_review). MCP P4 exposes sending_account_id/subject_override (below). Next: parent
+  pushes; Gerald click-through (drag panel, custom email full screen).
+
+- MCP P3 email/inbox/campaigns/sequences tools (2027-01-01, backend
+  only, not pushed, no migration, no frontend): 16 tools registered
+  in `backend/app/mcp_tools_email.py` (thin adapter over email/inbox
+  router helpers + campaign_service/email_service/ai_service;
+  imported by `mcp_registry.py`), registry total 81. Email 9
+  (create campaign draft/update incl. duplicate/archive + launched
+  pace edit, preview campaign rendered+checks+audience, send test
+  ≤5, launch, pause/resume/cancel, upsert sequence, enroll/stop,
+  upsert template), inbox 7 (summarize ai.use+inbox.view, draft reply
+  AI/template/manual never sends, send reply reply/forward/compose,
+  triage assign/labels/snooze/note, classify manual/AI,
+  conversation-to-deal confirm + duplicate check, suppress/
+  unsuppress). Design JSON object-or-string server-recompiled;
+  audience/pace previews exact (suppressed/unsubscribed/already-sent
+  breakdown, campaign pace AND account cap lower wins, finish
+  estimate); send/launch/enroll/reply confirm floor + send rate
+  5/min + required idempotency key (server generates+echoes when
+  omitted, replay no duplicate mail); suppression rechecked at
+  preview and execution, system identity blocked, thread content
+  untrusted (injection sends nothing), chatbot shares registry with
+  confirm pause. Tests: `backend/tests/test_mcp_p3.py` (16: catalog,
+  listing/disabled, template design/privacy, draft→preview→update/
+  duplicate, test-send confirm/idempotent/suppression, paced launch/
+  pause/resume/cancel, disabled-after-preview + system identity,
+  sequence enroll/stop, draft never sends + AI/not-configured, send
+  reply guardrails, triage/classify/summarize, conversation-to-deal,
+  suppress excludes, permission/scope/isolation, chatbot, send rate
+  limit + audit redaction); P0/P1/P2 count assertions updated to 81.
+  Docs: docs/MCP.md status/§1.2/§3 notes/§8, docs/MCP-PROMPTS.md P3
+  built, BACKEND.md MCP P3 section. Full backend pytest: 271
+  passed. Next: P6 admin/system (not started); parent pushes.
+- MCP P2 contacts/deals write tools (2027-01-01, backend only, not
+  pushed, migration 0023, no frontend): 20 write tools registered in
+  `backend/app/mcp_tools_write.py` (thin adapter over contacts/deals/
+  public-API router logic; imported by `mcp_registry.py`), registry
+  total 65. Contacts 11 (create find-or-create/update/delete-soft
+  confirm/bulk-upsert ≤500 confirm/bulk-actions tag-list-lifecycle-
+  owner-delete confirm/manage tags/manage lists/manage segments/
+  upsert company/add note/merge confirm), deals 9 (create/update/
+  move-open-stages/won confirm/lost+exit-reason confirm/delete
+  confirm/manage pipelines+stages confirm/line items/upsert product
+  confirm — product pulled forward from P5; catalog now 113 tools).
+  `crm_exit_reasons` is dual-mode (list read deals.view auto;
+  create/update/delete write pipelines.manage confirm floor, mode
+  checked per call). Writes act on exactly one business ("all"
+  rejected), cross-business refs fail not_found/validation, secondary
+  permissions rechecked (bulk delete needs contacts.delete role+scope).
+  Confirm/dry-run previews are handler-computed exact counts inside a
+  rolled-back savepoint (zero side effects, invalid payloads fail
+  before a token is issued); chatbot pending_confirmation carries the
+  same preview. Write idempotency_key replays stored responses
+  (`mcp_idempotency_records`, migration 0023; payload mismatch 409);
+  bulk tools rate-limited 2/min. Won sets subscription/project
+  pending_setup only (records stay explicit finance/project steps).
+  Tests: `backend/tests/test_mcp_p2.py` (12: catalog, listing by role,
+  disabled hidden+rejected, CRUD/find-or-create/idempotency/dry-run,
+  tags/lists/segments, bulk upsert+actions, delete/merge, deal
+  lifecycle/won/lost/delete/product snapshot, pipelines/exit reasons,
+  permission/scope/isolation, chatbot offered+confirm pause, bulk
+  rate limit + audit redaction); P0/P1 count assertions updated to 65.
+  Full backend pytest: 255 passed. Migration 0023 up/down/up on
+  SQLite. Docs: docs/MCP.md
+  status/§1.2/§3 notes+rows/§8, docs/MCP-PROMPTS.md P2 built, BACKEND.md
+  MCP P2 section. Next: P3 email/inbox writes (not started); parent
+  pushes.
+- MCP P1 read-only tools (2027-01-01, backend only, not pushed, no
+  migration, no frontend): 43 tools registered in
+  `backend/app/mcp_tools_read.py` (thin adapter over existing
+  router/service functions; imported by `mcp_registry.py`), registry
+  total 45 with the 2 P0 proof tools, zero write tools. Groups:
+  reporting 11 (dashboard/funnel/lost-reasons/revenue/finance-analytics/
+  email-performance/automation-stats/forecast/activity-digest/
+  stuck-deals/daily-briefing), contacts 6, deals 5, email 4, inbox 2,
+  automations 5 (incl. validate + simulate), finance 5 (incl. ledger
+  import preview), projects 5. All read tier auto, default enabled;
+  master switch still defaults OFF. `business_id` = one id or "all"
+  (JWT only, API keys bound); cursor pagination limit default 50/max
+  200; cross-business id = not_found; secondary domains rechecked by
+  role + API-key scope (finance redacts without finance.view in
+  dashboard/contact/conversation/projects; digest/calendar filtered;
+  mailbox + private-template ownership enforced); minimal PII (bodies/
+  notes/address/VAT/billing/external ids stripped, conversation text
+  truncated + untrusted_content). Simulate = dry-run in savepoint,
+  rolled back; import preview parse/dedupe only; read tools never
+  lazy-seed; AI briefing/lost-summary return not_configured + DB facts,
+  never invented text. `mcp_service` passes scopes + actor user id in
+  ToolContext and maps HTTPException to MCP error codes. Tests:
+  `backend/tests/test_mcp_p1.py` (15: catalog, listing/master-off,
+  disabled hidden+rejected, permission/scope denial, isolation,
+  representative outputs per group, simulate/import zero side effects,
+  pagination, chatbot tools_offered); foundation assertions updated to
+  45 tools. Full backend pytest: 243 passed. Docs: docs/MCP.md
+  status/§1.2/§3 notes/§8, docs/MCP-PROMPTS.md P1 built. Next: P2
+  contacts/deals writes (not started); parent pushes.
+- MCP P0 backend + chatbot backend (2027-01-01, not pushed, frontend
+  separate): one registry (`backend/app/mcp_registry.py`: name/group/
+  read-write/scope/tier+floor/default-enabled/schema/handler) powers
+  external MCP (`POST /mcp` Streamable HTTP JSON-RPC initialize/
+  tools/list/tools/call/ping, stateless, Mcp-Session-Id issued) AND the
+  in-CRM chatbot (`POST /api/v1/businesses/{id}/chat` ai.use +
+  `/chat/confirm` + GET conversations/messages; OpenRouter tool-calling
+  loop on copilot task config, max 5 iterations, confirm/admin-only
+  tools pause as pending_confirmation, approve rechecks + resumes,
+  reject executes nothing; history in chat_conversations/chat_messages).
+  Migration 0022: mcp_settings (master default OFF + external/chatbot
+  channel switches), mcp_business_settings (per-business channel
+  overrides), mcp_tool_settings (tool/group, global/per-business,
+  enabled/tier null=inherit), mcp_call_logs (source mcp_external|
+  chatbot, redacted args, latency, error code). Toggle resolution
+  master > channel > business-tool > business-group > global-tool >
+  global-group > catalog default; admin/system tools default OFF and
+  need explicit tool-level enable (group alone never exposes them);
+  disabled = unlisted + 403 tool_disabled on both surfaces; tiers
+  raised freely, never below floor (API 422, resolution clamps).
+  Auth: per-business API keys with `mcp` or `crm:<permission>` scopes
+  (bundles read-only/sales/full expand at creation, capped by owner
+  role) bound to one business (mismatch 403), or user bearer JWT
+  (business_id validated vs membership, cross-business 404); OAuth not
+  built (401 WWW-Authenticate -> /.well-known/oauth-protected-resource
+  placeholder). Proof tools only: crm_health (system), crm_list_
+  businesses (admin), both default off. Admin API owner/admin:
+  GET/PATCH /api/v1/mcp/settings, GET/PATCH /api/v1/mcp/tools,
+  GET /api/v1/mcp/usage (by tool/user/business/day/source/error,
+  success rate, avg/p50/p95, last used, recent redacted logs); every
+  call + settings change audited; rate limits reads 120/min writes
+  30/min per credential. Design/status: docs/MCP.md §7.8,
+  docs/MCP-PROMPTS.md P0/P0.5. Next: parent integrates Settings → MCP
+  + chat UI and pushes; then P1 read tools.
 
 - LLM configuration tab (2027-01-01): Settings → LLM (ai.view; manage
   owner/admin) with OpenRouter connection status/test (key never shown),

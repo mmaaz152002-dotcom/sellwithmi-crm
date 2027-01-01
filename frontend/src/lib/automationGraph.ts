@@ -54,31 +54,31 @@ const COL_GAP = 72; // horizontal gap between Yes/No columns
 
 export const clone = <T,>(v: T): T => JSON.parse(JSON.stringify(v ?? null)) as T;
 
-export const STEP_META: Record<string, { title: string; color: string; bg: string }> = {
-  add_tag: { title: "Add tag", color: "#0891B2", bg: "#ECFEFF" },
-  remove_tag: { title: "Remove tag", color: "#0891B2", bg: "#ECFEFF" },
-  add_list: { title: "Add to list", color: "#0891B2", bg: "#ECFEFF" },
-  remove_list: { title: "Remove from list", color: "#0891B2", bg: "#ECFEFF" },
-  update_lifecycle: { title: "Set lifecycle", color: "#0891B2", bg: "#ECFEFF" },
-  update_score: { title: "Update score", color: "#0891B2", bg: "#ECFEFF" },
-  assign_owner: { title: "Assign owner", color: "#0891B2", bg: "#ECFEFF" },
-  update_custom_field: { title: "Set custom field", color: "#0891B2", bg: "#ECFEFF" },
-  create_deal: { title: "Create deal", color: "#7C3AED", bg: "#F5F3FF" },
-  move_deal: { title: "Move deal", color: "#7C3AED", bg: "#F5F3FF" },
-  mark_deal_won: { title: "Mark deal won", color: "#00B14F", bg: "#E3FAF5" },
-  mark_deal_lost: { title: "Mark deal lost", color: "#DC2626", bg: "#FEE2E2" },
-  create_next_action: { title: "Create task", color: "#0D9488", bg: "#F0FDF9" },
-  send_email: { title: "Send email (template)", color: "#00B14F", bg: "#E3FAF5" },
-  send_custom_email: { title: "Send custom email", color: "#00B14F", bg: "#E3FAF5" },
-  enroll_sequence: { title: "Enroll in sequence", color: "#00B14F", bg: "#E3FAF5" },
-  stop_sequence: { title: "Stop sequence", color: "#00B14F", bg: "#E3FAF5" },
-  notify: { title: "Notify", color: "#0D9488", bg: "#F0FDF9" },
-  wait: { title: "Wait", color: "#2563EB", bg: "#EFF6FF" },
-  branch: { title: "Condition split", color: "#D97706", bg: "#FEF3C7" },
-  goal: { title: "Goal / exit", color: "#059669", bg: "#E3FAF5" },
-  end: { title: "End", color: "#DC2626", bg: "#FEE2E2" },
-  webhook: { title: "Webhook", color: "#6B7280", bg: "#F3F4F6" },
-  ai: { title: "AI step", color: "#059669", bg: "#E3FAF5" },
+export const STEP_META: Record<string, { title: string; color: string; bg: string; desc: string }> = {
+  add_tag: { title: "Add tag", color: "#0891B2", bg: "#ECFEFF", desc: "Tag the contact" },
+  remove_tag: { title: "Remove tag", color: "#0891B2", bg: "#ECFEFF", desc: "Remove a tag" },
+  add_list: { title: "Add to list", color: "#0891B2", bg: "#ECFEFF", desc: "Add to a list" },
+  remove_list: { title: "Remove from list", color: "#0891B2", bg: "#ECFEFF", desc: "Remove from a list" },
+  update_lifecycle: { title: "Set lifecycle", color: "#0891B2", bg: "#ECFEFF", desc: "Set lifecycle stage" },
+  update_score: { title: "Update score", color: "#0891B2", bg: "#ECFEFF", desc: "Add/set lead score" },
+  assign_owner: { title: "Assign owner", color: "#0891B2", bg: "#ECFEFF", desc: "Assign contact + deal owner" },
+  update_custom_field: { title: "Set custom field", color: "#0891B2", bg: "#ECFEFF", desc: "Set a custom field value" },
+  create_deal: { title: "Create deal", color: "#7C3AED", bg: "#F5F3FF", desc: "Open a new deal" },
+  move_deal: { title: "Move deal", color: "#7C3AED", bg: "#F5F3FF", desc: "Move deal to a stage" },
+  mark_deal_won: { title: "Mark deal won", color: "#00B14F", bg: "#E3FAF5", desc: "Close as won" },
+  mark_deal_lost: { title: "Mark deal lost", color: "#DC2626", bg: "#FEE2E2", desc: "Close as lost (exit reason)" },
+  create_next_action: { title: "Create task", color: "#0D9488", bg: "#F0FDF9", desc: "Create a follow-up task" },
+  send_email: { title: "Send email (template)", color: "#00B14F", bg: "#E3FAF5", desc: "Template or custom email" },
+  send_custom_email: { title: "Send custom email", color: "#00B14F", bg: "#E3FAF5", desc: "Block-editor email" },
+  enroll_sequence: { title: "Enroll in sequence", color: "#00B14F", bg: "#E3FAF5", desc: "Start a cold sequence" },
+  stop_sequence: { title: "Stop sequence", color: "#00B14F", bg: "#E3FAF5", desc: "Stop sequence(s)" },
+  notify: { title: "Notify", color: "#0D9488", bg: "#F0FDF9", desc: "Notify owner/managers/user" },
+  wait: { title: "Wait", color: "#2563EB", bg: "#EFF6FF", desc: "Delay, date, or wait for event" },
+  branch: { title: "Condition split", color: "#D97706", bg: "#FEF3C7", desc: "Yes/No condition split" },
+  goal: { title: "Goal / exit", color: "#059669", bg: "#E3FAF5", desc: "Exit when goal is met" },
+  end: { title: "End", color: "#DC2626", bg: "#FEE2E2", desc: "Stop here" },
+  webhook: { title: "Webhook", color: "#6B7280", bg: "#F3F4F6", desc: "Signed POST to a URL" },
+  ai: { title: "AI step", color: "#059669", bg: "#E3FAF5", desc: "Summarize / classify / draft" },
 };
 export const ACTION_TYPES = Object.keys(STEP_META);
 
@@ -112,7 +112,8 @@ export function summarizeStep(step: Step): string {
     case "update_custom_field":
       return c.key ? `${s(c.key)} = ${s(c.value)}` : "Choose a field";
     case "create_deal":
-      return [s(c.title), s(c.pipeline_name), s(c.stage_name)].filter(Boolean).join(" · ")
+      return [s(c.title), s(c.pipeline_name), s(c.stage_name),
+        c.owner_name ? `owner ${s(c.owner_name)}` : ""].filter(Boolean).join(" · ")
         || "New deal in default pipeline";
     case "move_deal": return s(c.stage_name) ? `To “${s(c.stage_name)}”` : "Choose a stage";
     case "mark_deal_won": return s(c.stage_name) ? `To “${s(c.stage_name)}”` : "Won stage";
@@ -121,11 +122,16 @@ export function summarizeStep(step: Step): string {
         || "Choose an exit reason";
     case "create_next_action": return s(c.title) || "Follow up";
     case "send_email":
-      return s(c.template_name) || s(c.subject) || "Choose a template";
-    case "send_custom_email": return s(c.subject) || "Write subject + body";
+      return [s(c.template_name) || s(c.subject) || "Choose a template",
+        s(c.sender_name)].filter(Boolean).join(" · ");
+    case "send_custom_email":
+      return [s(c.subject) || "Write subject + body", s(c.sender_name)]
+        .filter(Boolean).join(" · ");
     case "enroll_sequence": return s(c.sequence_name) || "Choose a sequence";
     case "stop_sequence": return s(c.sequence_name) || "Stop all sequences";
-    case "notify": return s(c.title) || (c.target === "managers" ? "Notify managers" : "Notify owner");
+    case "notify": return s(c.title) || (c.target === "managers"
+      ? "Notify managers" : c.user_id
+        ? `Notify ${s(c.owner_name) || "selected user"}` : "Notify owner");
     case "wait": {
       if (c.mode === "until") {
         return c.until ? `Until ${s(c.until).replace("T", " ").slice(0, 16)}`
@@ -134,14 +140,17 @@ export function summarizeStep(step: Step): string {
       if (c.mode === "event") {
         const labels: Record<string, string> = { reply: "reply", open: "email open",
           click: "email click", tag: c.tag_name ? `tag “${s(c.tag_name)}”` : "tag" };
-        const t = Number(c.timeout_days || 0);
+        const t = Number(c.timeout_days || 0), th = Number(c.timeout_hours || 0);
+        const timeout = [t ? `${t}d` : "", th ? `${th}h` : ""].filter(Boolean).join(" ");
         return `For ${labels[s(c.event)] || s(c.event) || "event"}` +
-          (t ? ` · timeout ${t}d` : " · set timeout");
+          (timeout ? ` · timeout ${timeout}` : " · set timeout");
       }
-      const d = Number(c.days || 0), h = Number(c.hours || 0);
-      if (!d && !h) return "Set a duration";
-      return [d ? `${d} day${d === 1 ? "" : "s"}` : "", h ? `${h} hour${h === 1 ? "" : "s"}` : ""]
-        .filter(Boolean).join(", ");
+      const d = Number(c.days || 0), totalH = Number(c.hours || 0);
+      const h = Math.floor(totalH), m = Math.round((totalH - h) * 60);
+      if (!d && !h && !m) return "Set a duration";
+      return [d ? `${d} day${d === 1 ? "" : "s"}` : "",
+        h ? `${h} hour${h === 1 ? "" : "s"}` : "",
+        m ? `${m} min` : ""].filter(Boolean).join(", ");
     }
     case "goal":
       return summarizeConditions(c.conditions as Conditions) || "Add goal conditions";
@@ -151,7 +160,9 @@ export function summarizeStep(step: Step): string {
       try { return c.url ? new URL(s(c.url)).hostname : "Enter a URL"; }
       catch { return s(c.url) || "Enter a URL"; }
     }
-    case "ai": return s(c.action || c.ai_action) || "summarize";
+    case "ai": return { summarize: "Summarize contact",
+      classify: "Classify reply", draft: "Draft email" }[
+      s(c.action || c.ai_action)] || "Summarize contact";
     default: return step.type.replaceAll("_", " ");
   }
 }
@@ -173,13 +184,13 @@ export function summarizeConditions(conditions?: Conditions | null): string {
 export function defaultStep(type: string): Step {
   const config: Record<string, Record<string, unknown>> = {
     wait: { mode: "delay", days: 1 },
-    branch: { conditions: { match: "all", conditions: [] }, then_steps: [], else_steps: [] },
-    goal: { conditions: { match: "all", conditions: [] } },
+    branch: { conditions: { match: "all", conditions: [{ field: "lead_score", op: "gte", value: 50 }] }, then_steps: [], else_steps: [] },
+    goal: { conditions: { match: "all", conditions: [{ field: "lifecycle_stage", op: "eq", value: "customer" }] } },
     end: {},
     send_custom_email: { subject: "", body_text: "" },
     mark_deal_lost: { exit_category: "other" },
     notify: { target: "owner", title: "" },
-    create_next_action: { title: "", due_in_days: 1 },
+    create_next_action: { title: "", due_in_days: 1, priority: "normal" },
     ai: { action: "summarize" },
     update_score: { delta: 10 },
   };
@@ -238,7 +249,7 @@ function layoutList(steps: Step[], parentPath: StepPath, cx: number, topY: numbe
     const path = [...parentPath, i];
     const id = nodeId(path);
     if (entry === null) entry = id;
-    const meta = STEP_META[step.type] || { title: step.type.replaceAll("_", " "), color: "#6B7280", bg: "#F3F4F6" };
+    const meta = STEP_META[step.type] || { title: step.type.replaceAll("_", " "), color: "#6B7280", bg: "#F3F4F6", desc: "" };
     nodes.push({
       id, type: "automation", draggable: true,
       position: { x: cx - NODE_W / 2, y },
@@ -300,7 +311,9 @@ export function stepsToGraph(triggerType: string, triggerSummary: string,
   const edges: GraphEdge[] = [];
   const list = Array.isArray(steps) ? steps : [];
   const { height } = measure(list);
-  const hasGate = Boolean(conditions?.conditions?.length);
+  // Groups-only entry conditions still gate entry — the node must show.
+  const hasGate = Boolean(conditions?.conditions?.length
+    || conditions?.groups?.some((g) => g.conditions?.length || g.groups?.length));
   nodes.push({ id: "trigger", type: "automation", draggable: false,
     position: { x: -NODE_W / 2, y: 0 },
     data: { kind: "trigger", title: "Trigger",

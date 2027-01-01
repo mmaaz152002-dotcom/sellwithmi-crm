@@ -24,6 +24,7 @@ const InboxPage = lazy(() => import("./pages/Inbox"));
 const AutomationsPage = lazy(() => import("./pages/Automations"));
 const ProjectsPage = lazy(() => import("./pages/Projects"));
 const CalendarPage = lazy(() => import("./pages/Calendar"));
+const Chatbot = lazy(() => import("./components/Chatbot"));
 const BookingPublicPage = lazy(() => import("./pages/BookingPublic"));
 const BookingManagePage = lazy(() =>
   import("./pages/BookingPublic").then((m) => ({ default: m.BookingManagePage })));
@@ -33,6 +34,14 @@ const Forgot = lazy(() => import("./pages/AuthPages").then((m) => ({ default: m.
 const Reset = lazy(() => import("./pages/AuthPages").then((m) => ({ default: m.Reset })));
 const AcceptInvite = lazy(() =>
   import("./pages/AuthPages").then((m) => ({ default: m.AcceptInvite })));
+
+function ChatPage() {
+  const { businessId, me } = useAuth();
+  const membership = me?.memberships?.find((m: any) => m.business_id === businessId);
+  return <div className="h-[calc(100vh-140px)] min-h-[560px]">
+    <Chatbot businessId={businessId === "all" ? null : businessId}
+      businessName={membership?.business_name} /></div>;
+}
 
 export function Skeleton({ label = "Loading" }: { label?: string }) {
   return <div aria-label={label} className="space-y-3">
@@ -127,6 +136,7 @@ createRoot(document.getElementById("root")!).render(
                   <Route path="/finance" element={<NavGuard><FinancePage /></NavGuard>} />
                   <Route path="/products" element={<NavGuard><ProductsPage /></NavGuard>} />
                   <Route path="/reports" element={<ReportsRedirect />} />
+                  <Route path="/chat" element={<NavGuard><ChatPage /></NavGuard>} />
                   <Route path="/settings" element={<NavGuard><Settings /></NavGuard>} />
                   <Route path="*" element={<NotFound />} />
                 </Route>

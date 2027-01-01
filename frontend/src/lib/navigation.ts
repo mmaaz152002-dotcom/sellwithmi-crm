@@ -109,6 +109,8 @@ export const NAV_ITEMS: readonly NavItem[] = [
     context: "both", permission: "projects.view" },
   { id: "finance", path: "/finance", label: "Finance", group: "Money",
     context: "both", permission: "finance.view" },
+  { id: "chat", path: "/chat", label: "Assistant", group: "System",
+    context: "business", permission: "ai.use" },
   { id: "settings", path: "/settings", label: "Settings", group: "System",
     context: "both" },
 ];
@@ -237,7 +239,8 @@ export function visibleSettingsTabs(
     tabs.push({ id: "llm", label: "LLM" });
   }
   if (businessId === "all" && isAdminAnywhere(memberships)) {
-    tabs.push({ id: "email", label: "Email" }, { id: "logs", label: "Logs" });
+    tabs.push({ id: "email", label: "Email" }, { id: "logs", label: "Logs" },
+      { id: "mcp", label: "MCP" });
   }
   return tabs;
 }

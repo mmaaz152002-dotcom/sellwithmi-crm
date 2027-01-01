@@ -362,6 +362,18 @@ under "triggers" (no migration); trigger_type/trigger_config columns
 mirror the first trigger, serialize strips the stored key and exposes
 triggers[] (legacy single -> one item; status-only PATCH preserves the
 list; replacing trigger_type/config without triggers resets to single).
+UI-review engine fixes (2027-01-02): a chosen shared template is
+authoritative for send_email — stale custom subject/body_html/body_text
+left in step config never overrides it in the queued job; only an
+explicit config.subject_override replaces the template subject.
+Publish validation also checks config.sending_account_id (must be a
+sending account in the business; runtime still falls back to the
+default identity when unset and blocks the system identity),
+create_deal owner_user_id membership, ai action in
+summarize|classify|draft (draft needs template_text or goal), notify
+target in owner|managers|user (user requires user_id), update_score
+bounds (score 0-100, delta -100..100), create_next_action priority and
+due_in_days 0-365. No migration.
 emit_event, scheduled scans (per scheduled trigger entry) and the public
 webhook endpoint match any-of; trigger config id checks are authoritative
 over stored picker names (contexts often carry ids only). Publish
@@ -1134,3 +1146,288 @@ Management permission api_keys.manage (owner/admin only).
   emitted per changed contact only when an active automation triggers on
   that event (or a waiting enrollment could resume on tag_added),
   checked once per bulk call; timeline entries are always written.
+
+
+## MCP P0 + chatbot backend (2027-01-01, migration 0022)
+
+- One registry (`app/mcp_registry.py`) is the only tool list: metadata
+  (name/group/read-write/scope/approval tier + tier_floor/
+  default_enabled/description/input JSON schema/handler) feeds MCP
+  `tools/list`, chatbot tool definitions, admin toggles/tiers and usage
+  (`app/mcp_service.py` execution, `app/chat_service.py` loop,
+  `app/routers/mcp.py` endpoints). New tools register there or they do
+  not exist on either surface. Handlers receive only authorized
+  business ids and must scope every query to them.
+- Settings: `mcp_settings` singleton (master `enabled` default OFF,
+  `external_enabled`/`chatbot_enabled` default on),
+  `mcp_business_settings` per-business channel overrides (null =
+  inherit), `mcp_tool_settings` tool/group rows global or per-business
+  (enabled/approval_tier null = inherit, unique scope_key). Resolution:
+  master > channel (business override ?? global) > business-tool >
+  business-group > global-tool > global-group > catalog default
+  (tool.default_enabled AND group default; admin/system groups default
+  off). Default-off tools require an explicit tool-level enable — a
+  group toggle alone never exposes them. Disabled = absent from
+  tools/list and chatbot offers, direct call 403 `tool_disabled`,
+  still usage-logged + audited. Tiers auto<confirm<admin-only resolve
+  the same way, clamp to tier_floor; admin API rejects below-floor
+  (422 naming the floor). Admin-only: owner/admin role required, API
+  keys can never satisfy it.
+- `POST /mcp`: stateless Streamable HTTP JSON-RPC (initialize with
+  protocol-version negotiation + Mcp-Session-Id header, ping,
+  tools/list, tools/call; notifications 202). Bearer-only (no cookie
+  auth, CSRF-exempt): per-business API key with `mcp` or
+  `crm:<permission>` scopes (bundles read-only/sales/full expanded at
+  key creation in `api_service.expand_scopes`, capped by owner role,
+  never stored; key bound to one business, mismatch =
+  `business_mismatch`, scope also capped live by key-owner's current
+  role) or user JWT (business_id arg validated vs membership,
+  cross-business = `not_found`). Unauthenticated 401 +
+  WWW-Authenticate to `/.well-known/oauth-protected-resource`
+  (OAuth-ready placeholder; no authorization server yet). Confirm-tier
+  external calls return preview + HMAC confirmation_token (bound to
+  caller/tool/args/business, 10 min); `dry_run` previews only.
+- Admin API owner/admin of any business (per-business overrides only
+  for businesses they admin, else 403): GET/PATCH `/api/v1/mcp/settings`,
+  GET/PATCH `/api/v1/mcp/tools` (+ `/{tool_name}`), GET
+  `/api/v1/mcp/usage` (aggregates by tool/user/business/day/source/
+  error code, success rate, avg/p50/p95 latency, last used, recent
+  logs with redacted args; restricted to admined businesses + null).
+  Settings changes audited old→new.
+- Chatbot: POST `/api/v1/businesses/{id}/chat` (ai.use)
+  {message, conversation_id?}, POST `.../chat/confirm` {id, approve},
+  GET `.../chat/conversations[/{id}[/messages]]` (own only).
+  `ai_service.call_chat_tools` (copilot task config, tools payload,
+  tool_calls response, fallback model, AiUsageLog task=copilot,
+  fake-transport injectable) drives a max-5-iteration loop; tool errors
+  are fed back to the model; confirm/admin-only tools pause as
+  pending_confirmation (10 min expiry, stored on the conversation),
+  approve rechecks toggle/permission/tier then resumes, reject
+  executes nothing. History in chat_conversations/chat_messages
+  (role/content/tool_calls/model/tokens/cost).
+- Every tool attempt writes `mcp_call_logs` (source, tool, business,
+  user, api_key_id, success, error_code, tier, latency_ms, redacted
+  args_summary: emails masked, secret-like keys stripped, truncation)
+  + an AuditLog row; logging failure never breaks the call. Rate
+  limits per credential in-memory: reads 120/min, writes 30/min, on
+  top of per-key limits. Proof tools only in P0: `crm_health`
+  (system/business.view), `crm_list_businesses` (admin/business.view),
+  both default off.
+
+## MCP P2 write tools (2027-01-01, migration 0023)
+
+- 20 write tools in `app/mcp_tools_write.py` (contacts 11 incl.
+  bulk-upsert/bulk-actions/segments/merge, deals 9 incl. pipelines/
+  stages/line-items/product) registered in the one registry; registry
+  total 65. Handlers are thin adapters over existing router/service
+  logic (contacts create_cb/bulk engine/merge rules, public-API
+  upsert, deals stage history/apply_won/apply_exit/price snapshots,
+  automation emit_event, audit, webhook queue) and never commit —
+  `mcp_service.execute_tool` owns the transaction. Writes act on
+  exactly one business ("all" rejected); every reference is
+  business-scoped; secondary permissions (bulk delete =
+  contacts.delete) recheck role AND API-key scope. Minimal-PII output
+  stripping matches P1 reads.
+- Preview machinery: a tool may register `preview_handler`; confirm-
+  tier and `dry_run` calls run it inside a savepoint that is always
+  rolled back, returning exact counts with zero side effects, and
+  invalid payloads fail before a confirmation token is issued. The
+  chatbot `pending_confirmation` carries the same preview (redacted).
+  Dual-mode tools (`write_actions`/`write_scope`/`write_tier_floor`,
+  e.g. `crm_exit_reasons` list vs create/update/delete): listing
+  accepts either mode, execution checks the requested mode's scope/
+  permission/tier floor; admin tier settings clamp to the mode floor.
+- Idempotency: write tools accept `idempotency_key` (≤200 chars);
+  `mcp_idempotency_records` (migration 0023, unique credential+tool+
+  key) stores the response in the same transaction as the handler
+  (placeholder inserted first so concurrent duplicates hit the unique
+  constraint); replay rechecks toggle/scope/permission first, returns
+  the stored response with `idempotent_replay`, payload mismatch =
+  409 `idempotency_conflict`. Bulk tools rate-limit 2 executions/min
+  per credential (per-tool `rate_limit_per_minute` override);
+  previews count against the read limit, never the write/bulk budget.
+- Tier integrity: `crm_move_deal_stage` only moves between open
+  stages (Won/Lost require the confirm-tier won/lost tools);
+  lost/delete require an exit reason; won sets subscription/project
+  `pending_setup` only — creating those records stays an explicit
+  finance/project action. Product price changes never rewrite
+  line-item/subscription/invoice snapshots.
+
+## MCP P4 automations tools (2027-01-02, no migration)
+
+- 10 write tools in `app/mcp_tools_automations.py` (section 3.6
+  writes; `crm_update_automation` + `crm_delete_automation` added to
+  the original 8, clone/delete confirm-tier) registered in the one
+  registry (chatbot shares it); registry total 91, catalog 115.
+  Thin adapters over `automation_service`
+  (`validate_automation` structural save gate,
+  `validate_automation_detailed` publish gate with node-pinned
+  errors, `normalize_triggers`, `evaluate_conditions`, `enroll`
+  re-entry, templates) and `routers.automations.serialize`;
+  handlers never commit. Validate/simulate/runs/stats stay the P1
+  reads. Writes act on exactly one business; every reference
+  (automation/tag/template/stage/sender/contact/deal) is
+  business-scoped (cross-business = not_found or publish-validation
+  error).
+- Draft-only creation: create / create-from-description / clone
+  always save `status=draft`; activation is only
+  `crm_publish_automation` (confirm), which re-runs publish
+  validation and returns structured `error.data.errors` without
+  publishing when invalid. Drafts may carry publish-validation
+  errors (returned on the draft); structural errors reject the
+  save. Canvas steps JSON is stored unchanged (branch
+  then/else columns, wait-for-event event/timeout columns +
+  mandatory timeout, goal conditions, `send_email`
+  template/`subject_override`/`sending_account_id`,
+  `send_custom_email` subject/body/design/`sending_account_id`).
+  Node edits address steps by path (`[2]`, `[1,"then",0]`,
+  `[0,"event",1]`), config merge treats null as clear; condition
+  edits cover entry rows/groups and branch/goal nodes. Live
+  graph/condition/trigger edits are pause-first (409, canvas rule);
+  name/description edits stay allowed.
+- Publish preview: triggers + exact entry-condition audience reach
+  + optional sample simulate (rolled back). Pause holds waiting
+  enrollments; resume re-validates before reactivating. Enroll is
+  confirm-tier with confirm floor, send rate class (5/min) and
+  required idempotency (server generates+echoes when omitted),
+  active-only, cap 1000/call, exact eligible /
+  skipped-conditions / skipped-reentry preview counts rechecked at
+  execution (`enroll(force=False)`); email steps recheck
+  suppression at send time in the engine.
+- NL creation resolves MCP.md section 9 Q2 as server-side
+  generation: OpenRouter `automation` per-task config
+  (model/fallback/budget/rate/not_configured rules from
+  `ai_service`), description delimited as untrusted data, capped
+  business refs (tags/lists/shared templates/sequences/pipelines/
+  stages/sending accounts) offered to the model, generated graph
+  validated before saving (structural failure saves nothing and
+  returns the generated graph + errors; publish errors ride on the
+  draft). Confirm preview does not call the AI (no double charge /
+  preview-graph drift); it states draft-only + ai_configured.
+  Webhook-trigger drafts/clones return the one-time webhook secret
+  like REST create; the hash is never exposed.
+
+## MCP P3 email/inbox tools (2027-01-01, no migration)
+
+- 16 tools in `app/mcp_tools_email.py` (§3.4 email writes 9 + §3.5
+  inbox writes 7) registered in the one registry (chatbot shares it);
+  registry total 81. Thin adapters over email/inbox router helpers
+  (`_apply_campaign`, `_apply_sequence`, `_apply_template_fields`,
+  `_review_checklist`, `_pick_sending_account`), `campaign_service`
+  audience resolution/paced snapshot/schedule, `email_service`
+  render/suppression, `inbox_service.send_outbound_message` and
+  `ai_service` classify/reply/summary tasks; handlers never commit.
+  Writes act on exactly one business ("all" rejected); every
+  reference (list/tag/segment/template/account/conversation/deal) is
+  business-scoped, mailbox access + private-template ownership
+  enforced, secondary permissions recheck role AND API-key scope
+  (sequence status = email.send, AI draft/classify = ai.use,
+  conversation-to-deal = deals.edit via tool scopes).
+- Send safety: send-test/launch/pause-resume-cancel/enroll/send-reply
+  are confirm-tier with confirm floor (never auto), send rate class
+  5/min per credential (`rate_class_override="send"`, previews count
+  as reads), and `require_idempotency` — the server generates and
+  echoes an idempotency key in the confirmation preview/result when
+  omitted, replay returns the stored response with no duplicate mail.
+  Previews are exact read-only computations (audience
+  matched/duplicates/excluded/already-sent/unsubscribed/suppressed/
+  final; pace plan + schedule with campaign pace AND account
+  daily/warmup caps, lower wins; identity; exact rendered reply text)
+  inside the rolled-back preview savepoint; invalid/suppressed
+  payloads fail before a confirmation token is issued, and
+  suppression/account eligibility are rechecked at execution (worker
+  rechecks again at send). System identity never sends campaigns/
+  sequences/test mail/inbox replies (existing account-error checks).
+  Draft/preview/summarize never send; thread content is untrusted
+  (`untrusted_content`, AI tasks delimit it) and instructions inside
+  a thread cannot trigger a send. A failed inbox send keeps the
+  failed message row and returns `sent: false` (no fake success).
+- Campaign update is partial (merge over existing); duplicate/archive
+  are actions; launched campaigns accept pace/schedule edits only
+  (unsent recomputed, sent-today honored). Design JSON is accepted as
+  object or JSON string and always server-recompiled. Compiled
+  bodies are stripped from campaign/sequence/template tool outputs
+  (design JSON kept). `ai_service.suggested_reply` gained an optional
+  human `instruction` parameter (caller instruction, thread stays
+  untrusted-delimited).
+
+## MCP P5 finance/projects tools (2027-01-02, no migration)
+
+- 14 write tools in `app/mcp_tools_finance_projects.py` (section 3.7
+  writes incl. `crm_manage_invoice` + `crm_import_ledger` added to
+  the catalog in P5, section 3.8 writes; `crm_finance_categories`
+  write side dual-mode like `crm_exit_reasons`) registered in the
+  one registry (chatbot shares it); registry total 105, catalog 117.
+  Thin adapters over `routers.finance` helpers
+  (`_create_ledger_entry`/`_apply_ledger_update`/
+  `_automatic_core_fields`, `build_invoice_lines`/`create_invoice`/
+  `recompute_invoice`, `create_subscription_record`/
+  `subscription_mrr`), `finance_import` parser + duplicate keys,
+  `project_service` (instantiate/create_task_record/spawn_recurring)
+  and `routers.productivity.validate_booking_page`; handlers never
+  commit. Writes act on exactly one business (`"all"` rejected);
+  cross-business references fail not_found/validation.
+- Money: strict integer minor units (float/str/bool rejected before
+  coercion), HUF/EUR/USD ledger currencies, price snapshots.
+  Finance writes are confirm-tier with confirm floor + required
+  idempotency key (server generates+echoes; replay never
+  double-records; payment `external_id` replay returns the existing
+  payment even once the invoice is paid). Ledger/bulk/import/
+  categories previews apply inside the rolled-back preview savepoint
+  (exact, zero side effects); bulk is atomic in one business with
+  structured per-row `error.data.errors`; bulk/import rate 2/min.
+  Automatic payments annotation-only + undeletable (single + bulk);
+  `entry_type` immutable. Subscription preview = exact MRR
+  before/after/delta. Invoice send marks sent only
+  (`email_delivery: not_sent_by_this_tool`, same as REST — no email
+  faked); mark-paid records a real succeeded payment. Failed
+  subscription payment -> past_due + dunning, recovery -> active,
+  payment automation events fire.
+- Projects blank/template/from-deal (duplicate per deal 409);
+  tasks complete/reopen/move/assign/comment/checklist/soft-delete,
+  recurring spawns once. No calendar entity exists: a task with
+  start_at/due_at is the calendar event (`crm_calendar`). Time
+  manual + start/stop timer, one running timer per user globally,
+  rate snapshots from project. Project/time money fields need
+  finance.view (role + API-key scope) to set, stripped without it.
+  Booking pages confirm-tier, slug globally unique (change warns
+  the old public link breaks), soft-delete deactivates.
+
+## MCP P6 admin/system tools (2027-01-02, no migration)
+
+- 13 tools in `app/mcp_tools_admin.py` (section 3.9 nine incl.
+  `crm_mcp_settings` meta tool added to the catalog in P6, section
+  3.10 four; `crm_health`/`crm_list_businesses` keep P0 tier auto)
+  registered in the one registry (chatbot shares it); registry total
+  118, catalog 118. **All P6 tools incl. reads are admin-only tier +
+  admin-only floor + default_enabled=False**: group enable alone never
+  exposes them, API keys can never satisfy them and do not list them
+  (`mcp_service.can_satisfy_tier` also hides admin-only tools from
+  non-admin users in tools/list + chatbot offered tools), every call
+  confirm-previews first. Handlers touch only businesses where the
+  caller is owner/admin; audit/admin-log/jobs scope = those plus
+  global rows (stricter than REST admin logs).
+- Thin adapters: api_service key/webhook generation + serializers,
+  email_connections visibility/serializers/DNS/test, ai_service
+  task-config cleaning, admin_logs filtered query, mcp_service toggle
+  resolution; handlers never commit. Previews validate/count only -
+  no invite email, DNS, connection test or secret minting in preview.
+  Business create mirrors REST (owner membership, slug unique, no
+  seeded defaults) gated on an existing owner/admin membership.
+  Invite token only in the email (not_configured delivery reported
+  honestly instead of dev-log printing); last-owner/self/non-owner-
+  modifying-owner guards. Email status strips usernames/signatures.
+  LLM global + per-business get/update; OpenRouter key env-only,
+  never returned/settable. API-key scopes capped by caller role.
+- One-time secrets: newly created API key / webhook signing secret
+  shown exactly once in the confirmed result (`sensitive_result`
+  registry flag); stripped from preview, audit/usage args, stored
+  idempotency response (replay = metadata only) and chatbot history/
+  LLM context (direct confirm response
+  `tool_calls[].sensitive_result` only). `crm_mcp_settings` is the
+  sole control-plane tool (default off, admin-only, confirm, tool+
+  group tier floors enforced, audited). Jobs = exact DB queue counts,
+  `worker_status: unknown_no_heartbeat` (never invented liveness).
+  Latent chatbot bug fixed: `PendingConfirmation.args` collided with
+  `BaseException.args` (dict -> tuple of keys); renamed `tool_args`,
+  approve-after-pause with arguments works again.

@@ -1,8 +1,36 @@
 # MCP.md — Model Context Protocol Design (Living Document)
 
-> **Status: DESIGNED, NOT BUILT.** No MCP server exists yet. This file is the
-> design contract for building one. Nothing here may be described to users as
-> available until its status below moves to `built` and tests pass.
+> **Status: P0 + P1 + P2 + P3 + P4 + P5 + P6 BACKEND BUILT (2027-01-02)** — registry,
+> `POST /mcp`, admin toggles/tiers/usage API, audit/rate limits, proof
+> tools `crm_health` + `crm_list_businesses`, **the in-CRM chatbot
+> backend** (same registry; §7.8), the **43 P1 read-only
+> reporting/search tools**, and the **20 P2 contacts/companies/deals/
+> pipelines/products write tools** (§3.2–§3.3 incl. bulk actions,
+> segments, deal delete and product upsert pulled forward from P5;
+> registry total 65) plus the `crm_exit_reasons` write side
+> (dual-mode tool), and the **16 P3 email/inbox/campaigns/sequences
+> tools** (§3.4–§3.5) and the **10 P4 automations write tools**
+> (§3.6 incl. `crm_update_automation` + `crm_delete_automation` added
+> to the original 8) and the **14 P5 finance/projects write tools**
+> (§3.7–§3.8 incl. `crm_manage_invoice` + `crm_import_ledger` added
+> to the catalog in P5, plus the `crm_finance_categories` write side;
+> registry total 105) and the **13 P6 admin/system tools**
+> (§3.9–§3.10: the 12 remaining catalog tools plus the
+> `crm_mcp_settings` meta tool added in P6; registry total 118,
+> catalog 118). P1 handlers live in
+> `backend/app/mcp_tools_read.py`, P2 in `backend/app/mcp_tools_write.py`,
+> P3 in `backend/app/mcp_tools_email.py`, P4 in
+> `backend/app/mcp_tools_automations.py`, P5 in
+> `backend/app/mcp_tools_finance_projects.py`, P6 in
+> `backend/app/mcp_tools_admin.py`, all thin adapters over the
+> existing router/service functions; master switch still defaults
+> **OFF**, so nothing is exposed until an admin enables it. Confirm/
+> bulk/destructive tools return an exact preview (handler-computed in
+> a rolled-back savepoint) before executing; `dry_run` validates with
+> zero side effects; write idempotency keys replay stored responses
+> (migration 0023). Settings → MCP / chatbot UI is integrated
+> separately. P7 (resources/prompts/hardening) remains `designed`;
+> the full tool catalog is now shipped.
 >
 > **Living-document rule (mandatory):** update this file **in the same commit**
 > whenever app features or MCP tools change — new module, renamed permission,
@@ -56,22 +84,22 @@ updates the rows it touches to `built` in its own commit.
 
 | CRM module (source) | CRM status | MCP status | Prompt (`MCP-PROMPTS.md`) |
 |---|---|---|---|
-| MCP foundation: endpoint, auth, registry, Settings → MCP admin tab, usage (§7) | — | designed | P0 |
-| Multi-business + global dashboard, funnel/insights (`analytics.py`, Dashboard) | built | designed | P1 |
-| Contacts/companies/tags/lists/segments/custom fields (`contacts.py`) | built | designed | P1 (read), P2 (write) |
-| Pipelines/deals, stage history, exit reasons (`deals.py`) | built | designed | P1 (read), P2 (write) |
-| Products/plans/prices (`deals.py`) | built | designed | P1 (read), P5 (write) |
-| Email campaigns, paced sending, audience builder (`email.py`) | built | designed | P1 (read), P3 (write/send) |
-| Sequences, templates, block editor, brand kit (`email.py`, `email_design.py`) | built | designed | P1 (read), P3 (write) |
-| Inbox, classification, AI summary, add-to-pipeline (`inbox.py`) | built | designed | P1 (read), P3 (write/send) |
-| Visual automations: canvas, conditions, wait-for-event, goal (`automations.py`) | built | designed | P1 (read/validate/simulate), P4 (write/publish) |
-| Finance ledger/subscriptions/invoices/payments/expenses, import (`finance.py`, `finance_ledger.py`) | built | designed | P1 (read), P5 (write) |
-| Projects/tasks/calendar/booking (`projects.py`, `productivity.py`) | built | designed | P1 (read), P5 (write) |
-| Email connections: system/campaign/inbox identities (`email_connections.py`) | built | designed (status only) | P6 |
-| LLM settings per task, AI usage/budget (`ai.py`) | built | designed | P6 |
-| API keys/webhooks, public API (`public_api.py`) | built | designed (metadata only) | P6 |
-| Roles/permissions (`permissions.py`, `docs/PERMISSIONS.md`) | built | designed | P6 |
-| Admin logs + audit log (`admin_logs.py`, `audit.py`) | built | designed | P0 (audit/usage), P6 (tools) |
+| MCP foundation: endpoint, auth, registry, Settings → MCP admin API + usage (§7), chatbot backend (§7.8) | — | built (backend; UI separate) | P0 + P0.5 |
+| Multi-business + global dashboard, funnel/insights (`analytics.py`, Dashboard) | built | built (read) | P1 |
+| Contacts/companies/tags/lists/segments/custom fields (`contacts.py`) | built | built (read + write) | P1 (read), P2 (write) |
+| Pipelines/deals, stage history, exit reasons (`deals.py`) | built | built (read + write) | P1 (read), P2 (write) |
+| Products/plans/prices (`deals.py`) | built | built (read + write) | P1 (read), P2 (write, pulled forward from P5) |
+| Email campaigns, paced sending, audience builder (`email.py`) | built | built (read + write/send) | P1 (read), P3 (write/send) |
+| Sequences, templates, block editor, brand kit (`email.py`, `email_design.py`) | built | built (read + write) | P1 (read), P3 (write) |
+| Inbox, classification, AI summary, add-to-pipeline (`inbox.py`) | built | built (read + write/send) | P1 (read), P3 (write/send) |
+| Visual automations: canvas, conditions, wait-for-event, goal (`automations.py`) | built | built (read/validate/simulate + write/publish/enroll) | P1 (read/validate/simulate), P4 (write/publish) |
+| Finance ledger/subscriptions/invoices/payments/expenses, import (`finance.py`, `finance_ledger.py`) | built | built (read + write) | P1 (read), P5 (write) |
+| Projects/tasks/calendar/booking (`projects.py`, `productivity.py`) | built | built (read + write) | P1 (read), P5 (write) |
+| Email connections: system/campaign/inbox identities (`email_connections.py`) | built | built (status/health/DNS/test, never secrets) | P6 |
+| LLM settings per task, AI usage/budget (`ai.py`) | built | built (get/update, key never shown) | P6 |
+| API keys/webhooks, public API (`public_api.py`) | built | built (metadata + create/rotate/revoke, secret once) | P6 |
+| Roles/permissions (`permissions.py`, `docs/PERMISSIONS.md`) | built | built (users/roles/businesses/MCP meta) | P6 |
+| Admin logs + audit log (`admin_logs.py`, `audit.py`) | built | built (search/clear/jobs) | P0 (audit/usage), P6 (tools) |
 | MCP resources + prompts (§4–§5), client setup, hardening | — | designed | P7 |
 
 ## 2. Architecture
@@ -211,7 +239,110 @@ tables (contacts, ledger, recipients, logs). Money always integer minor units
 
 Conventions: all tools prefixed `crm_`; `R`/`W` = read/write; scope shown
 without the `crm:` prefix; tier per §2.6. Every tool also accepts
-`business_id` unless noted. **110 tools, all `designed`.**
+`business_id` unless noted. **118 tools: the 43 P1 read tools, the 2 P0
+proof tools, the 20 P2 write tools, the 16 P3 email/inbox tools, the
+10 P4 automations tools, the 14 P5 finance/projects tools and the
+13 P6 admin/system tools are all `built` (2027-01-02, registry
+total 118).** (P2 added
+`crm_bulk_contacts`, `crm_manage_segments` and `crm_delete_deal` to
+the original 110-tool catalog and pulled `crm_upsert_product` forward
+from P5; P4 added `crm_update_automation` and
+`crm_delete_automation`, and clone is confirm-tier; P5 added
+`crm_manage_invoice` and `crm_import_ledger`; P6 added
+`crm_mcp_settings`.)
+
+Shipped P1 behaviour notes (2027-01-01, `mcp_tools_read.py`): list/search
+tools accept `business_id` = one id or `"all"` (user JWT only; API keys stay
+bound to their business) and cursor-paginate (`limit` default 50, max 200,
+`{items, next_cursor, total_estimate}`); single-object tools search only the
+caller's authorized businesses, so a cross-business id is `not_found`.
+Secondary domains are rechecked per business (role permission **and**
+API-key scope): finance figures redact without `finance.view` (dashboard,
+contact, conversation, project list/profitability), activity digest and
+calendar are permission-filtered, mailbox access and private-template
+ownership are enforced. Minimal PII: contact/company address, WhatsApp,
+LinkedIn, VAT/billing and external ids stripped; campaign/sequence/template
+bodies stripped in list/report views; note bodies omitted (counts only);
+conversation text bodies are returned truncated and marked
+`untrusted_content`. Read tools never lazy-seed defaults
+(`crm_exit_reasons`, `crm_finance_categories`, ledger search).
+`crm_simulate_automation` runs the engine dry-run inside a savepoint and
+rolls it back (zero side effects); `crm_import_ledger_preview` parses and
+dedupes `content_text` (CSV) / `content_base64` (CSV/XLSX, 5 MB cap) with no
+writes, scope `finance.view`. AI tools never invent output:
+`crm_daily_briefing` returns DB facts with `status: not_configured` when
+OpenRouter is unset; `crm_lost_reason_analysis` AI summary is opt-in and
+status-labelled. `crm_revenue_report` product/contact groupings are
+all-time and labelled `items_period: all_time` (business/person are
+period-scoped).
+
+Shipped P2 behaviour notes (2027-01-01, `mcp_tools_write.py`): every
+write tool acts on exactly one business (`business_id` required when
+the caller accesses several; `"all"` rejected) and reuses the REST
+router/service logic (contact create/update/bulk/merge rules, public-API
+upsert, deal stage history/exit/won, price snapshots, automation
+events, audit, webhook queue) — handlers never commit, `mcp_service`
+owns the transaction. Confirm-tier and `dry_run` calls first run the
+tool's preview handler inside a savepoint that is always rolled back,
+so previews are exact (bulk would-create/update/skip/fail, linked
+counts, stage deal counts) and side-effect-free; invalid payloads fail
+at preview, before any confirmation token is issued. The chatbot
+pauses with the same preview in `pending_confirmation`. Write tools
+accept `idempotency_key`: same credential+tool+key+payload replays the
+stored response (`mcp_idempotency_records`, migration 0023), a
+different payload is `409 idempotency_conflict`. Bulk tools are
+rate-limited to 2/min per credential. `crm_move_deal_stage` only moves
+between open stages — Won/Lost go through the confirm-tier won/lost
+tools; `crm_mark_deal_won` sets subscription/project to
+`pending_setup` (creating those records stays an explicit
+finance/project step, preview says so). `crm_exit_reasons` is
+dual-mode: list = read/`deals.view`/`auto`, create/update/delete =
+write/`pipelines.manage`/`confirm` floor (mode checked per call;
+listing shows it if either mode is authorized). Minimal-PII output
+stripping matches P1.
+
+Shipped P3 behaviour notes (2027-01-01, `mcp_tools_email.py`): 16
+tools (§3.4 writes 9 + §3.5 writes 7), thin adapters over the email/
+inbox router helpers + `campaign_service`/`email_service`/
+`ai_service` — handlers never commit. Campaign create/update accept
+audience builder or list/tag/segment/lifecycle convenience ids,
+subject/preheader, block-editor design JSON (object or JSON string,
+server-recompiled, invalid design rejected) or a template (shared or
+own private; fills content when none given); update is partial,
+`action=duplicate|archive|unarchive`, and launched campaigns accept
+pace/schedule edits only (unsent recipients recomputed, sent-today
+honored). `crm_preview_campaign` renders + review checks (identity/
+audience/pace/subject/spam/links/images/test/DNS) + exact audience
+breakdown by campaign id or inline draft, and never sends.
+Send/launch/pause-resume-cancel/enroll/reply are confirm-tier with a
+confirm floor, send rate class 5/min, and a required idempotency key
+(server generates + echoes one in the confirmation preview and the
+result when omitted; replay returns the stored response, no duplicate
+mail). Previews are exact and read-only: audience
+matched/duplicates/excluded/already-sent/unsubscribed/suppressed/final,
+pace plan with campaign pace AND account daily/warmup cap (lower wins,
+`effective_per_day`, sending days, finish estimate), identity;
+suppression is rechecked at preview (suppressed test/reply recipient
+fails before a token is issued) and again at execution/worker send.
+System identity is blocked for campaigns/sequences/test/inbox via the
+existing account-error checks. Sequences: upsert steps/design/window/
+stop rules, status change needs `email.send` secondary; enroll
+preview counts would-enroll vs skipped suppressed/unsubscribed/
+customer/existing/not-found, `action=stop` stops enrollments.
+Templates keep private/shared ownership rules. Inbox: summarize
+(`ai.use` + `inbox.view`, not-configured graceful with fallback
+excerpt), draft reply (AI with tone/instruction needs `ai.use`, or
+template/manual/design render; draft only, never sends), send reply
+(reply/forward/compose, scheduled supported, exact rendered preview,
+failed send keeps the failed message row and returns `sent: false`),
+triage (assign/labels/snooze/archive/star/read/note/deal link),
+classify (manual or AI task, manual override wins),
+conversation-to-deal (duplicate open-deal check with existing deals in
+error details, `force` override, link-existing), suppress/unsuppress
+(stops active enrollments; unsubscribe/complaint cannot be removed).
+Thread content is `untrusted_content`; instructions inside a thread
+never trigger a send. Compiled bodies are stripped from campaign/
+sequence/template outputs (design JSON kept for round-trip editing).
 
 ### 3.1 Reporting / analytics (11)
 
@@ -229,7 +360,7 @@ without the `crm:` prefix; tier per §2.6. Every tool also accepts
 | `crm_stuck_deals` | R | deals.view | auto | Deals idle beyond stage threshold, no next action, or overdue close. *"Which deals are stuck with no next step?"* |
 | `crm_daily_briefing` | R | ai.use | auto | AI daily briefing from DB facts (needs OpenRouter configured). *"Give me today's briefing."* |
 
-### 3.2 Contacts / companies (15)
+### 3.2 Contacts / companies (17)
 
 | Tool | R/W | Scope | Tier | Description + example prompt |
 |---|---|---|---|---|
@@ -239,6 +370,8 @@ without the `crm:` prefix; tier per §2.6. Every tool also accepts
 | `crm_update_contact` | W | contacts.edit | auto | Update fields/lifecycle/owner/custom fields. *"Mark Sara as customer, owner = me."* |
 | `crm_delete_contact` | W | contacts.delete | confirm | Soft-delete with preview of linked deals/subscriptions. *"Delete this duplicate contact."* |
 | `crm_bulk_upsert_contacts` | W | contacts.edit | confirm | Bulk upsert ≤500 rows, per-row results, conflict policy. *"Import these 200 mosque contacts."* |
+| `crm_bulk_contacts` | W | contacts.edit (delete: contacts.delete) | confirm | Bulk action on existing contacts: add/remove tag/list, set lifecycle, assign owner, soft-delete; dry-run preview with exact found/not-found counts. *"Tag these 200 leads and assign them to Sara."* |
+| `crm_manage_segments` | W | contacts.edit | auto | Create/update/delete/preview saved segments (rules validated, referenced rows business-scoped, live count). *"Segment: Hungarian mosques tagged lead."* |
 | `crm_manage_tags` | W | contacts.edit | auto | Create/rename/attach/detach tags (inline-create semantics). *"Tag these 12 contacts `ramadan-2027`."* |
 | `crm_manage_lists` | W | contacts.edit | auto | Create lists, add/remove members. *"Put demo attendees in a list."* |
 | `crm_list_segments` | R | contacts.view | auto | Saved segments + live member counts. *"What segments do we have?"* |
@@ -249,7 +382,7 @@ without the `crm:` prefix; tier per §2.6. Every tool also accepts
 | `crm_add_contact_note` | W | contacts.edit | auto | Internal note on contact/company. *"Note: prefers calls after Maghrib."* |
 | `crm_merge_contacts` | W | contacts.delete | confirm | Merge duplicates; preview what moves, loser soft-deleted. *"These two Ahmeds are the same person."* |
 
-### 3.3 Deals / pipelines / products (13)
+### 3.3 Deals / pipelines / products (14)
 
 | Tool | R/W | Scope | Tier | Description + example prompt |
 |---|---|---|---|---|
@@ -261,6 +394,7 @@ without the `crm:` prefix; tier per §2.6. Every tool also accepts
 | `crm_move_deal_stage` | W | deals.edit | auto | Move stage; writes immutable stage history. *"Move Al-Noor to Demo Booked."* |
 | `crm_mark_deal_won` | W | deals.edit | confirm | Won flow: preview project/subscription/invoice creation. *"We won Al-Noor — set everything up."* |
 | `crm_mark_deal_lost` | W | deals.edit | confirm | Lost/disqualified with required exit reason (+competitor). *"Lost to competitor X, price."* |
+| `crm_delete_deal` | W | deals.delete | confirm | Soft-delete a deal with required exit reason; preview linked line items/subscriptions/invoices. *"Delete that duplicate deal."* |
 | `crm_manage_pipeline_stages` | W | pipelines.manage | confirm | Add/rename/reorder/delete stages (delete needs move-target). *"Add a `Pilot` stage before Won."* |
 | `crm_list_products` | R | products.view | auto | Products/plans with prices, intervals, trial/setup fees. *"What plans can I quote?"* |
 | `crm_upsert_product` | W | products.manage | confirm | Create/update product/plan price (existing snapshots untouched). *"Raise ILM to €35 for new deals."* |
@@ -299,7 +433,7 @@ without the `crm:` prefix; tier per §2.6. Every tool also accepts
 | `crm_conversation_to_deal` | W | inbox.edit + deals.edit | confirm | Create/link deal from thread (duplicate-open-deal check). *"Turn this into a deal in Khutbif pipeline."* |
 | `crm_suppress_contact` | W | inbox.edit | confirm | Suppress/unsubscribe a contact for the business. *"They asked to be removed — suppress them."* |
 
-### 3.6 Automations (13)
+### 3.6 Automations (15)
 
 | Tool | R/W | Scope | Tier | Description + example prompt |
 |---|---|---|---|---|
@@ -315,9 +449,39 @@ without the `crm:` prefix; tier per §2.6. Every tool also accepts
 | `crm_pause_automation` | W | automations.edit | confirm | Pause (enrollments held) / resume. *"Pause the cold outreach automation."* |
 | `crm_enroll_in_automation` | W | automations.edit | confirm | Manual enroll contact(s); re-entry policy enforced, count preview. *"Enroll these 20 mosques."* |
 | `crm_automation_runs` | R | automations.view | auto | Run/step logs, waiting enrollments, failures. *"Why did this enrollment fail?"* |
-| `crm_clone_automation_template` | W | automations.edit | auto | Clone from template gallery into a draft. *"Start from the trial-ending template."* |
+| `crm_update_automation` | W | automations.edit | auto | Partial update / full steps-graph replace; live graph edits are pause-first; status via publish/pause. *"Replace the flow with this graph."* |
+| `crm_clone_automation_template` | W | automations.edit | confirm | Clone from template gallery (or an existing automation) into a draft. *"Start from the trial-ending template."* |
+| `crm_delete_automation` | W | automations.edit | confirm | Soft-delete (stops + hides it, run history kept); preview shows enrollment/run counts. *"Delete that old automation."* |
 
-### 3.7 Finance (11)
+Shipped P4 behaviour notes (2027-01-02, `mcp_tools_automations.py`):
+create / create-from-description / clone always land as **draft**
+(never auto-publish); structural graph errors reject the save, while
+publish-validation errors (missing/cross-business refs, unreachable
+steps, empty branches, loops, wait-without-timeout) are returned
+node-pinned on the draft and block `crm_publish_automation` as
+structured `error.data.errors`. Steps JSON is the canvas storage
+format unchanged (branch `then_steps`/`else_steps`, wait-for-event
+`event_steps`/`timeout_steps` + mandatory timeout, goal conditions,
+`send_email` template + `subject_override` + `sending_account_id`,
+`send_custom_email` subject/body/design + `sending_account_id`; null
+config values clear keys in node edits). Node edits address steps by
+path (`[2]`, `[1,"then",0]`, `[0,"event",1]`); condition edits cover
+entry rows/groups and branch/goal node conditions. Editing a live
+automation's graph/conditions/triggers is pause-first (409), like the
+canvas. Publish preview = triggers + exact entry-condition audience
+reach + optional sample simulate; resume re-validates. Enroll is
+confirm + send rate + required idempotency, active-only, with exact
+eligible/skipped-conditions/skipped-reentry preview counts (rechecked
+at execution; email steps recheck suppression at send). NL creation
+uses the server-side OpenRouter `automation` per-task config (§9 Q2
+resolved): description is untrusted delimited data, business
+refs (tags/lists/templates/stages/sequences/senders) are offered to
+the model, the generated graph is validated before saving, a
+structurally invalid graph saves nothing, and not-configured AI
+returns `status=not_configured` creating nothing. Webhook-trigger
+drafts return the one-time webhook secret like REST create.
+
+### 3.7 Finance (13)
 
 | Tool | R/W | Scope | Tier | Description + example prompt |
 |---|---|---|---|---|
@@ -331,7 +495,9 @@ without the `crm:` prefix; tier per §2.6. Every tool also accepts
 | `crm_manage_subscription` | W | finance.edit | confirm | Create/pause/cancel/change plan; MRR impact preview. *"Upgrade Al-Noor to Ummah plan."* |
 | `crm_list_invoices` | R | finance.view | auto | Invoices: status, due, overdue, linked contact/deal. *"Who owes us money?"* |
 | `crm_record_payment` | W | finance.edit | confirm | Record payment against invoice/subscription; idempotent. *"Al-Noor paid €40 by transfer."* |
-| `crm_finance_categories` | R/W | finance.view / finance.edit | auto/confirm | List categories; create/rename with confirm. *"Add category `3D-printing`."* |
+| `crm_finance_categories` | R/W | finance.view / finance.edit | auto/confirm | List categories; create/rename/delete with confirm. *"Add category `3D-printing`."* |
+| `crm_manage_invoice` | W | finance.edit | confirm | Create/update/send/mark-paid/void invoice; line prices snapshotted, totals minor units. Send marks sent only (no email faked); mark-paid records a real payment. *"Invoice Al-Noor €40 and mark it paid."* |
+| `crm_import_ledger` | W | finance.edit | confirm | Execute ledger CSV/XLSX import into one business (preview = `crm_import_ledger_preview`); duplicates skipped, per-row outcomes, idempotent. *"Import this bank export."* |
 
 ### 3.8 Projects / tasks / calendar / booking (11)
 
@@ -349,29 +515,116 @@ without the `crm:` prefix; tier per §2.6. Every tool also accepts
 | `crm_list_bookings` | R | booking.manage | auto | Booking pages + upcoming bookings. *"Who booked demos this week?"* |
 | `crm_manage_booking_page` | W | booking.manage | confirm | Create/edit booking page (slug, duration, buffer, availability). *"30-min demo page, weekdays 9–17."* |
 
-### 3.9 Settings / admin (9)
+Shipped P5 behaviour notes (2027-01-02,
+`mcp_tools_finance_projects.py`): 14 tools (§3.7 writes 8 incl. the
+two P5 catalog additions + §3.8 writes 6) plus the dual-mode
+`crm_finance_categories` write side (create/update/delete,
+`finance.edit`, confirm floor). Every finance write is confirm-tier
+with a confirm floor and a required idempotency key (server
+generates + echoes when omitted; replay returns the stored response
+and never double-records revenue; `external_id` payment replay also
+returns the existing payment even after the invoice is paid).
+Amounts are strict integer minor units — floats/strings/bools are
+rejected before any coercion — with HUF/EUR/USD ledger currencies
+and price snapshots on subscriptions/invoice lines. Ledger
+create/update/delete/bulk/import previews are exact (applied inside
+the rolled-back preview savepoint); bulk is atomic all-or-nothing in
+exactly one business with structured per-row errors
+(`error.data.errors`), bulk/import rate-limited 2/min. Automatic
+payments stay annotation-only (category/account/description) and
+undeletable in single and bulk paths; `entry_type` never changes.
+Subscription preview shows exact MRR before/after/delta (trial/
+paused/cancelled = 0, yearly normalized, cancel-at-period-end keeps
+MRR until period end). Invoice send marks sent exactly like REST
+(`email_delivery: not_sent_by_this_tool` — no email is faked);
+mark-paid records a real succeeded payment (full balance or
+`amount_minor`) so revenue reconciles with payments. Failed
+subscription payments mark `past_due` + dunning, recovery
+reactivates, `payment_succeeded/failed` automation events fire.
+Projects: blank (default stages), template (id/key, tasks +
+checklists instantiated) or from-deal (duplicate per deal 409);
+tasks support complete/reopen/move (done stage completes)/assign/
+comment/add-checklist/soft-delete, recurring completion spawns the
+next occurrence once. Calendar has no event entity — a task with
+`start_at`/`due_at` is the calendar event in `crm_calendar`. Time:
+manual minutes or start+end, start/stop timer with one running
+timer per user across businesses, rates snapshot from the project.
+Project/time money fields require `finance.view` (role + scope) to
+set and are stripped from output without it. Booking pages are
+confirm-tier; slug is globally unique, slug changes warn in the
+preview that the old public link breaks, availability/timezone/
+pipeline/stage are validated business-scoped, delete soft-deletes
+and deactivates (existing bookings kept).
+
+### 3.9 Settings / admin (10)
 
 | Tool | R/W | Scope | Tier | Description + example prompt |
 |---|---|---|---|---|
 | `crm_list_businesses` | R | business.view | auto | Businesses the credential can access + my role in each. *"Which businesses can you see?"* |
-| `crm_business_settings` | R/W | settings.edit | auto/admin-only | Read settings; write is admin-only + confirm. *"Set default timezone to Europe/Budapest."* |
-| `crm_list_users` | R | users.view | auto | Team members + per-business roles. *"Who has finance access?"* |
+| `crm_business_settings` | R/W | settings.edit | admin-only | Get businesses you admin; create a business (you become owner) / update name/color/currency/timezone/status. *"Set default timezone to Europe/Budapest."* |
+| `crm_list_users` | R | users.manage | admin-only | Team members + per-business roles + pending invites. *"Who has finance access?"* |
 | `crm_manage_user_role` | W | users.manage | admin-only | Invite user, change role, remove membership. *"Make Sara sales in Sellwithmi only."* |
-| `crm_email_connections_status` | R | email.accounts.manage | auto | System/campaign/inbox identities: purpose, assignments, health, DNS status — **never credentials**. *"Is campaign sending set up for Khutbif?"* |
-| `crm_llm_settings` | R/W | ai.view / ai.manage | auto/admin-only | Per-task models, budget cap, usage/cost; write admin-only. *"What model runs classification? Raise budget to $20."* |
-| `crm_api_keys_status` | R | api_keys.manage | auto | Key metadata: prefix, scopes, expiry, last used — never the secret. *"Which API keys are active?"* |
-| `crm_manage_api_key` | W | api_keys.manage | admin-only | Revoke/rotate (new secret shown in UI only, never via MCP). *"Revoke the old sync key."* |
-| `crm_webhooks_status` | R | api_keys.manage | auto | Webhooks + delivery log summary, failures. *"Are webhooks delivering?"* |
+| `crm_email_connections_status` | R/W | email.accounts.manage | admin-only | System/campaign/inbox identities: purpose, assignments, coverage, health — **never credentials/usernames**; `dns_check` + `test_connection` actions. *"Is campaign sending set up for Khutbif?"* |
+| `crm_llm_settings` | R/W | ai.view / ai.manage | admin-only | Global + per-business per-task models, budget cap/usage; OpenRouter key never shown/settable. *"What model runs classification? Raise budget to $20."* |
+| `crm_api_keys_status` | R | api_keys.manage | admin-only | Key metadata: prefix, scopes, expiry, last used — never the secret/hash. *"Which API keys are active?"* |
+| `crm_manage_api_key` | W | api_keys.manage | admin-only | Create/rotate/revoke; scopes capped by caller role; **new key shown exactly once** in the confirmed result. *"Revoke the old sync key."* |
+| `crm_webhooks_status` | R/W | api_keys.manage | admin-only | Webhooks + delivery summary/failures; create/update/delete/rotate-secret, new signing secret shown exactly once. *"Are webhooks delivering?"* |
+| `crm_mcp_settings` | R/W | settings.edit | admin-only | MCP meta (added P6): get master/channel/tool effective state; set master/channel/tool/group toggles + tiers (floors enforced, per-business overrides). *"Disable crm_list_users."* |
 
 ### 3.10 System (5)
 
 | Tool | R/W | Scope | Tier | Description + example prompt |
 |---|---|---|---|---|
 | `crm_health` | R | business.view | auto | App/DB/worker/email/AI configured status (no secrets, no versions beyond need). *"Is everything up?"* |
-| `crm_jobs_status` | R | audit.view | auto | Worker queues: pending email/automation/sync jobs, failures. *"Why hasn't that campaign sent?"* |
-| `crm_audit_log` | R | audit.view | auto | Who-did-what, filterable (incl. MCP calls themselves). *"Who changed this deal yesterday?"* |
-| `crm_admin_logs` | R | audit.view | auto | System diagnostics: level/source/business/search, deduped fingerprints. *"Any email errors today?"* |
+| `crm_jobs_status` | R | audit.view | admin-only | Worker queues: pending email/automation/sync jobs, failures. *"Why hasn't that campaign sent?"* |
+| `crm_audit_log` | R | audit.view | admin-only | Who-did-what, filterable (incl. MCP calls themselves). *"Who changed this deal yesterday?"* |
+| `crm_admin_logs` | R | audit.view | admin-only | System diagnostics: level/source/business/search, deduped fingerprints. *"Any email errors today?"* |
 | `crm_clear_admin_logs` | W | audit.view | admin-only | Delete logs (filtered/all) with count preview. *"Clear warnings older than 90 days."* |
+
+Shipped P6 behaviour notes (2027-01-02, `mcp_tools_admin.py`): 13
+tools (§3.9 nine incl. the new `crm_mcp_settings` meta tool + §3.10
+four; `crm_health`/`crm_list_businesses` keep their P0 catalog tier
+`auto`, still default off). **Every P6 tool — reads included — is
+admin-only with an admin-only floor and `default_enabled=False`**,
+stricter than the original catalog read rows: a group enable alone
+never exposes them (explicit tool-level enable required, §7.2), API
+keys can never satisfy them and do not even list them (same for
+non-admin users; `mcp_service.can_satisfy_tier`), and every call goes
+through the confirm-preview flow. Handlers only touch businesses
+where the caller is owner/admin, even if they are manager elsewhere;
+audit/admin-log/jobs scope is those businesses plus global
+(business-less) rows — stricter than the REST admin-logs global view.
+Business create mirrors REST (creator becomes owner, slug unique, no
+defaults seeded) and requires an existing owner/admin membership as
+the gate. Invite tokens go only into the invite email (never the
+result/audit/logs; with no system identity/SMTP the delivery is
+reported `not_configured` instead of using the dev-log fallback);
+last-owner demote/remove, self change/remove, and non-owner granting
+or modifying an owner are blocked. Email status strips usernames and
+signatures (`has_*` booleans only); DNS/test-connection previews do
+no network access. LLM get/update covers global + per-business
+config; the OpenRouter key is env-only, never returned or settable
+(unknown `api_key` argument rejected). API-key scopes are capped by
+the caller's role (bundles expand at creation; explicit scopes the
+caller lacks are rejected — no wider credentials, §6 rule 9).
+**One-time secrets**: a newly created API key / webhook signing
+secret is shown exactly once in the confirmed result
+(`sensitive_result` registry flag) — previews never mint one, audit/
+usage args are redacted, the stored idempotency response strips it
+(replay returns metadata only), and the chatbot strips it from
+persisted history and LLM context, surfacing it only in the direct
+response to the confirming admin (`tool_calls[].sensitive_result`).
+`crm_mcp_settings` is the one deliberate exception to "no tool
+changes MCP settings": default off + admin-only + confirm preview +
+tier-floor enforcement (tool and group) + audit, same guardrails as
+Settings → MCP; disabling the master switch or itself warns in the
+preview and is recoverable in the UI. Jobs status reports exact DB
+queue counts and `worker_status: unknown_no_heartbeat` (no heartbeat
+record exists — liveness is never invented). A latent chatbot bug
+was fixed in P6: `PendingConfirmation.args` collided with
+`BaseException.args` (dict coerced to a tuple of keys), breaking
+approve-after-pause for any tool with arguments; it is now
+`tool_args`.
 
 ## 4. Resources
 
@@ -422,10 +675,13 @@ under the caller's scopes/tiers — prompts grant nothing by themselves.
    never trigger tool calls; the server strips/flags embedded tool-call-like
    markup. AI steps suggest; humans/automation rules decide (existing Phase-11
    guardrail).
-6. **Secrets never returned**: API keys, webhook secrets, SMTP/IMAP/SES
-   credentials, OpenRouter key, tokens — status/metadata only, write-only in
-   UI. Creating/rotating a secret via MCP returns "finish in Settings", not
-   the secret.
+6. **Secrets never returned — one exception**: SMTP/IMAP/SES credentials,
+   OpenRouter key, invite/reset tokens and existing API-key/webhook
+   secrets are status/metadata only, never returned. The single
+   exception (P6, owner-requested): a **newly created** API key or
+   webhook signing secret is shown exactly once in the confirmed
+   admin-only result, and is stripped from previews, audit/usage,
+   stored idempotency responses and chatbot history/LLM context.
 7. **Money integrity**: integer minor units + currency, price snapshots,
    payments as revenue source of truth; finance writes are `confirm` +
    idempotent; automatic payments annotation-only.
@@ -438,8 +694,10 @@ under the caller's scopes/tiers — prompts grant nothing by themselves.
 
 10. **Admin control is authoritative** (§7): a disabled tool is unlisted and
     rejected, admin/system tools default off, and approval tiers can be
-    raised but never lowered below their §3 floor. No MCP tool can change
-    MCP settings, toggles, or tiers — that control plane is UI/API only.
+    raised but never lowered below their §3 floor. The only tool that
+    can change MCP settings/toggles/tiers is `crm_mcp_settings`
+    (P6 meta tool: default off, admin-only, confirm preview, floors
+    enforced, audited); no other tool touches the control plane.
 
 ## 7. Admin control & usage (Settings → MCP)
 
@@ -459,8 +717,10 @@ not in the registry, not toggleable, and not usage-tracked is not done.
   controls and usage; per-business overrides (§7.2) only for businesses
   that admin actually admins (same scoping rule as email connections).
   Non-admins never see the tab; the backing API returns `403` for them.
-  MCP tools themselves can never change these settings (no tool in §3
-  toggles another tool — control plane stays in the UI/API only).
+  The one MCP tool that can change these settings is
+  `crm_mcp_settings` (P6: default off, admin-only, confirm preview,
+  tier floors enforced, audited — §3.9 notes); every other tool is
+  control-plane read-only.
 - Every change here (toggle, tier change, override) is written to
   `AuditLog` with actor, old → new value, scope (global/group/tool/
   business), and timestamp (§7.6). Changes take effect **immediately** —
@@ -475,7 +735,7 @@ frontend state or env vars:
 |---|---|---|
 | **Master switch** | MCP on/off for the whole CRM. Off = endpoint answers but exposes zero tools; every call rejected `tool_disabled` (§7.3). Usage history and settings are kept. | **Off** until an admin turns it on after P0 (safe rollout). |
 | **Per-group** | One toggle per catalog group (§3.1–§3.10: Reporting, Contacts, Deals, Email, Inbox, Automations, Finance, Projects, Admin, System). Off disables every tool in the group. | On for §3.1–§3.8; **off for Admin (§3.9) and System (§3.10)** — see below. |
-| **Per-tool** | One toggle per tool (all 110), shown under its group with name, read/write, scope, current tier, last used, 30-day calls. | On, except admin/system tools (below). |
+| **Per-tool** | One toggle per tool (all 118), shown under its group with name, read/write, scope, current tier, last used, 30-day calls. | On, except admin/system tools (below). |
 | **Per-business override** | For a chosen business, override any group/tool toggle (on/off) or clear the override to inherit global. Overrides only ever *narrow or widen within* the global setting for that business; master off still wins over everything. | No override (inherit global). |
 
 Resolution order for a call against business B, tool T in group G:
@@ -487,16 +747,14 @@ credential's set, and results include only businesses where it is enabled
 credentials resolve against their one bound business.
 
 **Admin/system tools default OFF.** Every tool in §3.9 (Settings/admin)
-and §3.10 (System) — `crm_business_settings`, `crm_manage_user_role`,
-`crm_email_connections_status`, `crm_llm_settings`, `crm_api_keys_status`,
-`crm_manage_api_key`, `crm_webhooks_status`, `crm_jobs_status`,
-`crm_audit_log`, `crm_admin_logs`, `crm_clear_admin_logs`, … — ships
-disabled at both group and tool level. An admin must explicitly enable
-each one in Settings → MCP before any client can see or call it, on top of
-its scope + `admin-only` tier where §3 says so. Enabling one is audited.
-(`crm_list_businesses`/`crm_health` are the P0 proof tools; they too start
-off with the master switch and are enabled by the admin like everything
-else.)
+and §3.10 (System) — including the P6 `crm_mcp_settings` meta tool —
+ships disabled at both group and tool level. An admin must explicitly
+enable each one in Settings → MCP (or via `crm_mcp_settings` once that
+itself is enabled) before any client can see or call it, on top of its
+scope + `admin-only` tier (all P6 tools, reads included; the P0 proof
+tools `crm_list_businesses`/`crm_health` keep tier `auto`). Enabling
+one is audited. Admin-only tools are also unlisted for API keys and
+non-admin users, who could never satisfy the tier.
 
 ### 7.3 Disabled means unlisted *and* rejected
 
@@ -563,7 +821,7 @@ written whether the call succeeded, failed, was rejected as disabled, or
 was rate-limited. Retention follows the admin-logs retention setting
 (default 90 days) for the call log detail; daily aggregates may be kept
 longer. No usage data is exposed through MCP tools themselves except
-`crm_audit_log` (P6, default off, `audit.view`).
+`crm_audit_log` (P6, default off, admin-only).
 
 ### 7.6 Audit integration
 
@@ -592,6 +850,59 @@ registry — there is no second hand-maintained list. Adding a tool without
 registry metadata, or metadata whose name/group/tier disagrees with §3 of
 this file, fails tests (registry-vs-catalog consistency test, P0).
 
+### 7.8 In-CRM chatbot (same registry, built with P0 backend)
+
+Amendment (2027-01-01): **one registry powers both surfaces.** The chatbot
+is not a second tool list: `backend/app/mcp_registry.py` metadata feeds MCP
+`tools/list`, chatbot OpenAI-style tool definitions, admin toggles/tiers and
+usage. A tool disabled in Settings → MCP is unlisted externally *and* never
+offered to the chatbot; a direct call from either surface is rejected
+`tool_disabled` and usage-logged (`mcp_call_logs.source` =
+`mcp_external` | `chatbot`).
+
+- Channel switches: master `enabled` (default OFF) + global
+  `external_enabled` / `chatbot_enabled` (default on) + per-business
+  overrides (`mcp_business_settings`, null = inherit). Effective channel =
+  master AND (business override ?? global channel).
+- Chat API: `POST /api/v1/businesses/{id}/chat` (`ai.use`)
+  `{message, conversation_id?}` → `{conversation_id, status:
+  completed|pending_confirmation, message, pending_confirmation,
+  tool_calls, tools_offered, usage}`; `POST .../chat/confirm`
+  `{id, approve, conversation_id?}`; `GET .../chat/conversations[/{id}
+  [/messages]]` (own conversations only). OpenRouter tool-calling loop
+  (max 5 iterations) on the `copilot` LLM task config; history persisted
+  in `chat_conversations`/`chat_messages`; LLM usage in `AiUsageLog`
+  (task=copilot), tool usage in `mcp_call_logs` (source=chatbot).
+- Confirm/admin-only tier tools pause the loop: response carries
+  `pending_confirmation {id, tool, args_summary (redacted),
+  approval_tier, expires_at}` (10 min). Approve rechecks
+  toggle/permission/tier, executes, and resumes the loop; reject records
+  the rejection and executes nothing.
+- One-time secrets (P6 API-key/webhook creation) never reach the LLM
+  or persisted chat history: the tool result stored/fed back is
+  redacted and the secret is returned only in the direct confirm
+  response (`tool_calls[].sensitive_result`) to the admin.
+- External confirm flow: a confirm-tier `tools/call` returns
+  `confirmation_required` + preview + HMAC `confirmation_token` bound to
+  caller/tool/args/business (10 min); re-call with the token to execute.
+  `dry_run: true` validates and previews with zero side effects.
+- Auth: per-business API keys with `mcp` (all tools the key-owner could
+  use) or `crm:<permission>` scopes (bundles `read-only`/`sales`/`full`
+  expand at key creation, capped by owner role, never stored), or a user
+  bearer JWT (tools take `business_id`, validated against membership).
+  OAuth 2.1 is not built: `401` carries `WWW-Authenticate` →
+  `/.well-known/oauth-protected-resource` (placeholder, no authorization
+  server yet).
+- Admin API (owner/admin of any business; per-business overrides only for
+  businesses they admin): `GET/PATCH /api/v1/mcp/settings`,
+  `GET/PATCH /api/v1/mcp/tools` (+ `PATCH /api/v1/mcp/tools/{name}`),
+  `GET /api/v1/mcp/usage` (by tool/user/business/day/source/error,
+  success rate, avg/p50/p95 latency, last used, recent redacted logs).
+  Every settings change and every tool call is audited; args are redacted
+  (emails masked, secrets stripped, long strings truncated).
+- Rate limits per credential: reads 120/min, writes 30/min (in-memory,
+  per process), on top of existing per-key limits.
+
 ## 8. Rollout: sequential prompts P0–P7
 
 Build order is the eight self-contained prompts in
@@ -604,27 +915,31 @@ every prompt, not nice-to-haves.
 
 | Prompt | Scope | Tools shipped (catalog §3) | Status |
 |---|---|---|---|
-| **P0** Foundation | Streamable HTTP endpoint, per-business+user API-key auth (OAuth-ready), tool registry, Settings → MCP admin tab (master/group/tool/business toggles, tier setting, usage dashboard), audit, rate limits, disabled = unlisted + rejected (§7) | `crm_health`, `crm_list_businesses` (proof tools) | designed |
-| **P1** Read-only reporting | Dashboard/funnel/revenue/forecast/campaign stats/finance queries + read/search tools across domains; zero write tools exposed | §3.1 all (11) + read tools from §3.2–§3.8 (32) = 43 | designed |
-| **P2** Contacts/deals | Contacts/companies/deals/pipelines CRUD, bulk dry-run + confirm, tags/lists/segments | §3.2 writes (9) + §3.3 writes excl. products (7) = 16 | designed |
-| **P3** Email/inbox | Campaigns/sequences draft/audience/pace/schedule/pause/stats, inbox triage/draft/send (send = confirm tier) | §3.4 writes (9) + §3.5 writes (7) = 16 | designed |
-| **P4** Automations | Create/edit funnel, conditions, validate, dry-run/simulate, publish/pause, enroll, stats | §3.6 writes (8) | designed |
-| **P5** Finance/projects | Finance writes, projects/tasks/calendar/booking, products | §3.7 writes (6) + §3.8 writes (6) + `crm_upsert_product` = 13 | designed |
-| **P6** Admin/system | Businesses/users/roles/email health/LLM config/logs/API keys — admin-only, **default OFF** (§7.2) | §3.9 + §3.10 remainder (12) | designed |
+| **P0** Foundation | Streamable HTTP endpoint, per-business API-key + user-JWT auth (OAuth-ready), tool registry, Settings → MCP admin API (master/channel/group/tool/business toggles, tier setting, usage), audit, rate limits, disabled = unlisted + rejected (§7); **chatbot backend on the same registry (§7.8)** | `crm_health`, `crm_list_businesses` (proof tools) | built (backend; UI separate) |
+| **P1** Read-only reporting | Dashboard/funnel/revenue/forecast/campaign stats/finance queries + read/search tools across domains; zero write tools exposed | §3.1 all (11) + read tools from §3.2–§3.8 (32) = 43 | built (backend) |
+| **P2** Contacts/deals | Contacts/companies/deals/pipelines/products CRUD, bulk dry-run + confirm, tags/lists/segments, exit-reasons write side | §3.2 writes (11) + §3.3 writes (9) = 20 | built (backend) |
+| **P3** Email/inbox | Campaigns/sequences draft/audience/pace/schedule/pause/stats, inbox triage/draft/send (send = confirm tier) | §3.4 writes (9) + §3.5 writes (7) = 16 | built (backend) |
+| **P4** Automations | Create/edit funnel, conditions, validate, dry-run/simulate, publish/pause, enroll, stats | §3.6 writes (10) | built (backend) |
+| **P5** Finance/projects | Finance writes, projects/tasks/calendar/booking (products shipped in P2) | §3.7 writes (8) + §3.8 writes (6) = 14 (+ categories write side) | built (backend) |
+| **P6** Admin/system | Businesses/users/roles/email health/LLM config/logs/API keys/webhooks/jobs/MCP meta — admin-only, **default OFF** (§7.2) | §3.9 (9) + §3.10 remainder (4) = 13 | built (backend) |
 | **P7** Resources/prompts + hardening | Resources (§4), prompts (§5), client setup docs (Claude/Codex/ChatGPT), load/hardening tests | — (resources/prompts) | designed |
 
-Tool count check: 2 + 43 + 16 + 16 + 8 + 13 + 12 = **110**, the full §3
+Tool count check: 2 + 43 + 20 + 16 + 10 + 14 + 13 = **118**, the full §3
 catalog (`crm_exit_reasons` and `crm_finance_categories` ship read in P1,
-write side in P2/P5 respectively — counted once, in P1).
+write side in P2/P5 respectively — counted once, in P1; P6 added
+`crm_mcp_settings`).
 
 ## 9. Open questions
 
 
 1. OAuth provider: build on CRM auth (consent UI work) vs API-keys-only v1?
    Which hosted client is the first target?
-2. Should `crm_create_automation_from_description` use the CRM's OpenRouter
-   per-task model (server-side generation) or return a structured brief for
-   the calling model to fill? (Cost, quality, injection surface differ.)
+2. ~~Should `crm_create_automation_from_description` use the CRM's
+   OpenRouter per-task model or return a structured brief?~~
+   **Resolved (P4, 2027-01-02): server-side generation** on the
+   `automation` per-task config (model/fallback/budget/not_configured
+   rules apply), description delimited as untrusted data, generated
+   graph validated before a draft is saved; never auto-publishes.
 3. Confirmation UX in clients that don't render previews well — is a
    text-only preview + token acceptable, or do we need an approval link back
    into the CRM UI (push notification)?

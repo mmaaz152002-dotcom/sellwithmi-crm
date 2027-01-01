@@ -1,7 +1,7 @@
 # MCP-PROMPTS.md — Sequential Coding-Agent Prompts P0–P7 (MCP Build)
 
 > **What this is:** eight self-contained prompts that build the MCP server
-> designed in [`docs/MCP.md`](MCP.md) (110-tool catalog §3, admin control &
+> designed in [`docs/MCP.md`](MCP.md) (118-tool catalog §3, admin control &
 > usage §7). Paste **one prompt per coding-agent session**, strictly in
 > order **P0 → P7**. Do not start a prompt until the previous prompt's done
 > criteria pass and its commit is pushed. Each prompt is one separate
@@ -12,8 +12,15 @@
 > Tool names/scopes/tiers below are copied from the `MCP.md` §3 catalog;
 > the catalog is the source of truth.
 >
-> **Status:** all prompts `designed`, none built. Each prompt updates its
-> status here and in `docs/MCP.md` (§1.2, §8) when it ships.
+> **Status:** P0 backend + P0.5 chatbot backend + P1 read-only tools
+> (43) + P2 contacts/deals write tools (20) + P3 email/inbox/
+> campaigns/sequences tools (16) + P4 automations tools (10) + P5
+> finance/projects tools (14) + P6 admin/system tools (13, registry
+> total 118, catalog 118)
+> `built` (2027-01-02, migrations 0022 + 0023 idempotency; Settings →
+> MCP / chatbot UI integrated separately, master switch defaults
+> OFF). P7 `designed`. Each prompt updates its status here and in
+> `docs/MCP.md` (§1.2, §8) when it ships.
 
 ## How to run each prompt
 
@@ -187,6 +194,32 @@ P0 only. Stop and report; do not start P1.
 
 ---
 
+
+## P0.5 — In-CRM chatbot backend (same registry) — BUILT with P0 backend
+
+```text
+Amendment to P0 (built 2027-01-01, migration 0022): the same tool
+registry powers external MCP and the in-CRM chatbot - no second tool
+list. Backend: POST /api/v1/businesses/{id}/chat (ai.use) +
+POST .../chat/confirm {id, approve} + GET conversations/messages;
+OpenRouter tool-calling loop (copilot task config, max 5 iterations,
+fake-transport injectable via ai_service.set_transport); tools offered =
+enabled on the chatbot channel for that business AND permitted for the
+caller (disabled = never offered, direct call = tool_disabled);
+confirm/admin-only tools pause with pending_confirmation
+{id, tool, args_summary, approval_tier, expires_at}, approve rechecks
+toggles and resumes, reject executes nothing; history persisted
+(chat_conversations/chat_messages); LLM usage in AiUsageLog
+(task=copilot), tool usage in mcp_call_logs (source=chatbot).
+Channel switches: master (default OFF) + external/chatbot global +
+per-business overrides, managed via GET/PATCH /api/v1/mcp/settings.
+UI (chat drawer + Settings -> MCP tab) is a separate frontend task
+consuming these APIs. Tests: backend/tests/test_chatbot.py +
+test_mcp_foundation.py. See docs/MCP.md section 7.8.
+```
+
+---
+
 ## P1 — Read-only reporting + search (43 tools)
 
 ```text
@@ -275,7 +308,15 @@ commit. Separate commit + push for P1 only. Stop; do not start P2.
 
 ---
 
-## P2 — Contacts / companies / deals / pipelines CRUD + bulk (16 tools)
+## P2 — Contacts / companies / deals / pipelines CRUD + bulk (20 tools) — BUILT
+
+> Built 2027-01-01 (backend only): the 16 catalog tools below plus
+> `crm_bulk_contacts` (bulk tag/list/lifecycle/owner/delete),
+> `crm_manage_segments`, `crm_delete_deal`, and `crm_upsert_product`
+> pulled forward from P5; `crm_exit_reasons` write side shipped as a
+> dual-mode tool. Exact previews run in a rolled-back savepoint;
+> write idempotency via `mcp_idempotency_records` (migration 0023).
+> Tests: `backend/tests/test_mcp_p2.py`.
 
 ```text
 You are working in the agency CRM repo. Build MCP prompt P2 (contacts/
@@ -434,7 +475,7 @@ same commit. Separate commit + push for P3 only. Stop; do not start P4.
 
 ---
 
-## P4 — Automations (8 tools)
+## P4 — Automations (10 tools) — built (backend, 2027-01-02)
 
 ```text
 You are working in the agency CRM repo. Build MCP prompt P4 (automations
@@ -452,7 +493,8 @@ the automation builder status in AGENTS.md (canvas, conditions,
 wait-for-event, goal, publish validation). MCP.md wins over this prompt;
 fix this file in the same commit if they disagree.
 
-SCOPE — ship exactly these 8 write tools over the existing automation
+SCOPE — ship exactly these 10 write tools (update + delete added
+2027-01-02; clone/delete are confirm-tier) over the existing automation
 service/engine (triggers, AND/OR conditions, steps graph, wait-for-event,
 goal/exit, re-entry policy, loop/depth limits — identical rules to the
 UI builder, publish-time reference checks reused not duplicated):
@@ -473,7 +515,11 @@ UI builder, publish-time reference checks reused not duplicated):
 - crm_pause_automation (confirm; pause holds enrollments / resume).
 - crm_enroll_in_automation (confirm; re-entry policy enforced, count
   preview, confirm required above 50 contacts per MCP.md §6).
-- crm_clone_automation_template (auto; template gallery → draft).
+- crm_update_automation (auto; partial update / full steps-graph
+  replace, pause-first for live graph edits).
+- crm_clone_automation_template (confirm; template gallery or existing
+  automation → draft).
+- crm_delete_automation (confirm; soft-delete, counts preview).
 Scopes/tiers exactly as MCP.md §3.6. Drafts autosave-equivalent: invalid
 drafts may exist, publish is the gate. Self-trigger/loop protection and
 suppression rechecks inside email actions apply identically to
@@ -507,7 +553,7 @@ TESTS (run and report actual results):
   validate + simulate, publish after confirm, enroll a test contact,
   check runs + Usage.
 
-DONE CRITERIA: 8 tools built/tested/registered; NL-built automation
+DONE CRITERIA: 10 tools built/tested/registered; NL-built automation
 validates + simulates before publish is offered; publish impossible
 without confirm; canvas compatibility proven; docs updated; summary
 done/tests/verify/limitations/next step (P5, not started).
@@ -520,7 +566,15 @@ only. Stop; do not start P5.
 
 ---
 
-## P5 — Finance / projects / tasks / calendar / products (13 tools)
+## P5 — Finance / projects / tasks / calendar (14 tools; products shipped in P2) — BUILT
+
+> Built 2027-01-02 (backend only): the 12 catalog tools below plus
+> `crm_manage_invoice` (create/update/send/mark-paid/void) and
+> `crm_import_ledger` (execute side of the P1 preview) added to the
+> catalog; `crm_finance_categories` write side shipped as a
+> dual-mode tool. Registry total 105, catalog 117. Finance writes
+> confirm + required idempotency; calendar event = task with
+> start_at/due_at (no calendar entity exists).
 
 ```text
 You are working in the agency CRM repo. Build MCP prompt P5 (finance
@@ -535,7 +589,7 @@ Follow AGENTS.md workflow/non-negotiables (money = integer minor units +
 currency, price snapshots, payments = revenue source of truth). MCP.md
 wins over this prompt; fix this file in the same commit if they disagree.
 
-SCOPE — ship exactly these 13 write tools over existing finance/projects
+SCOPE — ship exactly these 12 write tools over existing finance/projects
 services:
 - Finance §3.7 writes (6): crm_create_ledger_entry (confirm; amount
   minor units + currency preview), crm_update_ledger_entry (confirm;
@@ -553,8 +607,8 @@ services:
   crm_log_time (auto; manual entry / start-stop, one running timer per
   user), crm_manage_booking_page (confirm; slug/duration/buffer/
   availability).
-- Products §3.3 (1): crm_upsert_product (confirm; create/update product/
-  plan price — existing deal/subscription/invoice snapshots untouched).
+- Products §3.3: crm_upsert_product already shipped in P2 — do not
+  duplicate it.
 Scopes/tiers exactly as MCP.md §3. Finance writes are confirm +
 idempotent, never auto. Calendar reads shipped in P1 (crm_calendar);
 P5 adds no calendar write tool beyond tasks/bookings above. Booking-page
@@ -582,11 +636,11 @@ TESTS (run and report actual results):
   and unlisted); cross-business invoice/project/product ids =
   not_found; disabled = unlisted + tool_disabled; audit rows; money
   never float in any response; registry-vs-catalog consistency updated
-  (110 − P6 remainder registered).
+  (117 − P6 remainder registered).
 - Manual verify: record a test payment after confirm, check revenue
   report + Usage; create project + task via MCP, see them in UI.
 
-DONE CRITERIA: 13 tools (+ categories write) built/tested/registered;
+DONE CRITERIA: 12 tools (+ categories write) built/tested/registered;
 money integrity + idempotency proven; docs updated; summary
 done/tests/verify/limitations/next step (P6, not started).
 
@@ -598,7 +652,21 @@ start P6.
 
 ---
 
-## P6 — Admin / system (12 tools, admin-only, default OFF)
+## P6 — Admin / system (13 tools, admin-only, default OFF) — BUILT
+
+> Built 2027-01-02 (backend only): the 12 catalog tools below plus
+> `crm_mcp_settings` (MCP meta get/toggle, added to the catalog in
+> P6 at the owner's request — the one exception to "no tool changes
+> MCP settings", with default-off + admin-only + confirm + floor +
+> audit guardrails). Owner-directed deviations from the original
+> prompt text below, recorded in docs/MCP.md §3.9 notes: **all** P6
+> tools incl. reads are admin-only tier/floor (API keys rejected and
+> unlisted, non-admin users likewise); a newly created API key /
+> webhook signing secret **is** shown exactly once in the confirmed
+> result (stripped from preview/audit/usage/idempotency replay/chat
+> history+LLM); business create/update, webhook create/update/
+> delete/rotate and email DNS/test-connection actions are included.
+> Registry total 118. Tests: `backend/tests/test_mcp_p6.py`.
 
 ```text
 You are working in the agency CRM repo. Build MCP prompt P6 (admin/
@@ -661,13 +729,13 @@ TESTS (run and report actual results):
   own; clear-logs preview count exact + confirm required; jobs status
   honest when worker down; cross-business admin scoping (admin of A
   cannot manage B); disabled-after-enable returns to unlisted+rejected;
-  registry-vs-catalog consistency now covers all 110 tools.
+  registry-vs-catalog consistency now covers all 117 tools.
 - Manual verify: with everything default, tools/list shows no admin/
   system tools; enable crm_audit_log only, call it, disable it again;
   check Settings → MCP Usage + audit for the enable/disable/call rows.
 
 DONE CRITERIA: 12 tools built/tested/registered, default OFF proven,
-admin-only + secret-absence proven; full 110-tool catalog now shipped;
+admin-only + secret-absence proven; full 117-tool catalog now shipped;
 docs updated; summary done/tests/verify/limitations/next step (P7, not
 started).
 
@@ -683,7 +751,7 @@ commit. Separate commit + push for P6 only. Stop; do not start P7.
 ```text
 You are working in the agency CRM repo. Build MCP prompt P7 (resources,
 prompts, client setup, hardening) only — the final MCP prompt.
-Prerequisites: P0–P6 built, tested, pushed (all 110 tools live). No new
+Prerequisites: P0–P6 built, tested, pushed (all 118 tools live). No new
 catalog tools in P7; if hardening finds a tool bug, fix it in this
 prompt and note it in docs/MCP.md.
 
@@ -730,7 +798,7 @@ SCOPE — build exactly this:
    rate-limit behavior under burst; concurrent calls + idempotency under
    retry storms; large-list pagination performance (contacts/ledger/
    recipients/logs at realistic volume — report measured p50/p95, do
-   not guess); audit/usage write overhead; secret-scan across all 110
+   not guess); audit/usage write overhead; secret-scan across all 118
    tools + resources (responses/logs/usage); prompt-injection suite
    (email/note/form content instructing sends/deletes/role changes
    executes nothing); dependency + version pinning per BACKEND.md.
@@ -751,7 +819,7 @@ TESTS (run and report actual results):
   structured errors, never 500-with-details; load test script + measured
   results recorded (calls/sec, p50/p95, error rate) in the summary and
   docs/MCP.md; full backend suite + frontend build pass; registry-vs-
-  catalog consistency covers 110 tools + resources + prompts.
+  catalog consistency covers 118 tools + resources + prompts.
 - Manual verify: connect one real client (Claude or Codex) with a
   read-only key, run weekly_report, confirm numbers match the dashboard,
   disable Reporting group and confirm tools/resources vanish, re-enable,
@@ -776,16 +844,17 @@ for P7 only. Stop and report MCP complete.
 
 | Prompt | Scope | Tools | Status |
 |---|---|---|---|
-| P0 | Foundation: endpoint, auth, registry, Settings → MCP, usage, audit | 2 proof | designed |
-| P1 | Read-only reporting + search | 43 | designed |
-| P2 | Contacts/companies/deals/pipelines CRUD + bulk | 16 | designed |
-| P3 | Email/inbox/campaigns/sequences | 16 | designed |
-| P4 | Automations | 8 | designed |
-| P5 | Finance/projects/tasks/calendar/products | 13 | designed |
-| P6 | Admin/system (default OFF) | 12 | designed |
+| P0 | Foundation: endpoint, auth, registry, Settings → MCP API, usage, audit | 2 proof | built (backend) |
+| P0.5 | In-CRM chatbot backend on the same registry (confirm pause/resume) | — (uses registry) | built (backend) |
+| P1 | Read-only reporting + search | 43 | built (backend) |
+| P2 | Contacts/companies/deals/pipelines/products CRUD + bulk | 20 | built (backend) |
+| P3 | Email/inbox/campaigns/sequences | 16 | built (backend) |
+| P4 | Automations | 10 | built (backend) |
+| P5 | Finance/projects/tasks/calendar | 14 | built (backend) |
+| P6 | Admin/system (default OFF) | 13 | built (backend) |
 | P7 | Resources + prompts, client docs, hardening | — | designed |
 
-Total catalog tools: 2 + 43 + 16 + 16 + 8 + 13 + 12 = **110**
+Total catalog tools: 2 + 43 + 20 + 16 + 10 + 14 + 13 = **118**
 (`crm_exit_reasons` / `crm_finance_categories` read in P1, write side
 extended in P2/P5 — counted once). Design: [`docs/MCP.md`](MCP.md) §3
 catalog, §7 admin control & usage, §8 rollout.

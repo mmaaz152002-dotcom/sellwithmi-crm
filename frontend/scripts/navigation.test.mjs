@@ -41,7 +41,7 @@ test("specific business: full menu subject to that business's role", () => {
   const memberships = [m("a", "owner"), m("b", "viewer")];
   assert.deepEqual(labels("a", memberships),
     ["Dashboard", "Calendar", "Contacts", "Pipeline", "Inbox", "Products",
-     "Email", "Automations", "Projects", "Finance", "Settings"]);
+     "Email", "Automations", "Projects", "Finance", "Assistant", "Settings"]);
   // Viewer in b: no Inbox/Email/Automations/Finance even though owner in a.
   assert.deepEqual(labels("b", memberships),
     ["Dashboard", "Calendar", "Contacts", "Pipeline", "Products",
@@ -56,7 +56,7 @@ test("role menus: team, finance, sales", () => {
      "Projects", "Finance", "Settings"]);
   assert.deepEqual(labels("a", [m("a", "sales")]),
     ["Dashboard", "Calendar", "Contacts", "Pipeline", "Inbox", "Products",
-     "Email", "Automations", "Projects", "Settings"]);
+     "Email", "Automations", "Projects", "Assistant", "Settings"]);
 });
 
 test("All Businesses permission is any-membership (aggregate scope)", () => {
@@ -128,7 +128,7 @@ test("mobile bottom nav fills gaps from visible items", () => {
 test("settings tabs: Email + Logs only Owner/Admin in All Businesses", () => {
   const admin = [m("a", "admin")];
   assert.deepEqual(visibleSettingsTabs("all", admin).map((t) => t.id),
-    ["general", "llm", "email", "logs"]);
+    ["general", "llm", "email", "logs", "mcp"]);
   assert.deepEqual(visibleSettingsTabs("a", admin).map((t) => t.id),
     ["general", "llm"]);
   assert.deepEqual(visibleSettingsTabs("all", [m("a", "manager")])

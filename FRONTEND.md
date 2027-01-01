@@ -262,6 +262,29 @@ removed. Test/enroll panel: contact picker, dry-run (would-do steps, no
 side effects) vs real enroll, inline step results. Process-due / run-scans
 buttons show raw result. Contact profile overview has enroll/dry-run card.
 AI step classify/summarize/draft (Phase 11).
+Node-config panel (2027-01-02 deep review): drag-resizable from its left
+edge (grip handle, 320-1180px capped at 92% viewport, arrow keys resize,
+Home/double-click resets), two widths remembered per user in
+localStorage (`crm-automation-panel:<user_id>`, pure
+`lib/automationPanel.ts` + `npm run test:panel`): normal steps 400px
+default, email-editor steps (send_custom_email, send_email in custom
+mode) 860px default with a full-screen expand toggle (Esc exits; editor
+state survives). Under `sm` the panel is a bottom sheet (82dvh), no drag
+handle. The shared EmailBlockEditor is container-aware (`@container`):
+canvas + 300px settings side-by-side only when the editor itself is
+>=760px wide, otherwise settings stack below — never keyed to viewport
+breakpoints, so narrow panels/modals stay usable. Send-email step has
+explicit Template | Custom mode, sender picker (campaign identities,
+business-default fallback, empty state points to Settings -> Email),
+template preview iframe + optional subject override; custom email shows
+the same block editor with preview desktop/mobile/dark + send-test.
+Insert palette is searchable with per-action descriptions. Condition
+builder covers every backend field grouped Contact/Deal/Email &
+subscription with name pickers (owner/company/pipeline stored as ids),
+chip multi-select for "is one of", and empty-value warnings. Wait
+durations are days/hours/minutes; wait-until converts UTC<->local
+correctly. Move/won stage pickers store the stage name (matched in the
+deal's own pipeline at runtime; lost stages hidden for move).
 
 Projects (Phase 10): /projects tabs Projects / My Tasks / Calendar /
 Templates. All-Businesses shows project cards + My Tasks + calendar
@@ -484,6 +507,8 @@ state until hidden; never persisted in frontend storage.
   toggle + HTML import as block, preview desktop/mobile/dark (dark
   forces the compiled media query) + plain text + send test, checks
   tab (warnings, link checker, HTML size).
+- Layout is container-query based (see Automations panel note): the
+  settings column appears only at >=760px editor width.
 - Design compiles server-side (debounced) — preview/checks match sent
   mail; parent forms persist design_json + compiled html/text.
   Undo/redo history, autosave draft for existing template/campaign
