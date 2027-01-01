@@ -434,8 +434,15 @@ def send_system_email(db: Session, to_email: str, subject: str, body: str) -> bo
         try:
             send_via_identity(db, ident, to_email, subject, body)
             return True
-        except Exception:
-            pass  # fall back to env SMTP below; reset/invite must still go out
+        except Exception as exc:
+            from .system_log_service import log_system_event
+            log_system_event(db, level="error", source="email",
+                             message=f"System identity send failed, falling "
+                                     f"back to env SMTP: {exc}",
+                             exc=exc,
+                             context={"identity_id": ident.id,
+                                      "from_email": ident.from_email})
+            # fall back to env SMTP below; reset/invite must still go out
     from .security import send_email as env_send_email
     env_send_email(to_email, subject, body)
     return False
@@ -748,6 +755,15 @@ def process_ses_notification(db: Session, message: dict) -> dict:
                         cb = None
                 suppress(db, business_id, email, reason, cb, details)
                 suppressed += 1
+    if reason and suppressed:
+        from .system_log_service import log_warning
+        for business_id in business_ids:
+            log_warning(db, source="email",
+                        message=f"SES {kind.lower()} received "
+                                f"({suppressed} suppressed)",
+                        business_id=business_id,
+                        context={"kind": kind.lower(), "details": details,
+                                 "suppressed": suppressed})
     audit(db, action=f"email.ses_{kind.lower()}", entity_type="email_webhook",
           details={"businesses": sorted(business_ids), "suppressed": suppressed})
     return {"ok": True, "type": kind.lower(), "suppressed": suppressed,

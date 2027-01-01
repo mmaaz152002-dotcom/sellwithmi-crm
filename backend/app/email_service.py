@@ -16,6 +16,7 @@ from cryptography.fernet import Fernet, InvalidToken
 from sqlalchemy.orm import Session
 
 from .config import get_settings
+from .system_log_service import log_system_event
 from .models import (Business, BusinessEmailFooter, ContactBusiness, CustomField,
                      CustomFieldValue, EmailCampaign, EmailIdentity,
                      EmailIdentityAssignment, EmailJob, EmailSend, EmailSequence,
@@ -827,6 +828,12 @@ def _deliver(db: Session, send: EmailSend, account: SendingAccount, subject: str
         return True
     except Exception as exc:  # provider failure must not corrupt state
         send.status = "failed"; send.error = str(exc)[:500]
+        log_system_event(db, level="error", source="email",
+                         message=f"Email send failed ({account.provider}): {exc}",
+                         exc=exc, business_id=send.business_id, user_id=user_id,
+                         context={"send_id": send.id,
+                                  "sending_account_id": account.id,
+                                  "provider": account.provider})
         return False
 
 def _guard_recipient(db, business_id, cb) -> str | None:
@@ -1009,6 +1016,13 @@ def process_due_jobs(db: Session, limit: int = 50, sender=send_smtp) -> list[dic
         except Exception as exc:
             job.status = "pending" if job.attempts < 5 else "failed"
             job.last_error = str(exc)[:500]
+            log_system_event(db, level="error" if job.status == "failed" else "warning",
+                             source="worker",
+                             message=f"Email job {job.job_type} failed "
+                                     f"(attempt {job.attempts}): {exc}",
+                             exc=exc, business_id=job.business_id,
+                             context={"job_id": job.id, "job_type": job.job_type,
+                                      "attempts": job.attempts})
             job.run_at = now() + timedelta(minutes=5 * job.attempts)
             results.append({"job_id": job.id, "type": job.job_type, "error": str(exc)[:200]})
         db.commit()

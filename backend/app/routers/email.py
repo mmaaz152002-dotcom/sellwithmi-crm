@@ -34,6 +34,7 @@ from ..models import (Business, BusinessEmailFooter, ContactBusiness,
                       SequenceEnrollment, SequenceStep, Suppression,
                       TimelineEvent, User, UserBusinessSignature)
 from ..permissions import has_permission
+from ..system_log_service import log_system_event, log_warning
 from ..email_connections_service import (campaign_account_error,
                                          can_access_conversation,
                                          ensure_identity_for_account,
@@ -369,6 +370,12 @@ def test_connection(business_id: str, account_id: str,
         a.health_status = "ok"; a.health_message = "SMTP connection OK"
     except Exception as exc:
         a.health_status = "error"; a.health_message = str(exc)[:500]
+        log_system_event(db, level="error", source="email",
+                         message=f"SMTP connection test failed "
+                                 f"({a.provider} {a.host}): {exc}",
+                         exc=exc, business_id=business_id,
+                         context={"sending_account_id": a.id,
+                                  "provider": a.provider, "host": a.host})
     a.last_checked_at = now(); db.commit()
     return account_dict(db, a)
 
@@ -1355,9 +1362,16 @@ async def email_webhook(business_id: str, request: Request,
     if event_type in {"bounce", "bounced", "hard_bounce"}:
         if send: send.status = "bounced"
         if email: suppress(db, business_id, email, "bounce", cb, str(body.get("reason") or "")[:300])
+        log_warning(db, source="email", message="Email bounce received",
+                    business_id=business_id,
+                    context={"reason": str(body.get("reason") or "")[:300],
+                             "send_id": send.id if send else None})
     elif event_type in {"complaint", "complained", "spam"}:
         if send: send.status = "complained"
         if email: suppress(db, business_id, email, "complaint", cb)
+        log_warning(db, source="email", message="Email complaint received",
+                    business_id=business_id,
+                    context={"send_id": send.id if send else None})
     elif event_type in {"delivered", "delivery"}:
         if send and send.status == "sent": send.status = "delivered"
     elif event_type in {"unsubscribe", "unsubscribed"}:

@@ -702,3 +702,73 @@ Management permission api_keys.manage (owner/admin only).
   the footer, which is stripped and replaced by the real link if pasted
   into a campaign body. System mail (reset/invites) and account test-send
   do not get the business footer/signature.
+
+
+## Admin system logs (2027-01-01, migration 0016)
+
+- `system_logs` is the diagnostic error/warning store for owner/admin;
+  it is NOT the audit log. `audit_logs` (who did what, per business,
+  tamper-resistant) is unchanged; admin-log deletes/settings changes are
+  themselves audited there (counts/values only, never log content).
+  Schema: level error|warning|critical, source
+  api|worker|email|imap|automation|ai|system (CHECK constraints),
+  message, exception_type, stack_trace, request_id, method, path,
+  status_code, user_id, business_id (plain strings, no FK — logs survive
+  user/business deletion and can be written sessionlessly mid-failure),
+  context JSON, fingerprint (unique), occurrence_count, first_seen_at,
+  last_seen_at, created_at. `system_log_settings` singleton (id=1):
+  capture_warnings (default true), retention_days (90), max_rows (10000).
+- Capture goes through `app/system_log_service.log_system_event(db=None,
+  level, source, message, exc, context, request_id, method, path,
+  status_code, user_id, business_id)` (+ `log_warning` shortcut). It
+  never raises and never recurses: with a db it flushes inside a
+  SAVEPOINT in the caller's transaction (caller commit persists);
+  sessionless it uses its own committed session; any storage failure
+  falls back to one redacted stdout line. Invalid level/source coerce to
+  error/system. Warnings are stored only when capture_warnings is on.
+- Redaction before storage (message, context recursively, stack trace):
+  sensitive keys (password/token/secret/authorization/credential/api
+  key/cookie/session/auth/signature/...) become [REDACTED]; key=value and
+  "key": "value" pairs, Bearer/Basic credentials, URL userinfo, secret
+  query params, and known token shapes (sk-, crm_, AKIA, ghp_, xox*-,
+  JWT) are stripped from free text. Message capped 2000 chars, stack
+  20000, context depth/width bounded. Never put secrets in context by
+  design — redaction is defense-in-depth, not permission.
+- Dedupe: fingerprint = sha256(level|source|exception_type|normalized
+  message (uuid/email/hex/numbers collapsed)|path|business_id). A repeat
+  increments occurrence_count, updates last_seen_at and the diagnostic
+  fields (latest wins); first_seen_at/created_at stay. Deleting a row
+  resets its count on recurrence.
+- Capture points: unhandled API exceptions (critical, generic 500 body,
+  SQLAlchemy errors source=system), HTTP 5xx responses, failed-login and
+  rate-limit warnings (middleware, request_id/user/business extracted),
+  DB readiness failure, startup config warnings, worker stage failures
+  (stages isolated — one failure logs source=worker and the rest still
+  run) and email-job failures (warning while retrying, error when
+  failed), SMTP/SES send failures (campaign/sequence/automation via
+  _deliver, inbox send, system-identity fallback, connection test/
+  test-send), IMAP sync failures, automation step failures + outgoing
+  webhook queue/delivery failures, AI provider errors / invalid output /
+  slow calls (>=10s warning), push failures, SES + generic-webhook
+  bounce/complaint warnings. Expected 4xx (validation, permission,
+  not-found) are not logged except failed login / rate limit.
+- API (owner/admin of ANY non-deleted business only, else 403; the store
+  is global by design): `GET /api/v1/admin/logs?page=&page_size=10|50|100`
+  (other sizes 422) `&level=&source=&business_id=&date_from=&date_to=
+  &search=&include_warnings=true` -> {items (with user_name/
+  business_name), total, page, page_size, counts:{error,warning,
+  critical,total}, settings}. Counts respect source/business/date/search
+  but ignore level/include_warnings (stable level tabs); date filters
+  apply to last_seen_at; search matches message/exception_type/path/
+  request_id/source/level. `GET /api/v1/admin/logs/{id}` adds
+  stack_trace, context, fingerprint. `DELETE /{id}` -> {deleted:1} (404
+  if missing); `DELETE /api/v1/admin/logs?level=&source=&business_id=
+  &search=&include_warnings=` deletes the filtered set (no filters = all
+  errors+warnings+critical) -> {deleted}. `GET|PUT
+  /api/v1/admin/logs/settings` {capture_warnings, retention_days
+  1..3650, max_rows 100..1000000} (PUT partial).
+- Retention: rows unseen for retention_days are deleted, then oldest
+  rows beyond max_rows. Cleanup runs forced on list + settings PUT,
+  throttled (5 min) on log writes and in the worker loop. SQLite runs
+  WAL + busy_timeout=2000 so sessionless log writes don't block on
+  request read transactions.

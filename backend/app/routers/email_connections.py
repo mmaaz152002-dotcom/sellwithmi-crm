@@ -23,6 +23,7 @@ from ..models import (Business, EmailConnection, EmailIdentity,
                       EmailIdentityAssignment, Mailbox, Membership,
                       SendingAccount, User)
 from ..permissions import has_permission
+from ..system_log_service import log_system_event
 
 router = APIRouter(tags=["email-connections"])
 
@@ -458,6 +459,14 @@ def test_connection_endpoint(connection_id: str, body: TestConnectionIn | None =
         conn.health_status = "error"
         conn.health_message = str(exc)[:500]
         ok, message = False, str(exc)[:500]
+        log_system_event(db, level="error", source="email",
+                         message=f"Email connection test failed "
+                                 f"({conn.provider}): {exc}",
+                         exc=exc, user_id=user.id,
+                         context={"connection_id": conn.id,
+                                  "provider": conn.provider,
+                                  "host": conn.host,
+                                  "imap_host": conn.imap_host})
     conn.last_checked_at = now()
     for row in db.query(EmailIdentity).filter_by(connection_id=conn.id).all():
         row.health_status = conn.health_status
@@ -487,6 +496,13 @@ def test_send_endpoint(connection_id: str, body: TestSendIn,
     except Exception as exc:
         ok, message = False, str(exc)[:500]
         conn.health_status, conn.health_message = "error", message
+        log_system_event(db, level="error", source="email",
+                         message=f"Email connection test send failed "
+                                 f"({conn.provider}): {exc}",
+                         exc=exc, user_id=user.id,
+                         context={"connection_id": conn.id,
+                                  "identity_id": ident.id,
+                                  "provider": conn.provider})
     conn.last_checked_at = now()
     audit(db, actor_id=user.id, action="email.connection_test_send",
           entity_type="email_connection", entity_id=conn.id,

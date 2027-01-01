@@ -112,6 +112,19 @@ Businesses, owner, pipelines, products, templates are kept.
 - `GET /health` liveness · `GET /health/ready` DB + integration status
 - `docker compose logs -f backend worker` (request IDs in every log line)
 - Worker handles email queue, inbox sync, automations, webhooks, scans.
+- Admin Logs (backend, migration 0016): owner/admin can read diagnostic
+  system logs via `GET /api/v1/admin/logs` (errors/warnings/critical from
+  API, worker, email, IMAP, automations, AI; deduped by fingerprint with
+  occurrence counts; secrets redacted before storage). This is separate
+  from the per-business audit log. Settings via
+  `GET|PUT /api/v1/admin/logs/settings`: `capture_warnings` (default on),
+  `retention_days` (default 90), `max_rows` (default 10000); retention
+  cleanup runs on log list/settings save, throttled on writes, and in the
+  worker. Run migrations before starting the new backend/worker
+  (entrypoint does this); if the table is missing, capture falls back to
+  stdout (`system-log-fallback ...` lines) and never breaks requests.
+  Frontend Admin Logs page is a separate task — until it ships, use the
+  API directly or `docker compose logs`.
 
 ## Option D — Easypanel (Compose service)
 

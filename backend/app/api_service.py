@@ -17,6 +17,7 @@ from fastapi import HTTPException, Request
 from sqlalchemy.orm import Session
 
 from .audit import audit
+from .system_log_service import log_system_event
 from .email_service import decrypt_secret, encrypt_secret
 from .models import ApiKey, WebhookDelivery, WebhookSubscription
 
@@ -316,6 +317,17 @@ def attempt_delivery(db: Session, delivery: WebhookDelivery, sender=None) -> Web
         raise RuntimeError(f"HTTP {status}")
     except Exception as exc:  # SSRF block, network error, non-2xx
         delivery.last_error = str(exc)[:500]
+        log_system_event(db, level="error" if delivery.attempts >= MAX_DELIVERY_ATTEMPTS
+                         else "warning",
+                         source="automation",
+                         message=f"Outgoing webhook delivery failed "
+                                 f"({delivery.event_type}, attempt "
+                                 f"{delivery.attempts}): {exc}",
+                         exc=exc, business_id=sub.business_id,
+                         context={"delivery_id": delivery.id,
+                                  "subscription_id": sub.id,
+                                  "event_type": delivery.event_type,
+                                  "attempts": delivery.attempts})
         sub.consecutive_failures = (sub.consecutive_failures or 0) + 1
         if sub.consecutive_failures >= DISABLE_AFTER_FAILURES:
             sub.is_active = False

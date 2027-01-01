@@ -18,6 +18,7 @@ from .models import (Contact, ContactBusiness, Conversation, Deal, EmailSend,
                      InboxMessage, Mailbox, Membership, Notification,
                      TimelineEvent)
 from .permissions import has_permission
+from .system_log_service import log_system_event
 
 CLASSIFICATIONS = {"interested", "question", "not_interested", "auto_reply",
                    "other", "needs_review"}
@@ -458,6 +459,12 @@ def sync_mailbox(db: Session, mailbox: Mailbox, client_factory=None,
     except Exception as exc:
         mailbox.sync_status = "error"
         mailbox.sync_message = str(exc)[:500]
+        log_system_event(db, level="error", source="imap",
+                         message=f"IMAP sync failed for mailbox "
+                                 f"{mailbox.email_address}: {exc}",
+                         exc=exc, business_id=mailbox.business_id,
+                         context={"mailbox_id": mailbox.id,
+                                  "imap_host": mailbox.imap_host})
         mailbox.last_synced_at = now()
         db.flush()
         raise ValueError(f"IMAP sync failed: {str(exc)[:300]}") from exc
@@ -530,6 +537,13 @@ def send_outbound_message(db: Session, msg: InboxMessage, sender=None) -> InboxM
         msg.message_id = sender(account, email_msg)
     except Exception as exc:
         msg.status = "failed"
+        log_system_event(db, level="error", source="email",
+                         message=f"Inbox send failed ({account.provider}): {exc}",
+                         exc=exc, business_id=msg.business_id,
+                         user_id=msg.author_user_id,
+                         context={"message_id": msg.id,
+                                  "sending_account_id": account.id,
+                                  "provider": account.provider})
         raise ValueError(f"Send failed: {str(exc)[:300]}") from exc
     msg.status = "sent"; msg.sent_at = now()
     conv = db.get(Conversation, msg.conversation_id)

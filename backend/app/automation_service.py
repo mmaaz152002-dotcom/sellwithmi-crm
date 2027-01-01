@@ -17,6 +17,7 @@ from urllib.parse import urlparse
 from sqlalchemy.orm import Session
 
 from .config import get_settings
+from .system_log_service import log_system_event, log_warning
 from .models import (Automation, AutomationEnrollment, AutomationRun,
                      AutomationStepLog, ContactBusiness, ContactList,
                      ContactListMember, ContactTag, CustomField,
@@ -848,6 +849,13 @@ def execute_run(db, automation, enrollment, run, actor_id=None):
                 last_error = str(exc)[:1000]
                 db.flush()
         if last_error:
+            log_system_event(db, level="error", source="automation",
+                             message=f"Automation '{automation.name}' step "
+                                     f"{step.get('type')} failed: {last_error}",
+                             business_id=automation.business_id,
+                             context={"automation_id": automation.id,
+                                      "run_id": run.id, "step_index": index,
+                                      "step_type": step.get("type")})
             _log_step(db, automation, run, index, step, "failed",
                       detail, error=last_error, attempts=attempts)
             run.status = "failed"; run.error = last_error; run.finished_at = now()
@@ -925,8 +933,13 @@ def emit_event(db, business_id, event_type, context=None, event_key=None,
             _data = {k: v for k, v in context.items() if not k.startswith("_")}
             queue_webhook_event(db, business_id, _wh, _data,
                                 event_id=f"{_wh}:{event_key}" if event_key else None)
-    except Exception:
-        pass  # webhook queueing must never break the originating action
+    except Exception as exc:
+        # webhook queueing must never break the originating action
+        log_warning(db, source="automation",
+                    message=f"Outgoing webhook queueing failed for "
+                            f"{event_type}: {exc}",
+                    exc=exc, business_id=business_id,
+                    context={"event_type": event_type})
     event_key = event_key or f"{event_type}:{uuid.uuid4()}"
     automations = (db.query(Automation).filter_by(
         business_id=business_id, trigger_type=event_type, status="active")

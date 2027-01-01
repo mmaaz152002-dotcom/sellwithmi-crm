@@ -1,6 +1,7 @@
 import uuid
 from datetime import datetime, timezone
-from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy import (Boolean, CheckConstraint, DateTime, Float, ForeignKey,
+                        Integer, JSON, String, Text, UniqueConstraint)
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from .db import Base
 
@@ -1496,5 +1497,50 @@ class Booking(Base):
     status: Mapped[str] = mapped_column(String(20), default="booked", index=True)  # booked|cancelled
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
     manage_token_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)  # cancel/reschedule link
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
+
+# ---- Admin system logs (migration 0016) ----
+# Diagnostic error/warning store for owner/admin. Deliberately separate
+# from AuditLog (who-did-what): system logs are deduped by fingerprint,
+# retention-pruned, and deletable; audit rows are none of those.
+# user_id/business_id are plain strings (no FK) so logs survive user/
+# business deletion and can be written sessionlessly during failures.
+class SystemLog(Base):
+    __tablename__ = "system_logs"
+    __table_args__ = (
+        CheckConstraint("level IN ('error','warning','critical')",
+                        name="ck_system_logs_level"),
+        CheckConstraint(
+            "source IN ('api','worker','email','imap','automation','ai','system')",
+            name="ck_system_logs_source"),
+    )
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    level: Mapped[str] = mapped_column(String(20), index=True)  # error|warning|critical
+    source: Mapped[str] = mapped_column(String(20), index=True)
+    message: Mapped[str] = mapped_column(Text)
+    exception_type: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    stack_trace: Mapped[str | None] = mapped_column(Text, nullable=True)
+    request_id: Mapped[str | None] = mapped_column(String(64), index=True, nullable=True)
+    method: Mapped[str | None] = mapped_column(String(10), nullable=True)
+    path: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    status_code: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    user_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
+    business_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
+    context: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    fingerprint: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    occurrence_count: Mapped[int] = mapped_column(Integer, default=1)
+    first_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, index=True)
+
+class SystemLogSettings(Base):
+    """Singleton (id=1): warning capture toggle + retention limits."""
+    __tablename__ = "system_log_settings"
+    __table_args__ = (CheckConstraint("id = 1", name="ck_system_log_settings_singleton"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
+    capture_warnings: Mapped[bool] = mapped_column(Boolean, default=True)
+    retention_days: Mapped[int] = mapped_column(Integer, default=90)
+    max_rows: Mapped[int] = mapped_column(Integer, default=10000)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)

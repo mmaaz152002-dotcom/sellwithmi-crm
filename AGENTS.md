@@ -106,7 +106,8 @@ Contact/Company → Deal (sales Kanban, product line items with prices)
 
 - `backend/app/` — FastAPI app: `main.py`, `config.py`, `db.py`, `models.py`,
   `permissions.py`, `security.py`, `schemas.py`, `deps.py`, `audit.py`,
-  `routers/auth.py`, `routers/businesses.py`, `routers/contacts.py`, `routers/deals.py`,
+  `routers/auth.py`, `routers/admin_logs.py` (+ `system_log_service.py` capture/redaction/retention),
+  `routers/businesses.py`, `routers/contacts.py`, `routers/deals.py`,
   `routers/finance.py` (+ `finance_ledger.py` ledger/categories/analytics aggregates, `finance_import.py` CSV/XLSX parser), `routers/analytics.py`, `routers/email.py`, `routers/email_connections.py` (+ `email_connections_service.py`), `routers/inbox.py`, `routers/automations.py`, `routers/projects.py`, `email_service.py`, `inbox_service.py`, `automation_service.py`, `project_service.py` (templates/tasks/recurring/overdue scan), `seed.py`, `worker.py` (email queue + replies + mailbox sync + automations + overdue tasks)
 - `backend/alembic/` migrations; `backend/tests/` pytest suite
 - `frontend/src/` — `main.tsx`, `components/Shell.tsx`, `pages/` (Dashboard (+Reports/funnel/lost/forecast),
@@ -119,6 +120,32 @@ Contact/Company → Deal (sales Kanban, product line items with prices)
 
 ## Current status
 
+- Admin Logs backend (2027-01-01): diagnostic system logs separate from
+  AuditLog (migration 0016: system_logs level error|warning|critical,
+  source api|worker|email|imap|automation|ai|system, message/exception/
+  stack/request/method/path/status/user/business/context JSON, unique
+  fingerprint dedupe with occurrence_count + first/last seen;
+  system_log_settings singleton capture_warnings default true,
+  retention_days 90, max_rows 10000). Central
+  system_log_service.log_system_event(db|sessionless, ...) never breaks
+  the caller (SAVEPOINT with db, own committed session without, stdout
+  fallback, recursion guard) and redacts passwords/tokens/secrets/
+  authorization/credentials in message/context/stack. Capture: unhandled
+  exceptions (critical, generic 500), HTTP 5xx, failed-login + rate-limit
+  warnings, worker stage/job failures (stages isolated), SMTP/SES send +
+  connection-test failures, IMAP sync, automation step + outgoing
+  webhook failures, AI provider/invalid-output/slow-call, push failures,
+  bounce/complaint warnings, DB readiness, startup config warnings.
+  API owner/admin of any business only: GET /api/v1/admin/logs
+  (page/page_size 10|50|100, level/source/business/date/search/
+  include_warnings filters, counts ignoring level/include_warnings,
+  settings embedded), GET /{id} detail (stack/context/fingerprint),
+  DELETE /{id}, DELETE / (filtered or all), GET/PUT /settings
+  (retention 1-3650, max_rows 100-1M). Retention cleanup on list +
+  settings PUT (forced), on write + worker (throttled). Deletes/settings
+  audited in AuditLog (counts/values only). Tests: backend 143 passed
+  (136 + 7 test_admin_logs), migration 0016 up/down/up on SQLite.
+  Frontend Admin Logs UI is a separate task.
 - Email templates/footer/signature backend (2027-01-01): per-user private
   + shared templates per business (migration 0015: visibility private|shared,
   purpose reply|campaign|general mapped from legacy category, variables;
@@ -475,6 +502,12 @@ Contact/Company → Deal (sales Kanban, product line items with prices)
   the existing engine is unchanged; SES API via stdlib SigV4 (no boto3);
   legacy inbox access stays business-wide until dedicated assignments are
   saved; system identity never sends campaigns.
+- 2027-01-01 — Admin Logs: system_logs is diagnostics only (deduped,
+  retention-pruned, deletable, owner/admin of any business sees all);
+  AuditLog stays the who-did-what record. Log user/business ids are
+  plain strings (no FK) so logs survive deletions and sessionless
+  failure writes; date filters use last_seen_at; counts ignore
+  level/include_warnings so level tabs stay stable.
 - 2027-01-01 — Email templates/footer: private templates are creator-only
   even against owner/admin; signature precedence user-business row (if
   present) over identity signature, never both; one shared render helper

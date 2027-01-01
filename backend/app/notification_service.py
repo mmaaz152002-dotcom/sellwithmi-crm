@@ -12,6 +12,7 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy.orm import Session
 
 from .config import get_settings
+from .system_log_service import log_warning
 from .models import (Membership, Notification, NotificationPreference,
                      PushSubscription, Subscription, now)
 
@@ -80,6 +81,11 @@ def send_push(db: Session, user_id: str, title: str, body: str | None,
             failed += 1
             sub.failure_count = (sub.failure_count or 0) + 1
             log.warning("push failed user=%s err=%s", user_id, type(exc).__name__)
+            log_warning(db, source="system",
+                        message=f"Push notification failed: {exc}",
+                        exc=exc, user_id=user_id,
+                        context={"subscription_id": sub.id,
+                                 "failure_count": sub.failure_count})
             if sub.failure_count >= 5:
                 db.delete(sub)
     return {"sent": sent, "failed": failed, "configured": True}

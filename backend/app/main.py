@@ -1,4 +1,4 @@
-import logging, time, uuid
+import logging, re, time, uuid
 from collections import defaultdict, deque
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -6,9 +6,10 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from .config import get_settings, validate_settings
-from .routers import (ai, analytics, auth, automations, businesses, contacts,
-                      deals, email, email_connections, finance, inbox, projects,
-                      productivity, public_api)
+from .routers import (admin_logs, ai, analytics, auth, automations, businesses,
+                      contacts, deals, email, email_connections, finance,
+                      inbox, projects, productivity, public_api)
+from .system_log_service import log_system_event, log_warning
 
 settings = get_settings()
 logging.basicConfig(level=getattr(logging, settings.log_level.upper(), logging.INFO),
@@ -17,7 +18,9 @@ log = logging.getLogger("crm")
 _problems = validate_settings(settings)
 if _problems and settings.environment == "production":
     raise RuntimeError("Refusing to start in production: " + "; ".join(_problems))
-for _p in _problems: log.warning("config: %s", _p)
+for _p in _problems:
+    log.warning("config: %s", _p)
+    log_warning(source="system", message=f"Missing/weak optional config: {_p}")
 app = FastAPI(title=settings.app_name, version="1.0.0", docs_url=None if settings.environment=="production" else "/docs", redoc_url=None)
 app.add_middleware(CORSMiddleware, allow_origins=settings.cors_list, allow_credentials=True,
                    allow_methods=["GET","POST","PATCH","PUT","DELETE","OPTIONS"],
@@ -31,9 +34,31 @@ def _rate_limited(key: str, limit: int, window: float) -> bool:
     if len(q) >= limit: return True
     q.append(now_ts); return False
 
+def _request_user_id(request: Request):
+    from .security import decode_access_token
+    token = request.cookies.get("access_token") or ""
+    if request.headers.get("authorization", "").lower().startswith("bearer "):
+        token = request.headers["authorization"][7:]
+    return decode_access_token(token) if token else None
+
+def _request_business_id(path: str):
+    match = re.search(r"/businesses/([^/]+)", path)
+    return match.group(1) if match else None
+
+def _capture_http(request: Request, status_code: int, message: str,
+                  level: str = "error", exc=None, source: str = "api"):
+    log_system_event(level=level, source=source, message=message, exc=exc,
+                     request_id=getattr(request.state, "request_id", None),
+                     method=request.method, path=request.url.path,
+                     status_code=status_code,
+                     user_id=_request_user_id(request),
+                     business_id=_request_business_id(request.url.path))
+    request.state.system_log_captured = True
+
 @app.middleware("http")
 async def hardening(request: Request, call_next):
     rid = request.headers.get("x-request-id") or uuid.uuid4().hex[:16]
+    request.state.request_id = rid
     ip = request.client.host if request.client else "unknown"
     path = request.url.path
     limited = False
@@ -48,12 +73,19 @@ async def hardening(request: Request, call_next):
     elif path.startswith("/api/v1/public/") and request.method == "POST":
         limited = _rate_limited(f"public:{ip}", 120, 60)
     if limited:
+        _capture_http(request, 429, f"Rate limit hit on {path} from {ip}",
+                      level="warning")
         return JSONResponse({"error": {"code": "rate_limited", "message": "Too many requests, try again shortly"}},
                             status_code=429, headers={"Retry-After": "60", "X-Request-ID": rid})
     started = time.time()
     resp = await call_next(request)
     if login_path and resp.status_code == 401:
         _hits[f"loginfail:{ip}"].append(time.time())
+        _capture_http(request, 401, f"Failed login attempt from {ip}",
+                      level="warning")
+    if resp.status_code >= 500 and not getattr(request.state, "system_log_captured", False):
+        _capture_http(request, resp.status_code,
+                      f"HTTP {resp.status_code} on {request.method} {path}")
     resp.headers["X-Request-ID"] = rid
     resp.headers["X-Content-Type-Options"] = "nosniff"
     resp.headers["X-Frame-Options"] = "DENY"
@@ -76,7 +108,25 @@ async def csrf_guard(request: Request, call_next):
 
 @app.exception_handler(StarletteHTTPException)
 async def http_error(request: Request, exc: StarletteHTTPException):
+    if exc.status_code >= 500:
+        _capture_http(request, exc.status_code,
+                      f"HTTP {exc.status_code}: {exc.detail}")
     return JSONResponse({"error": {"code": "http_error", "message": str(exc.detail)}}, status_code=exc.status_code)
+
+@app.exception_handler(Exception)
+async def unhandled_error(request: Request, exc: Exception):
+    from sqlalchemy.exc import SQLAlchemyError
+    log.exception("unhandled error rid=%s %s %s",
+                  getattr(request.state, "request_id", "-"),
+                  request.method, request.url.path)
+    _capture_http(request, 500,
+                  f"Unhandled {type(exc).__name__}: {exc}",
+                  level="critical", exc=exc,
+                  source="system" if isinstance(exc, SQLAlchemyError) else "api")
+    return JSONResponse({"error": {"code": "internal_error",
+                                   "message": "Internal server error"}},
+                        status_code=500,
+                        headers={"X-Request-ID": getattr(request.state, "request_id", "")})
 
 @app.exception_handler(RequestValidationError)
 async def validation_error(request: Request, exc: RequestValidationError):
@@ -86,7 +136,7 @@ async def validation_error(request: Request, exc: RequestValidationError):
 def health(): return {"status": "ok", "service": "agency-crm-backend", "phase": "0-14"}
 
 @app.get("/health/ready")
-def health_ready():
+def health_ready(request: Request):
     from sqlalchemy import text
     from .db import SessionLocal
     db = SessionLocal()
@@ -95,11 +145,17 @@ def health_ready():
         return {"status": "ready", "database": "ok", "ai_configured": bool(settings.openrouter_api_key),
                 "push_configured": bool(settings.vapid_public_key and settings.vapid_private_key),
                 "smtp_configured": bool(settings.smtp_host)}
-    except Exception:
+    except Exception as exc:
+        log_system_event(level="critical", source="system",
+                         message=f"Database readiness check failed: {exc}",
+                         exc=exc, method="GET", path="/health/ready",
+                         status_code=503)
+        request.state.system_log_captured = True
         return JSONResponse({"status": "not_ready", "database": "error"}, status_code=503)
     finally:
         db.close()
 
+app.include_router(admin_logs.router)
 app.include_router(auth.router)
 app.include_router(businesses.router)
 app.include_router(contacts.router)

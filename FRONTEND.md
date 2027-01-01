@@ -388,3 +388,10 @@ state until hidden; never persisted in frontend storage.
   text) uses backend preview endpoint so preview matches sent mail;
   signature then footer appended exactly once, campaign unsubscribe
   automatic and never duplicated.
+
+## Admin Logs UI (2027-01-01)
+
+- Settings -> Logs tab, owner/admin in All Businesses only: counts,
+  show-warnings + capture-warnings toggles, retention settings,
+  search/filters, pagination 10/50/100, detail drawer with stack/
+  context/copy, delete one/filtered/all with confirmation.

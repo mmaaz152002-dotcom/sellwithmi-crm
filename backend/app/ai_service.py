@@ -20,6 +20,7 @@ from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy.orm import Session
 
 from .config import get_settings
+from .system_log_service import log_system_event, log_warning
 from .models import (AiBusinessSettings, AiCache, AiUsageLog, Business,
                      ContactBusiness, Conversation, Deal, InboxMessage,
                      TimelineEvent)
@@ -190,6 +191,14 @@ def call_ai(db, business_id, user_id, task, user_prompt, schema: type[BaseModel]
         if transport_error is not None:
             _log(db, business_id, user_id, task, model, {}, "error", latency,
                  type(transport_error).__name__)
+            log_system_event(db, level="error", source="ai",
+                             message=f"AI provider request failed "
+                                     f"(task={task}, model={model}): "
+                                     f"{transport_error}",
+                             exc=transport_error, business_id=business_id,
+                             user_id=user_id,
+                             context={"task": task, "model": model,
+                                      "latency_ms": latency})
             raise AiError("AI provider request failed")
         usage = response.get("usage") if isinstance(response, dict) else {}
         try:
@@ -210,8 +219,22 @@ def call_ai(db, business_id, user_id, task, user_prompt, schema: type[BaseModel]
                      f"Reply with ONLY a JSON object matching: "
                      f"{json.dumps(schema.model_json_schema())[:3000]}"}]
                 continue
+            log_system_event(db, level="error", source="ai",
+                             message=f"AI returned invalid structured output "
+                                     f"(task={task}, model={model})",
+                             exc=exc, business_id=business_id,
+                             user_id=user_id,
+                             context={"task": task, "model": model,
+                                      "latency_ms": latency})
             raise AiError("AI returned invalid structured output")
         _log(db, business_id, user_id, task, model, usage, "ok", latency)
+        if latency >= 10000:  # slow external call worth an admin warning
+            log_warning(db, source="ai",
+                        message=f"Slow AI call task={task} model={model} "
+                                f"took {latency}ms",
+                        business_id=business_id, user_id=user_id,
+                        context={"task": task, "model": model,
+                                 "latency_ms": latency})
         return result
     raise AiError(str(last_error or "AI call failed"))
 
