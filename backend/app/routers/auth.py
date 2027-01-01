@@ -180,7 +180,8 @@ def reset_request(body: ResetRequestIn, db: Session = Depends(get_db)):
         db.add(ActionToken(kind="password_reset", email=user.email, token_hash=hash_token(token),
             expires_at=datetime.now(timezone.utc)+timedelta(hours=1)))
         db.commit()
-        send_email(user.email, "Reset your Agency CRM password",
+        from ..email_connections_service import send_system_email
+        send_system_email(db, user.email, "Reset your Agency CRM password",
             f"Reset link (valid 1 hour): {settings.frontend_url}/reset-password?token={token}")
     return {"ok": True, "message": "If that email exists, a reset link was sent."}
 

@@ -612,15 +612,33 @@ def _execute_action(db, automation, run, step, context, actor_id, depth):
         if cfg.get("sending_account_id"):
             account = db.query(SendingAccount).filter_by(
                 id=cfg["sending_account_id"], business_id=business_id).first()
+        if account is not None and account.email_identity_id:
+            from .models import EmailIdentity
+            ident = db.get(EmailIdentity, account.email_identity_id)
+            if ident is not None and ident.is_system:
+                raise ActionError("The system identity cannot send automation email")
         if not account:
-            account = (db.query(SendingAccount).filter_by(business_id=business_id, is_active=True)
-                       .order_by(SendingAccount.created_at).first())
+            from .email_service import default_identity_account
+            account = (default_identity_account(db, business_id, "transactional")
+                       or default_identity_account(db, business_id, "campaign"))
+        if not account:
+            for candidate in (db.query(SendingAccount).filter_by(
+                    business_id=business_id, is_active=True)
+                    .order_by(SendingAccount.created_at).all()):
+                if candidate.email_identity_id:
+                    from .models import EmailIdentity
+                    ident = db.get(EmailIdentity, candidate.email_identity_id)
+                    if ident is not None and ident.is_system:
+                        continue
+                account = candidate
+                break
         if not account:
             raise ActionError("No active sending account in this business")
         dedupe = f"automation:{run.id}:{step.get('_index')}:{cb.id}"
         send = db.query(EmailSend).filter_by(dedupe_key=dedupe).first()
         if not send:
             send = EmailSend(business_id=business_id, sending_account_id=account.id,
+                             email_identity_id=account.email_identity_id,
                              contact_business_id=cb.id, to_email=cb.contact.email,
                              subject=(template.subject if template else cfg.get("subject") or ""),
                              status="queued", dedupe_key=dedupe)

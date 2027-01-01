@@ -24,6 +24,8 @@ class Settings(BaseSettings):
     email_webhook_secret: str = ""
     public_base_url: str = "http://localhost:8000"
     automation_allow_private_webhooks: bool = False  # dev only; SSRF guard otherwise
+    email_allow_private_hosts: bool = False  # dev only (Mailpit/localhost SMTP+IMAP)
+    ses_sns_topic_arns: str = ""  # comma list; if set, SES webhook topic must match
     upload_data_dir: str = "data/uploads"  # task attachments (local; S3/MinIO later)
     upload_max_bytes: int = 10 * 1024 * 1024
     # Phase 11 AI (OpenRouter, backend only; never expose key to frontend/logs)
@@ -65,4 +67,9 @@ def validate_settings(st: Settings) -> list[str]:
             problems.append("SEED_OWNER_PASSWORD is default/weak: set a strong unique password")
         if st.cors_origins.startswith("http://localhost") and "https://" not in st.cors_origins:
             problems.append("CORS_ORIGINS/FRONTEND_URL still localhost in production")
+        if not st.email_credential_encryption_key:
+            problems.append("EMAIL_CREDENTIAL_ENCRYPTION_KEY is required in production "
+                            "(encrypts email connection/SMTP/IMAP/SES secrets)")
+        if st.email_allow_private_hosts:
+            problems.append("EMAIL_ALLOW_PRIVATE_HOSTS must be false in production")
     return problems

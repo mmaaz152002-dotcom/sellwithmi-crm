@@ -36,7 +36,8 @@ def test_production_config_validation():
     assert len(problems) >= 4
     good = Settings(environment="production", secret_key="x"*48, debug=False,
                     cors_origins="https://crm.example.com", frontend_url="https://crm.example.com",
-                    cookie_secure=True, seed_owner_password="Str0ng!Unique#42")
+                    cookie_secure=True, seed_owner_password="Str0ng!Unique#42",
+                    email_credential_encryption_key="test-fernet-key")
     assert validate_settings(good) == []
 
 def test_2fa_full_flow_and_recovery_code():

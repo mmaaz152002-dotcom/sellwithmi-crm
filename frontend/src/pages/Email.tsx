@@ -1,9 +1,11 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Mail, Pause, Play, Plus, Send, ShieldCheck, Trash2, X } from "lucide-react";
 import { api } from "../lib/api";
 import { useAuth } from "../lib/auth";
 import { PersonalizeBox } from "../components/Ai";
+import { EmailSettingsBanner } from "../components/EmailConnections";
+import { AvailableIdentity, useAvailableIdentities } from "../lib/email";
 
 type Account = { id: string; name: string; host: string; port: number; username?: string;
   has_password: boolean; use_tls: boolean; use_ssl: boolean; from_name: string;
@@ -42,6 +44,14 @@ type Analytics = { totals: Stats & { open_rate: number; click_rate: number };
   queue: Record<string, number> };
 type Named = { id: string; name: string; contact_count?: number };
 type ContactOpt = { id: string; name: string; email?: string; email_status: string };
+/* Campaign/sequence senders come only from identities assigned for campaign
+   use in this business (Settings -> Email / SMTP); value = sending_account_id. */
+type SenderOption = { id: string; name: string; from_email: string;
+  is_default: boolean; health_status: string | null };
+const toSenderOptions = (items: AvailableIdentity[] | undefined): SenderOption[] =>
+  (items ?? []).flatMap(i => i.sending_account_id
+    ? [{ id: i.sending_account_id, name: i.name, from_email: i.from_email,
+         is_default: i.is_default, health_status: i.health_status }] : []);
 
 const VARIABLES = ["first_name", "last_name", "full_name", "company", "city", "country", "job_title"];
 const badge = (s: string) => ["active", "sent", "ok", "delivered"].includes(s)
@@ -162,7 +172,7 @@ function StatsLine({ s }: { s: Stats }) {
 function Campaigns({ businessId }: { businessId: string }) {
   const qc = useQueryClient();
   const campaigns = useEmail<Campaign[]>(businessId, "campaigns", "campaigns");
-  const accounts = useEmail<Account[]>(businessId, "accounts", "accounts");
+  const available = useAvailableIdentities(businessId, "campaign");
   const lists = useQuery({ queryKey: ["lists", businessId],
     queryFn: () => api.get<Named[]>(`/api/v1/businesses/${businessId}/lists`) });
   const tags = useQuery({ queryKey: ["tags", businessId],
@@ -210,17 +220,23 @@ function Campaigns({ businessId }: { businessId: string }) {
       </div>)}</div>}
     {editing && <CampaignForm businessId={businessId}
       initial={editing === "new" ? undefined : editing}
-      accounts={accounts.data || []} lists={lists.data || []} tags={tags.data || []}
+      accounts={toSenderOptions(available.data?.items)} lists={lists.data || []} tags={tags.data || []}
       segments={segments.data || []} onClose={() => setEditing(null)} />}
   </div>;
 }
 
 function CampaignForm({ businessId, initial, accounts, lists, tags, segments, onClose }: {
-  businessId: string; initial?: Campaign; accounts: Account[]; lists: Named[];
+  businessId: string; initial?: Campaign; accounts: SenderOption[]; lists: Named[];
   tags: Named[]; segments: Named[]; onClose: () => void }) {
   const qc = useQueryClient();
   const [name, setName] = useState(initial?.name || "");
-  const [accountId, setAccountId] = useState(initial?.sending_account_id || accounts[0]?.id || "");
+  const [accountId, setAccountId] = useState(initial?.sending_account_id || "");
+  const accountsKey = accounts.map(a => a.id).join(",");
+  useEffect(() => { // preselect default campaign identity once loaded
+    if (accounts.length && !accounts.some(a => a.id === accountId))
+      setAccountId((accounts.find(a => a.is_default) ?? accounts[0]).id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [accountsKey]);
   const [subject, setSubject] = useState(initial?.subject || "");
   const [subjectB, setSubjectB] = useState(initial?.subject_b || "");
   const [html, setHtml] = useState(initial?.body_html || "<p>Hi {{first_name|there}},</p>");
@@ -254,11 +270,14 @@ function CampaignForm({ businessId, initial, accounts, lists, tags, segments, on
       <div className="grid sm:grid-cols-2 gap-3">
         <Field label="Campaign name"><input className="input" value={name}
           onChange={e => setName(e.target.value)} /></Field>
-        <Field label="Sending account"><select className="input" value={accountId}
+        <Field label="Sending identity"><select className="input" value={accountId}
           onChange={e => setAccountId(e.target.value)}>
-          <option value="">Select account…</option>
+          <option value="">Select identity…</option>
           {accounts.map(a => <option key={a.id} value={a.id}>
-            {a.name} ({a.from_email}){a.is_active ? "" : " — inactive"}</option>)}</select></Field>
+            {a.name} ({a.from_email}){a.is_default ? " — default" : ""}</option>)}</select>
+          {!accounts.length && <span className="block text-xs text-[#B91C1C] mt-1">
+            No campaign identity assigned to you for this business — an
+            Owner/Admin can assign one in Settings → Email / SMTP.</span>}</Field>
         <Field label="Audience"><select className="input" value={audienceType}
           onChange={e => { setAudienceType(e.target.value); setAudienceId(""); }}>
           <option value="all_subscribed">All subscribed</option>
@@ -295,7 +314,7 @@ function CampaignForm({ businessId, initial, accounts, lists, tags, segments, on
 function Sequences({ businessId }: { businessId: string }) {
   const qc = useQueryClient();
   const sequences = useEmail<Sequence[]>(businessId, "sequences", "sequences");
-  const accounts = useEmail<Account[]>(businessId, "accounts", "accounts");
+  const available = useAvailableIdentities(businessId, "campaign");
   const [editing, setEditing] = useState<Sequence | "new" | null>(null);
   const [enrolling, setEnrolling] = useState<Sequence | null>(null);
   const [msg, setMsg] = useState("");
@@ -350,7 +369,7 @@ function Sequences({ businessId }: { businessId: string }) {
           </div>)}</div>
       </div>)}</div>}
     {editing && <SequenceForm businessId={businessId}
-      initial={editing === "new" ? undefined : editing} accounts={accounts.data || []}
+      initial={editing === "new" ? undefined : editing} accounts={toSenderOptions(available.data?.items)}
       onClose={() => setEditing(null)} />}
     {enrolling && <EnrollForm businessId={businessId} sequence={enrolling}
       onClose={() => setEnrolling(null)} />}
@@ -360,10 +379,24 @@ function Sequences({ businessId }: { businessId: string }) {
 type StepDraft = { delay_days: number; delay_hours: number; subject: string;
   body_html: string; body_text: string; subject_b: string };
 function SequenceForm({ businessId, initial, accounts, onClose }: {
-  businessId: string; initial?: Sequence; accounts: Account[]; onClose: () => void }) {
+  businessId: string; initial?: Sequence; accounts: SenderOption[]; onClose: () => void }) {
   const qc = useQueryClient();
   const [name, setName] = useState(initial?.name || "");
   const [accountIds, setAccountIds] = useState<string[]>(initial?.sending_account_ids || []);
+  const accountsKey = accounts.map(a => a.id).join(",");
+  useEffect(() => { // keep only campaign-assigned identities; preselect default
+    if (!accounts.length) return;
+    setAccountIds(prev => {
+      const valid = prev.filter(id => accounts.some(a => a.id === id));
+      if (valid.length) return valid;
+      if (!initial) {
+        const d = accounts.find(a => a.is_default) ?? accounts[0];
+        return d ? [d.id] : valid;
+      }
+      return valid;
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [accountsKey]);
   const [startHour, setStartHour] = useState(initial?.window_start_hour ?? 9);
   const [endHour, setEndHour] = useState(initial?.window_end_hour ?? 17);
   const [dailyCap, setDailyCap] = useState(initial?.daily_cap ? String(initial.daily_cap) : "");
@@ -394,15 +427,16 @@ function SequenceForm({ businessId, initial, accounts, onClose }: {
     <div className="space-y-4">
       <Field label="Sequence name"><input className="input" value={name}
         onChange={e => setName(e.target.value)} /></Field>
-      <Field label="Sending accounts (rotation pool)">
+      <Field label="Sending identities (rotation pool)">
         <div className="flex flex-wrap gap-2">{accounts.map(a =>
           <label key={a.id} className="flex items-center gap-1.5 text-sm bg-[#F7F7F7] rounded-full px-3 py-1.5">
             <input type="checkbox" checked={accountIds.includes(a.id)}
               onChange={e => setAccountIds(e.target.checked
                 ? [...accountIds, a.id] : accountIds.filter(x => x !== a.id))} />
-            {a.name} ({a.sent_today}/{a.effective_daily_cap} today)</label>)}
+            {a.name} ({a.from_email}){a.is_default ? " — default" : ""}</label>)}
           {!accounts.length && <span className="text-sm text-[#B91C1C]">
-            Add a sending account first (Sending accounts tab).</span>}</div></Field>
+            No campaign identity assigned to you for this business — an
+            Owner/Admin can assign one in Settings → Email / SMTP.</span>}</div></Field>
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
         <Field label="Window start"><input type="number" min={0} max={23} className="input"
           value={startHour} onChange={e => setStartHour(parseInt(e.target.value) || 0)} /></Field>
@@ -490,7 +524,7 @@ function EnrollForm({ businessId, sequence, onClose }: {
 function Templates({ businessId }: { businessId: string }) {
   const qc = useQueryClient();
   const templates = useEmail<Template[]>(businessId, "templates", "templates");
-  const accounts = useEmail<Account[]>(businessId, "accounts", "accounts");
+  const available = useAvailableIdentities(businessId, "campaign");
   const [editing, setEditing] = useState<Template | "new" | null>(null);
   const [testTo, setTestTo] = useState(""); const [msg, setMsg] = useState("");
   const del = useMutation({
@@ -498,7 +532,9 @@ function Templates({ businessId }: { businessId: string }) {
     onSuccess: () => qc.invalidateQueries({ queryKey: ["email"] }) });
   const testSend = useMutation({
     mutationFn: (t: Template) => api.post(`/api/v1/businesses/${businessId}/email/test-send`, {
-      sending_account_id: accounts.data?.find(a => a.is_active)?.id,
+      sending_account_id: toSenderOptions(available.data?.items)
+        .find(a => a.is_default)?.id ??
+        toSenderOptions(available.data?.items)[0]?.id,
       to_email: testTo, subject: t.subject, body_html: t.body_html, body_text: t.body_text }),
     onSuccess: () => setMsg(`Test sent to ${testTo}`),
     onError: e => setMsg(e instanceof Error ? e.message : "Test send failed") });
@@ -562,125 +598,52 @@ function TemplateForm({ businessId, initial, onClose }: {
 
 /* ---------------- Accounts & domains ---------------- */
 function Accounts({ businessId }: { businessId: string }) {
-  const qc = useQueryClient();
   const accounts = useEmail<Account[]>(businessId, "accounts", "accounts");
-  const [editing, setEditing] = useState<Account | "new" | null>(null);
-  const [msg, setMsg] = useState("");
-  const test = useMutation({
-    mutationFn: (id: string) =>
-      api.post<Account>(`/api/v1/businesses/${businessId}/email/accounts/${id}/test-connection`),
-    onSuccess: a => { setMsg(`${a.name}: ${a.health_status} — ${a.health_message || ""}`);
-      qc.invalidateQueries({ queryKey: ["email"] }); },
-    onError: e => setMsg(e instanceof Error ? e.message : "Test failed") });
-  const del = useMutation({
-    mutationFn: (id: string) => api.del(`/api/v1/businesses/${businessId}/email/accounts/${id}`),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["email"] }) });
-  return <div>
-    <div className="flex justify-between items-center mb-3">
-      <p className="text-sm text-[#555]">SMTP inboxes per business. Cold outreach should use
-        separate domains/inboxes, never your main domain. Passwords are encrypted and never shown.</p>
-      <button className="btn-primary text-sm flex items-center gap-1 shrink-0"
-        onClick={() => setEditing("new")}><Plus size={16} /> Add account</button></div>
-    {msg && <div className="card p-3 mb-3 text-sm">{msg}</div>}
-    {!accounts.data?.length
-      ? <div className="card p-10 text-center text-sm text-[#555]">
-          No sending accounts. Add an SMTP inbox (Mailpit locally: host mailpit, port 1025).</div>
-      : <div className="space-y-3">{accounts.data.map(a =>
-        <div key={a.id} className="card p-4 flex flex-wrap gap-3 items-center">
-          <div className="flex-1 min-w-[240px]">
-            <div className="font-semibold">{a.name} {a.source === "sample_seed" &&
-              <span className="text-xs text-[#777]">(sample)</span>}</div>
-            <div className="text-sm text-[#555]">{a.from_name} &lt;{a.from_email}&gt; ·
-              {" "}{a.host}:{a.port}{a.use_tls ? " TLS" : ""}{a.use_ssl ? " SSL" : ""} ·
-              password {a.has_password ? "set (encrypted)" : "not set"}</div>
-            <div className="text-xs text-[#555]">Today {a.sent_today}/{a.effective_daily_cap}
-              {" "}(limit {a.daily_limit}{a.warmup_enabled
-                ? `, warmup from ${a.warmup_start_cap} +${a.warmup_daily_increment}/day` : ""})
-              {a.health_message ? ` · ${a.health_message}` : ""}</div>
-          </div>
-          <Badge s={a.is_active ? a.health_status : "inactive"} />
-          <button className="btn-ghost text-sm" disabled={test.isPending}
-            onClick={() => test.mutate(a.id)}>Test connection</button>
-          <button className="btn-ghost text-sm" onClick={() => setEditing(a)}>Edit</button>
-          <button className="text-[#B91C1C]" aria-label="Delete account"
-            onClick={() => { if (confirm("Delete sending account?")) del.mutate(a.id); }}>
-            <Trash2 size={17} /></button>
-        </div>)}</div>}
-    {editing && <AccountForm businessId={businessId}
-      initial={editing === "new" ? undefined : editing} onClose={() => setEditing(null)} />}
-  </div>;
-}
-
-function AccountForm({ businessId, initial, onClose }: {
-  businessId: string; initial?: Account; onClose: () => void }) {
-  const qc = useQueryClient();
-  const [f, setF] = useState({ name: initial?.name || "", host: initial?.host || "mailpit",
-    port: initial?.port || 1025, username: initial?.username || "", password: "",
-    use_tls: initial?.use_tls || false, use_ssl: initial?.use_ssl || false,
-    from_name: initial?.from_name || "", from_email: initial?.from_email || "",
-    reply_to: initial?.reply_to || "", daily_limit: initial?.daily_limit || 30,
-    warmup_enabled: initial?.warmup_enabled || false,
-    warmup_start_cap: initial?.warmup_start_cap || 10,
-    warmup_daily_increment: initial?.warmup_daily_increment || 5,
-    is_active: initial?.is_active ?? true });
-  const [err, setErr] = useState("");
-  const set = (k: string) => (e: React.ChangeEvent<HTMLInputElement>) =>
-    setF({ ...f, [k]: e.target.type === "checkbox" ? e.target.checked
-      : e.target.type === "number" ? parseInt(e.target.value) || 0 : e.target.value });
-  const save = useMutation({
-    mutationFn: () => {
-      const payload: Record<string, unknown> = { ...f, reply_to: f.reply_to || null,
-        username: f.username || null };
-      if (!f.password) delete payload.password;
-      return initial
-        ? api.patch(`/api/v1/businesses/${businessId}/email/accounts/${initial.id}`, payload)
-        : api.post(`/api/v1/businesses/${businessId}/email/accounts`, payload);
-    },
-    onSuccess: () => { qc.invalidateQueries({ queryKey: ["email"] }); onClose(); },
-    onError: e => setErr(e instanceof Error ? e.message : "Save failed") });
-  return <Modal title={initial ? "Edit sending account" : "Add sending account"} onClose={onClose}>
-    <div className="grid sm:grid-cols-2 gap-3">
-      <Field label="Name"><input className="input" value={f.name} onChange={set("name")} /></Field>
-      <Field label="From email"><input className="input" value={f.from_email}
-        onChange={set("from_email")} placeholder="outreach@yourdomain.example" /></Field>
-      <Field label="From name"><input className="input" value={f.from_name}
-        onChange={set("from_name")} /></Field>
-      <Field label="Reply-to"><input className="input" value={f.reply_to}
-        onChange={set("reply_to")} /></Field>
-      <Field label="SMTP host"><input className="input" value={f.host} onChange={set("host")} /></Field>
-      <Field label="Port"><input type="number" className="input" value={f.port}
-        onChange={set("port")} /></Field>
-      <Field label="Username"><input className="input" value={f.username}
-        onChange={set("username")} autoComplete="off" /></Field>
-      <Field label={initial?.has_password ? "Password (blank = keep current)" : "Password"}>
-        <input type="password" className="input" value={f.password}
-          onChange={set("password")} autoComplete="new-password" /></Field>
-      <Field label="Daily limit"><input type="number" className="input" value={f.daily_limit}
-        onChange={set("daily_limit")} /></Field>
-      <div className="flex flex-wrap gap-4 items-end pb-2 text-sm">
-        <label className="flex gap-1.5"><input type="checkbox" checked={f.use_tls}
-          onChange={set("use_tls")} /> STARTTLS</label>
-        <label className="flex gap-1.5"><input type="checkbox" checked={f.use_ssl}
-          onChange={set("use_ssl")} /> SSL</label>
-        <label className="flex gap-1.5"><input type="checkbox" checked={f.is_active}
-          onChange={set("is_active")} /> Active</label>
-        <label className="flex gap-1.5"><input type="checkbox" checked={f.warmup_enabled}
-          onChange={set("warmup_enabled")} /> Warmup ramp</label>
-      </div>
-      {f.warmup_enabled && <>
-        <Field label="Warmup start cap"><input type="number" className="input"
-          value={f.warmup_start_cap} onChange={set("warmup_start_cap")} /></Field>
-        <Field label="Warmup +per day"><input type="number" className="input"
-          value={f.warmup_daily_increment} onChange={set("warmup_daily_increment")} /></Field>
-      </>}
+  const available = useAvailableIdentities(businessId, "campaign");
+  const assigned = toSenderOptions(available.data?.items);
+  return <div className="space-y-3">
+    <EmailSettingsBanner text={"Sending accounts are now managed centrally: " +
+      "connections (Simple SMTP / Amazon SES), identities and who may use " +
+      "them per business are set up by an Owner/Admin in Settings. This " +
+      "list is read-only — no credentials are created or edited here."} />
+    <div className="card p-4">
+      <h3 className="font-semibold text-sm">Campaign identities assigned to you</h3>
+      {available.isLoading
+        ? <div className="h-12 rounded-xl bg-[#F0F2F1] animate-pulse mt-2" />
+        : assigned.length === 0
+          ? <p className="text-sm text-[#555] mt-1">None yet for this business.
+              Ask an Owner/Admin to assign a campaign identity in
+              Settings → Email / SMTP.</p>
+          : <ul className="mt-2 space-y-1.5 text-sm">{assigned.map(a =>
+              <li key={a.id} className="flex flex-wrap items-center gap-2">
+                <span className="font-medium">{a.name}</span>
+                <span className="text-[#555]">{a.from_email}</span>
+                {a.is_default && <span className="px-2.5 py-1 rounded-full text-xs font-semibold bg-[#E3FAF5] text-[#007A38]">Default</span>}
+                {a.health_status && <Badge s={a.health_status} />}
+              </li>)}</ul>}
     </div>
-    {err && <div className="text-sm text-[#B91C1C] mt-3">{err}</div>}
-    <div className="flex justify-end gap-2 mt-4">
-      <button className="btn-ghost text-sm" onClick={onClose}>Cancel</button>
-      <button className="btn-primary text-sm"
-        disabled={!f.name.trim() || !f.from_email.includes("@") || save.isPending}
-        onClick={() => save.mutate()}>Save account</button></div>
-  </Modal>;
+    {accounts.isLoading
+      ? <div className="card p-8 text-center text-sm text-[#777]">Loading…</div>
+      : !accounts.data?.length
+        ? <div className="card p-10 text-center text-sm text-[#555]">
+            No legacy sending accounts for this business. Add a connection
+            and identity in Settings → Email / SMTP.</div>
+        : <div className="space-y-3">{accounts.data.map(a =>
+            <div key={a.id} className="card p-4 flex flex-wrap gap-3 items-center">
+              <div className="flex-1 min-w-[240px]">
+                <div className="font-semibold">{a.name} {a.source === "sample_seed" &&
+                  <span className="text-xs text-[#777]">(sample)</span>}</div>
+                <div className="text-sm text-[#555]">{a.from_name} &lt;{a.from_email}&gt; ·
+                  {" "}{a.host}:{a.port}{a.use_tls ? " TLS" : ""}{a.use_ssl ? " SSL" : ""} ·
+                  password {a.has_password ? "set (encrypted)" : "not set"}</div>
+                <div className="text-xs text-[#555]">Today {a.sent_today}/{a.effective_daily_cap}
+                  {" "}(limit {a.daily_limit}{a.warmup_enabled
+                    ? `, warmup from ${a.warmup_start_cap} +${a.warmup_daily_increment}/day` : ""})
+                  {a.health_message ? ` · ${a.health_message}` : ""}</div>
+              </div>
+              <Badge s={a.is_active ? a.health_status : "inactive"} />
+            </div>)}</div>}
+  </div>;
 }
 
 function Domains({ businessId }: { businessId: string }) {

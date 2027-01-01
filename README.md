@@ -24,7 +24,7 @@ Docker Compose, PWA.
 - **Dashboards/reports:** global + per-business KPIs, funnel chart
   (entered/current/conversion/lost/avg-days/MRR per stage), lost-reason
   analysis, weighted forecast, CSV export
-- **Email in-app:** sending accounts/domains (SPF/DKIM/DMARC checklist),
+- **Email in-app:** All-Businesses Email/SMTP connections (SMTP/SES SMTP/SES API + IMAP) with identities assigned per business/user, system identity for reset/invite mail, SPF/DKIM/DMARC check,
   templates, campaigns, cold sequences (rotation/caps/windows/A-B),
   suppression, open/click tracking, unsubscribe, bounce webhook
 - **Unified inbox:** IMAP sync + webhook, threading, reply detection stops
@@ -120,7 +120,7 @@ docker compose exec backend python -m app.remove_sample_data --yes   # remove sa
 
 ## Limitations / Phase 15
 Stripe checkout, Számlázz.hu/Billingo invoicing, WhatsApp/omnichannel,
-client portal, Gantt, MCP server, Google Calendar sync, SES/Resend adapters,
+client portal, Gantt, MCP server, Google Calendar sync, Resend adapter,
 S3 attachments, Redis queue — see `LAUNCH-CHECKLIST.md`.
 Docker/Postgres path validated statically in build env (no Docker there);
 SQLite path fully tested. Verify on first `docker compose up`.

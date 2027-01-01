@@ -72,7 +72,8 @@ def invite(business_id: str, body: InviteIn, m: Membership = Depends(require_per
         role=body.role, invited_by=m.user_id, expires_at=datetime.now(timezone.utc)+timedelta(days=7)))
     audit(db, business_id=business_id, actor_id=m.user_id, action="member.invite", entity_type="invite", details={"email":email,"role":body.role})
     db.commit()
-    send_email(email, "You are invited to Agency CRM",
+    from ..email_connections_service import send_system_email
+    send_system_email(db, email, "You are invited to Agency CRM",
         f"Accept your invite (valid 7 days): {settings.frontend_url}/accept-invite?token={token}")
     return {"ok": True, "added_existing_user": False}
 

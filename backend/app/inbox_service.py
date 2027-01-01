@@ -253,11 +253,18 @@ def _find_conversation(db: Session, business_id: str, data: dict,
 
 def _notify(db: Session, conv: Conversation, title: str, body: str):
     members = db.query(Membership).filter_by(business_id=conv.business_id).all()
+    mailbox = db.get(Mailbox, conv.mailbox_id) if conv.mailbox_id else None
     for m in members:
         if conv.assigned_user_id and m.user_id != conv.assigned_user_id:
             continue
         if not has_permission(m.role, "inbox.view"):
             continue
+        if mailbox is not None and mailbox.email_identity_id:
+            from .email_connections_service import can_access_mailbox
+            from .models import User
+            member_user = db.get(User, m.user_id)
+            if member_user is None or not can_access_mailbox(db, member_user, mailbox):
+                continue
         from .notification_service import create_notification
         create_notification(db, business_id=conv.business_id, user_id=m.user_id,
                             notification_type="new_reply", title=title,
@@ -465,8 +472,14 @@ def sync_mailbox(db: Session, mailbox: Mailbox, client_factory=None,
 def sync_all_mailboxes(db: Session, client_factory=None) -> list[dict]:
     """Worker loop entry: sync every active mailbox, isolate failures."""
     results = []
+    seen_identities = set()
     for mailbox in db.query(Mailbox).filter_by(is_active=True).filter(
             Mailbox.deleted_at.is_(None)).all():
+        if mailbox.email_identity_id:
+            key = (mailbox.email_identity_id, mailbox.business_id)
+            if key in seen_identities:
+                continue  # per-user shadows share one IMAP account/folder
+            seen_identities.add(key)
         if not mailbox.imap_username and not mailbox.password_encrypted:
             continue  # sample/unconfigured mailbox
         try:
@@ -489,6 +502,19 @@ def send_outbound_message(db: Session, msg: InboxMessage, sender=None) -> InboxM
     if not account or account.business_id != msg.business_id or not account.is_active:
         msg.status = "failed"
         raise ValueError("No active sending account for this message")
+    if account.email_identity_id:
+        from .email_connections_service import inbox_account_error
+        from .models import EmailIdentity, User
+        ident = db.get(EmailIdentity, account.email_identity_id)
+        if ident is not None and ident.is_system:
+            msg.status = "failed"
+            raise ValueError("The system identity cannot be used from the inbox")
+        author = db.get(User, msg.author_user_id) if msg.author_user_id else None
+        if author is not None:
+            error = inbox_account_error(db, msg.business_id, author, account)
+            if error:  # assignment revoked since scheduling
+                msg.status = "failed"
+                raise ValueError(error)
     to_list = json.loads(msg.to_emails or "[]")
     if not to_list:
         msg.status = "failed"
@@ -521,6 +547,7 @@ def send_outbound_message(db: Session, msg: InboxMessage, sender=None) -> InboxM
                                         "message_id": msg.message_id})))
     send = EmailSend(business_id=msg.business_id,
                      sending_account_id=account.id,
+                     email_identity_id=account.email_identity_id,
                      contact_business_id=conv.contact_business_id if conv else None,
                      to_email=to_list[0], subject=msg.subject, status="sent",
                      dedupe_key=f"inbox:{msg.id}", message_id=msg.message_id,

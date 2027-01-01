@@ -6,13 +6,15 @@ export type Member = { membership_id:string;user_id:string;name:string;email:str
 async function req<T>(path:string, init:RequestInit={}):Promise<T>{
   const res = await fetch(path,{credentials:"include",headers:{"Content-Type":"application/json","X-Requested-With":"XMLHttpRequest",...(init.headers||{})},...init});
   const data = await res.json().catch(()=>({}));
-  if(!res.ok) throw new Error(data?.error?.message || `Request failed (${res.status})`);
+  if(!res.ok){ const err = new Error(data?.error?.message || `Request failed (${res.status})`) as Error & {status:number};
+    err.status = res.status; throw err; }
   return data as T;
 }
 export const api = {
   get:<T,>(path:string)=>req<T>(path),
   post:<T,>(path:string,body?:unknown)=>req<T>(path,{method:"POST",body:body===undefined?undefined:JSON.stringify(body)}),
   patch:<T,>(path:string,body:unknown)=>req<T>(path,{method:"PATCH",body:JSON.stringify(body)}),
+  put:<T,>(path:string,body:unknown)=>req<T>(path,{method:"PUT",body:JSON.stringify(body)}),
   del:<T,>(path:string)=>req<T>(path,{method:"DELETE"}),
   upload:async<T,>(path:string,form:FormData):Promise<T>=>{
     const res=await fetch(path,{method:"POST",credentials:"include",headers:{"X-Requested-With":"XMLHttpRequest"},body:form});

@@ -30,6 +30,9 @@ from ..models import (Business, ContactBusiness, ContactListMember, ContactTag,
                       SendingDomain, SequenceEnrollment, SequenceStep, Suppression,
                       TimelineEvent, User)
 from ..permissions import has_permission
+from ..email_connections_service import (campaign_account_error,
+                                         ensure_identity_for_account)
+from ..email_service import default_identity_account, validate_email_host
 from .contacts import segment_contacts
 from ..automation_service import emit_event
 
@@ -149,7 +152,8 @@ def account_dict(db, a: SendingAccount):
             "warmup_started_at": iso(a.warmup_started_at),
             "health_status": a.health_status, "health_message": a.health_message,
             "last_checked_at": iso(a.last_checked_at), "is_active": a.is_active,
-            "source": a.source, "created_at": iso(a.created_at)}
+            "source": a.source, "email_identity_id": a.email_identity_id,
+            "email_connection_id": a.email_connection_id, "created_at": iso(a.created_at)}
 
 def domain_dict(d: SendingDomain):
     return {"id": d.id, "business_id": d.business_id, "domain": d.domain,
@@ -183,7 +187,8 @@ def campaign_dict(db, c: EmailCampaign):
     stats["unsubscribed"] = db.query(Suppression).filter_by(
         business_id=c.business_id, reason="unsubscribe").count() if c.status == "sent" else 0
     return {"id": c.id, "business_id": c.business_id, "name": c.name, "status": c.status,
-            "sending_account_id": c.sending_account_id, "template_id": c.template_id,
+            "sending_account_id": c.sending_account_id, "email_identity_id": c.email_identity_id,
+            "template_id": c.template_id,
             "subject": c.subject, "subject_b": c.subject_b, "ab_split_percent": c.ab_split_percent,
             "body_html": c.body_html, "body_text": c.body_text,
             "audience_type": c.audience_type, "audience_id": c.audience_id,
@@ -224,6 +229,45 @@ def get_or_404(db, model, business_id, row_id, label):
     if not row or getattr(row, "deleted_at", None): raise HTTPException(404, f"{label} not found")
     return row
 
+def _guard_shadow_edit(db, a: SendingAccount, m: Membership):
+    """Connection-managed shadows are edited in All-Businesses settings
+    (owner/admin). Legacy migrated accounts stay editable here."""
+    if not a.email_identity_id:
+        return
+    from ..models import EmailIdentity
+    ident = db.get(EmailIdentity, a.email_identity_id)
+    if ident and ident.is_system:
+        raise HTTPException(403, "The system identity is managed in Email/SMTP settings")
+    if a.source == "email_connection":
+        raise HTTPException(403, "This account is managed in All-Businesses "
+                                 "Email/SMTP settings")
+    if m.role not in {"owner", "admin", "manager"}:
+        raise HTTPException(403, "Missing permission: email.accounts.manage")
+
+def _propagate_legacy_account(db, a: SendingAccount):
+    """Keep connection+identity in sync when a legacy account is edited
+    through the per-business endpoint (single-business identity only)."""
+    if not a.email_identity_id or a.source == "email_connection":
+        return
+    from ..models import EmailConnection, EmailIdentity
+    from ..email_connections_service import identity_business_ids
+    ident = db.get(EmailIdentity, a.email_identity_id)
+    conn = db.get(EmailConnection, a.email_connection_id) if a.email_connection_id else None
+    if not ident or identity_business_ids(db, ident.id) - {a.business_id}:
+        return
+    ident.name, ident.from_name = a.name, a.from_name
+    ident.from_email, ident.reply_to = a.from_email, a.reply_to
+    ident.daily_limit, ident.warmup_enabled = a.daily_limit, a.warmup_enabled
+    ident.warmup_start_cap = a.warmup_start_cap
+    ident.warmup_daily_increment = a.warmup_daily_increment
+    ident.warmup_started_at = a.warmup_started_at
+    ident.is_active = a.is_active and not a.deleted_at
+    if conn:
+        conn.name, conn.host, conn.port = a.name, a.host, a.port
+        conn.username, conn.password_encrypted = a.username, a.password_encrypted
+        conn.use_tls, conn.use_ssl = a.use_tls, a.use_ssl
+        conn.is_active = a.is_active and not a.deleted_at
+
 # ---------------- sending accounts ----------------
 @router.get(B + "/accounts")
 def list_accounts(business_id: str, m: Membership = Depends(require_permission("email.view")),
@@ -236,7 +280,10 @@ def list_accounts(business_id: str, m: Membership = Depends(require_permission("
 def create_account(business_id: str, body: AccountIn,
                    m: Membership = Depends(require_permission("email.accounts.manage")),
                    user: User = Depends(current_user), db: Session = Depends(get_db)):
-    if body.provider != "smtp": raise HTTPException(422, "Only SMTP provider is available in Phase 7")
+    if body.provider != "smtp":
+        raise HTTPException(422, "Use All-Businesses Email/SMTP settings for SES connections")
+    try: validate_email_host(body.host)
+    except ValueError as exc: raise HTTPException(422, str(exc))
     a = SendingAccount(business_id=business_id, **{k: v for k, v in body.model_dump().items()
                                                    if k != "password"})
     a.from_email = str(body.from_email).lower()
@@ -244,6 +291,7 @@ def create_account(business_id: str, body: AccountIn,
     if body.password: a.password_encrypted = encrypt_secret(body.password)
     if body.warmup_enabled: a.warmup_started_at = now()
     db.add(a); db.flush()
+    ensure_identity_for_account(db, a)  # connection+identity+assignment (0014 model)
     audit(db, business_id=business_id, actor_id=user.id, action="email.account_created", entity_type="sending_account", entity_id=a.id)
     db.commit(); return account_dict(db, a)
 
@@ -252,11 +300,16 @@ def patch_account(business_id: str, account_id: str, body: AccountPatch,
                   m: Membership = Depends(require_permission("email.accounts.manage")),
                   user: User = Depends(current_user), db: Session = Depends(get_db)):
     a = get_or_404(db, SendingAccount, business_id, account_id, "Sending account")
+    _guard_shadow_edit(db, a, m)
     data = body.model_dump(exclude_unset=True)
+    if data.get("host"):
+        try: validate_email_host(data["host"])
+        except ValueError as exc: raise HTTPException(422, str(exc))
     password = data.pop("password", None)
     for k, v in data.items(): setattr(a, k, str(v).lower() if k in {"from_email", "reply_to"} and v else v)
     if password: a.password_encrypted = encrypt_secret(password)
     if body.warmup_enabled and not a.warmup_started_at: a.warmup_started_at = now()
+    _propagate_legacy_account(db, a)
     audit(db, business_id=business_id, actor_id=user.id, action="email.account_updated", entity_type="sending_account", entity_id=a.id)
     db.commit(); return account_dict(db, a)
 
@@ -265,7 +318,9 @@ def delete_account(business_id: str, account_id: str,
                    m: Membership = Depends(require_permission("email.accounts.manage")),
                    user: User = Depends(current_user), db: Session = Depends(get_db)):
     a = get_or_404(db, SendingAccount, business_id, account_id, "Sending account")
+    _guard_shadow_edit(db, a, m)
     a.deleted_at = now(); a.is_active = False
+    _propagate_legacy_account(db, a)
     audit(db, business_id=business_id, actor_id=user.id, action="email.account_deleted", entity_type="sending_account", entity_id=a.id)
     db.commit(); return {"deleted": True}
 
@@ -287,6 +342,9 @@ def test_send(business_id: str, body: TestSendIn,
               m: Membership = Depends(require_permission("email.send")),
               user: User = Depends(current_user), db: Session = Depends(get_db)):
     a = get_or_404(db, SendingAccount, business_id, body.sending_account_id, "Sending account")
+    error = campaign_account_error(db, business_id, user.id, a)
+    if error and "system" in error.lower():
+        raise HTTPException(422, error)
     if is_suppressed(db, business_id, str(body.to_email)):
         raise HTTPException(422, "Recipient is on the suppression list")
     msg = build_message(a, str(body.to_email), body.subject,
@@ -448,8 +506,19 @@ def list_campaigns(business_id: str, m: Membership = Depends(require_permission(
         EmailCampaign.deleted_at.is_(None)).order_by(EmailCampaign.created_at.desc()).all()
     return [campaign_dict(db, c) for c in rows]
 
-def _apply_campaign(c: EmailCampaign, body: CampaignIn):
+def _apply_campaign(c: EmailCampaign, body: CampaignIn, db=None, user_id=None):
     c.name, c.sending_account_id, c.template_id = body.name, body.sending_account_id, body.template_id
+    if db is not None and not c.sending_account_id and user_id:
+        default_acc = default_identity_account(db, c.business_id, "campaign", user_id)
+        if default_acc:
+            c.sending_account_id = default_acc.id
+    if db is not None and c.sending_account_id:
+        acc = get_or_404(db, SendingAccount, c.business_id, c.sending_account_id,
+                         "Sending account")
+        if user_id:
+            error = campaign_account_error(db, c.business_id, user_id, acc)
+            if error: raise HTTPException(422, error)
+        c.email_identity_id = acc.email_identity_id
     c.subject, c.subject_b, c.ab_split_percent = body.subject, body.subject_b, body.ab_split_percent
     c.body_html, c.body_text = sanitize_html(body.body_html), body.body_text
     c.audience_type, c.audience_id = body.audience_type, body.audience_id
@@ -462,20 +531,19 @@ def _apply_campaign(c: EmailCampaign, body: CampaignIn):
 def create_campaign(business_id: str, body: CampaignIn,
                     m: Membership = Depends(require_permission("email.edit")),
                     user: User = Depends(current_user), db: Session = Depends(get_db)):
-    if body.sending_account_id:
-        get_or_404(db, SendingAccount, business_id, body.sending_account_id, "Sending account")
     c = EmailCampaign(business_id=business_id, created_by_user_id=user.id)
-    _apply_campaign(c, body); db.add(c); db.commit()
+    _apply_campaign(c, body, db, user.id); db.add(c); db.commit()
     return campaign_dict(db, c)
 
 @router.patch(B + "/campaigns/{campaign_id}")
 def patch_campaign(business_id: str, campaign_id: str, body: CampaignIn,
                    m: Membership = Depends(require_permission("email.edit")),
+                   user: User = Depends(current_user),
                    db: Session = Depends(get_db)):
     c = get_or_404(db, EmailCampaign, business_id, campaign_id, "Campaign")
     if c.status not in {"draft", "scheduled"}:
         raise HTTPException(409, "Only draft/scheduled campaigns can be edited")
-    _apply_campaign(c, body); db.commit(); return campaign_dict(db, c)
+    _apply_campaign(c, body, db, user.id); db.commit(); return campaign_dict(db, c)
 
 @router.delete(B + "/campaigns/{campaign_id}")
 def delete_campaign(business_id: str, campaign_id: str,
@@ -491,8 +559,15 @@ def send_campaign(business_id: str, campaign_id: str,
     c = get_or_404(db, EmailCampaign, business_id, campaign_id, "Campaign")
     if c.status not in {"draft", "scheduled"}:
         raise HTTPException(409, f"Campaign is {c.status}")
+    if not c.sending_account_id:
+        default_acc = default_identity_account(db, business_id, "campaign", user.id)
+        if default_acc:
+            c.sending_account_id = default_acc.id
+            c.email_identity_id = default_acc.email_identity_id
     if not c.sending_account_id: raise HTTPException(422, "Select a sending account first")
     account = get_or_404(db, SendingAccount, business_id, c.sending_account_id, "Sending account")
+    error = campaign_account_error(db, business_id, user.id, account)
+    if error: raise HTTPException(422, error)
     if not account.is_active: raise HTTPException(422, "Sending account is inactive")
     audience = resolve_audience(db, business_id, c.audience_type, c.audience_id,
                                 json.loads(c.exclude_tag_ids or "[]"),
@@ -504,7 +579,9 @@ def send_campaign(business_id: str, campaign_id: str,
         if db.query(EmailSend).filter_by(dedupe_key=dedupe).first(): continue
         variant = "B" if c.subject_b and int(hashlib.sha256(dedupe.encode()).hexdigest(), 16) % 100 < c.ab_split_percent else "A"
         db.add(EmailSend(business_id=business_id, campaign_id=c.id,
-                         sending_account_id=account.id, contact_business_id=cb.id,
+                         sending_account_id=account.id,
+                         email_identity_id=account.email_identity_id,
+                         contact_business_id=cb.id,
                          to_email=cb.contact.email, variant=variant, dedupe_key=dedupe))
         created += 1
     run_at = c.scheduled_at or now()
@@ -536,11 +613,19 @@ def list_sequences(business_id: str, m: Membership = Depends(require_permission(
         EmailSequence.deleted_at.is_(None)).order_by(EmailSequence.created_at.desc()).all()
     return [sequence_dict(db, s) for s in rows]
 
-def _apply_sequence(db, s: EmailSequence, body: SequenceIn):
-    for aid in body.sending_account_ids:
-        get_or_404(db, SendingAccount, s.business_id, aid, "Sending account")
+def _apply_sequence(db, s: EmailSequence, body: SequenceIn, user_id=None):
+    account_ids = list(body.sending_account_ids)
+    if not account_ids and user_id:
+        default_acc = default_identity_account(db, s.business_id, "campaign", user_id)
+        if default_acc:
+            account_ids = [default_acc.id]
+    for aid in account_ids:
+        acc = get_or_404(db, SendingAccount, s.business_id, aid, "Sending account")
+        if user_id:
+            error = campaign_account_error(db, s.business_id, user_id, acc)
+            if error: raise HTTPException(422, error)
     s.name = body.name
-    s.sending_account_ids = json.dumps(body.sending_account_ids)
+    s.sending_account_ids = json.dumps(account_ids)
     s.window_start_hour, s.window_end_hour = body.window_start_hour, body.window_end_hour
     s.window_timezone = body.window_timezone
     s.window_weekdays = json.dumps(body.window_weekdays)
@@ -564,15 +649,16 @@ def create_sequence(business_id: str, body: SequenceIn,
                     m: Membership = Depends(require_permission("email.edit")),
                     user: User = Depends(current_user), db: Session = Depends(get_db)):
     s = EmailSequence(business_id=business_id, name=body.name, created_by_user_id=user.id)
-    db.add(s); db.flush(); _apply_sequence(db, s, body); db.commit(); db.refresh(s)
+    db.add(s); db.flush(); _apply_sequence(db, s, body, user.id); db.commit(); db.refresh(s)
     return sequence_dict(db, s)
 
 @router.patch(B + "/sequences/{sequence_id}")
 def patch_sequence(business_id: str, sequence_id: str, body: SequenceIn,
                    m: Membership = Depends(require_permission("email.edit")),
+                   user: User = Depends(current_user),
                    db: Session = Depends(get_db)):
     s = get_or_404(db, EmailSequence, business_id, sequence_id, "Sequence")
-    _apply_sequence(db, s, body); db.commit(); db.refresh(s)
+    _apply_sequence(db, s, body, user.id); db.commit(); db.refresh(s)
     return sequence_dict(db, s)
 
 @router.post(B + "/sequences/{sequence_id}/status")
@@ -586,7 +672,15 @@ def sequence_status(business_id: str, sequence_id: str, body: dict,
     if status == "active":
         if not s.steps: raise HTTPException(422, "Add at least one step before activating")
         if not json.loads(s.sending_account_ids or "[]"):
+            default_acc = default_identity_account(db, business_id, "campaign", user.id)
+            if default_acc:
+                s.sending_account_ids = json.dumps([default_acc.id])
+        if not json.loads(s.sending_account_ids or "[]"):
             raise HTTPException(422, "Select at least one sending account")
+        for aid in json.loads(s.sending_account_ids or "[]"):
+            acc = get_or_404(db, SendingAccount, business_id, aid, "Sending account")
+            error = campaign_account_error(db, business_id, user.id, acc)
+            if error: raise HTTPException(422, error)
     s.status = status
     audit(db, business_id=business_id, actor_id=user.id, action="email.sequence_status", entity_type="email_sequence", entity_id=s.id, details={"status": status})
     db.commit(); return sequence_dict(db, s)

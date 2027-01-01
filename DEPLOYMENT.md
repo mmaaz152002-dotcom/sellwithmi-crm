@@ -162,3 +162,29 @@ Generate secrets: `python -c "import secrets; print(secrets.token_urlsafe(48))"`
 Fernet key: `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`.
 Never commit real values. PWA icons are generated during the frontend
 Docker build (`frontend/scripts/generate_icons.py`), nothing to upload.
+
+
+## Email connections (SMTP / Amazon SES)
+
+Configure sending in the app: All Businesses → Settings → Email/SMTP
+(owner/admin). One connection (SMTP, SES SMTP, or SES API + optional IMAP)
+holds credentials; identities (from-addresses) are assigned per business/
+user for campaigns, inbox and transactional mail. Mark one identity as the
+**system identity** for password-reset/invite mail (env `SMTP_HOST` is the
+fallback). `EMAIL_CREDENTIAL_ENCRYPTION_KEY` is required in production and
+must stay stable — rotating it makes stored email secrets unreadable.
+
+Amazon SES setup:
+1. Verify the domain in SES (DKIM CNAMEs + SPF include + DMARC), request
+   production access (leave the sandbox), and create either SES SMTP
+   credentials (provider `ses_smtp`, region auto-fills
+   `email-smtp.<region>.amazonaws.com:587`) or an IAM access key with
+   `ses:SendEmail` (provider `ses_api`, optional configuration set).
+2. For bounce/complaint suppression, create an SNS topic, attach it to the
+   SES identity/configuration set notifications (bounce + complaint +
+   delivery), and subscribe `https://<your-domain>/api/v1/public/email/ses-webhook`
+   (HTTPS). SNS signatures are validated; optionally set
+   `SES_SNS_TOPIC_ARNS` to your topic ARN as an allowlist.
+3. Use the identity DNS check in settings to verify SPF/DKIM/DMARC before
+   sending. Cold outreach should use separate domains/inboxes, never the
+   main domain.

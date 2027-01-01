@@ -107,7 +107,7 @@ Contact/Company → Deal (sales Kanban, product line items with prices)
 - `backend/app/` — FastAPI app: `main.py`, `config.py`, `db.py`, `models.py`,
   `permissions.py`, `security.py`, `schemas.py`, `deps.py`, `audit.py`,
   `routers/auth.py`, `routers/businesses.py`, `routers/contacts.py`, `routers/deals.py`,
-  `routers/finance.py` (+ `finance_ledger.py` ledger/categories/analytics aggregates, `finance_import.py` CSV/XLSX parser), `routers/analytics.py`, `routers/email.py`, `routers/inbox.py`, `routers/automations.py`, `routers/projects.py`, `email_service.py`, `inbox_service.py`, `automation_service.py`, `project_service.py` (templates/tasks/recurring/overdue scan), `seed.py`, `worker.py` (email queue + replies + mailbox sync + automations + overdue tasks)
+  `routers/finance.py` (+ `finance_ledger.py` ledger/categories/analytics aggregates, `finance_import.py` CSV/XLSX parser), `routers/analytics.py`, `routers/email.py`, `routers/email_connections.py` (+ `email_connections_service.py`), `routers/inbox.py`, `routers/automations.py`, `routers/projects.py`, `email_service.py`, `inbox_service.py`, `automation_service.py`, `project_service.py` (templates/tasks/recurring/overdue scan), `seed.py`, `worker.py` (email queue + replies + mailbox sync + automations + overdue tasks)
 - `backend/alembic/` migrations; `backend/tests/` pytest suite
 - `frontend/src/` — `main.tsx`, `components/Shell.tsx`, `pages/` (Dashboard (+Reports/funnel/lost/forecast),
   Contacts, Pipeline (+Products/ContactDeals), Finance (+ContactFinance), Email, Inbox, Automations, Projects (+ContactProjects/TaskDrawer),
@@ -119,6 +119,25 @@ Contact/Company → Deal (sales Kanban, product line items with prices)
 
 ## Current status
 
+- Email connections (backend, 2027-01-01): global Connection -> Identity ->
+  Assignments (migration 0014, legacy SendingAccount/Mailbox backfilled
+  idempotently, encrypted passwords copied as-is). Owner/admin-only
+  /api/v1/email-connections CRUD + identities/assignments/DNS-check/
+  test-connection/test-send, GET /api/v1/email-identities/available,
+  SES SMTP (host auto-fill) + SES API (stdlib SigV4, no boto3) + IMAP on
+  the connection, Fernet write-only secrets, host SSRF validation,
+  per-business SendingAccount + per-user Mailbox shadows keep the Phase
+  7/8 engine working; system identity for password reset/invites with
+  env-SMTP fallback, hard-blocked for campaigns; campaign/sequence/inbox
+  assignment enforcement + default-identity routing; SES/SNS bounce/
+  complaint webhook (real SNS signature validation) -> per-business
+  suppression. Admin scope: assignments/businesses/users limited to
+  businesses the admin admins; identities assigned elsewhere are locked.
+  Legacy inbox assignments are business-wide (is_legacy) until an admin
+  saves dedicated per-user assignments. Tests: backend 124 passed
+  (103 + 21 test_email_connections), migration 0014 up/down/up on SQLite
+  with legacy rows. Frontend Email/SMTP settings UI is a separate task.
+  Finance ledger frontend is DONE and pushed (commit e9049acb).
 - Finance ledger upgrade (backend, 2027-01-01): unified Excel-style ledger
   over Payment+Expense (migration 0013: payment category/account/
   counterparty/recurring, expense title/status/due_date/paid_at/account/
@@ -133,7 +152,7 @@ Contact/Company → Deal (sales Kanban, product line items with prices)
   Dashboard finance_series/by_category/by_business/by_account added.
   Tests: backend 103 passed (93 + 10 test_finance_ledger), migration
   0013 up/down/up + backfill on SQLite, seed x2 idempotent, sample
-  removal keeps categories. Frontend ledger UI is a separate task.
+  removal keeps categories. Frontend ledger UI done + pushed (e9049acb).
 - Phase: 14 complete (2027-01-01) — ALL PHASES 0-14 DONE. Hardening/
   deployment/launch: prod config fail-fast, security headers/request IDs/
   logging, failed-login rate limiting, TOTP 2FA + sessions, /health/ready,
@@ -379,7 +398,7 @@ Contact/Company → Deal (sales Kanban, product line items with prices)
   PUBLIC_BASE_URL for production; IMAP is polling (no IDLE), inbox
   attachments metadata-only (task attachments stored locally, S3/MinIO
   later; deleted attachment files not yet cleaned from disk),
-  AI not live until OPENROUTER_API_KEY set (heuristic fallback); SES/Resend adapters not built (SMTP/IMAP only);
+  AI not live until OPENROUTER_API_KEY set (heuristic fallback); Resend adapter not built (SMTP/IMAP + SES SMTP/API done);
   queue/sync/webhook-retry DB-polled + API rate limit in-memory per process (Redis/ARQ later); Docker/Postgres still untested in
   build env (SQLite tested); Stripe/Hungarian invoicing later; drag-drop
   HTML5 mouse-only; form rate limit in-memory.
@@ -404,6 +423,11 @@ Contact/Company → Deal (sales Kanban, product line items with prices)
 - 2027-01-01 — Phase 4: exit stage = stage exited from; exit reasons customizable
   per business (seeded defaults, lazy-seeded for new businesses); deal delete is
   soft-delete via exit flow requiring a reason.
+- 2027-01-01 — Email connections: global connection/identity/assignment
+  model with per-business/per-user shadow SendingAccount/Mailbox rows so
+  the existing engine is unchanged; SES API via stdlib SigV4 (no boto3);
+  legacy inbox access stays business-wide until dedicated assignments are
+  saved; system identity never sends campaigns.
 - 2027-01-01 — Finance ledger: manual/imported entries live in Payment/
   Expense rows (source ledger_manual/ledger_import), never a parallel
   table, so reports reconcile; categories are managed per business but

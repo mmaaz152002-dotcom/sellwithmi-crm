@@ -5,7 +5,7 @@ Provider-agnostic: SMTP now (Mailpit locally); SES/Resend adapters can
 implement the same send_smtp-shaped callable later. No real credentials are
 required to run/tests: tests inject a fake sender.
 """
-import base64, hashlib, hmac, html, json, random, re, smtplib, ssl
+import base64, hashlib, hmac, html, ipaddress, json, random, re, smtplib, socket, ssl
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from email.utils import formataddr, make_msgid
@@ -17,7 +17,8 @@ from sqlalchemy.orm import Session
 
 from .config import get_settings
 from .models import (ContactBusiness, CustomField, CustomFieldValue, EmailCampaign,
-                     EmailJob, EmailSend, EmailSequence, EmailTemplate, SendingAccount,
+                     EmailIdentity, EmailIdentityAssignment, EmailJob, EmailSend,
+                     EmailSequence, EmailTemplate, SendingAccount,
                      SequenceEnrollment, SequenceStep, Suppression, TimelineEvent)
 
 BAD_EMAIL_STATUSES = {"unsubscribed", "bounced", "complained", "suppressed"}
@@ -41,6 +42,142 @@ def decrypt_secret(value: str | None) -> str | None:
     if not value: return None
     try: return _fernet().decrypt(value.encode()).decode()
     except InvalidToken: return None
+
+# ---------- host validation (SSRF guard for SMTP/IMAP/SES hosts) ----------
+_LOCAL_HOSTS = {"localhost", "mailpit", "127.0.0.1", "::1"}
+_HOST_LABEL = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
+
+def _private_allowed(host: str) -> bool:
+    st = get_settings()
+    if st.email_allow_private_hosts:
+        return True
+    return st.environment != "production" and host.lower() in _LOCAL_HOSTS
+
+def validate_email_host(host: str | None, *, required: bool = True) -> str | None:
+    """Reject URL schemes, whitespace, credentials/paths and private /
+    link-local / metadata IPs. localhost/Mailpit allowed outside production
+    (or EMAIL_ALLOW_PRIVATE_HOSTS dev flag). Returns normalized host."""
+    if host is None or str(host).strip() == "":
+        if required: raise ValueError("Host is required")
+        return None
+    h = str(host).strip().lower().rstrip(".")
+    if h != str(host).strip().lower().rstrip(".") or any(c.isspace() for c in h):
+        raise ValueError("Host must not contain whitespace")
+    if "://" in h or "/" in h or "@" in h or "_" in h or ":" in h and h not in _LOCAL_HOSTS:
+        # bare IPv6 literals other than ::1 are rejected (use a hostname)
+        if h != "::1":
+            raise ValueError("Host must be a plain hostname or IP, without scheme/port/path")
+    if h in {"metadata.google.internal", "metadata", "instance-data"}:
+        raise ValueError("Host is blocked")
+    try:
+        ip = ipaddress.ip_address(h)
+    except ValueError:
+        ip = None
+    if ip is not None:
+        if (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved
+                or ip.is_multicast or ip.is_unspecified) and not _private_allowed(h):
+            raise ValueError("Private/internal IP hosts are blocked")
+        return h
+    if len(h) > 253 or any(not _HOST_LABEL.match(label) for label in h.split(".")):
+        raise ValueError("Invalid hostname")
+    return h
+
+def _assert_host_resolves_public(host: str) -> None:
+    """Connect-time DNS check: a public name resolving to a private/metadata
+    address is blocked (rebinding). Unresolvable names fall through to the
+    SMTP/IMAP error. Local dev hosts are exempt outside production."""
+    if _private_allowed(host):
+        return
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except Exception:
+        return
+    for info in infos:
+        try:
+            ip = ipaddress.ip_address(info[4][0])
+        except Exception:
+            continue
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+            raise ValueError(f"Host {host} resolves to a blocked internal address")
+
+# ---------- Amazon SES API (SigV4 signed HTTPS, no boto3 dependency) ----------
+SES_TRANSPORT = None  # tests inject callable(method,url,headers,body)->(status,dict)
+
+def _ses_sign(access_key: str, secret_key: str, region: str, method: str,
+              path: str, body: bytes) -> dict:
+    host = f"email.{region}.amazonaws.com"
+    amz_date = now().strftime("%Y%m%dT%H%M%SZ")
+    date_stamp = amz_date[:8]
+    payload_hash = hashlib.sha256(body).hexdigest()
+    canonical_headers = f"content-type:application/json\nhost:{host}\nx-amz-date:{amz_date}\n"
+    signed_headers = "content-type;host;x-amz-date"
+    canonical_request = "\n".join([method, path, "", canonical_headers,
+                                   signed_headers, payload_hash])
+    scope = f"{date_stamp}/{region}/ses/aws4_request"
+    string_to_sign = "\n".join(["AWS4-HMAC-SHA256", amz_date, scope,
+                                hashlib.sha256(canonical_request.encode()).hexdigest()])
+    def _hmac(key: bytes, msg: str) -> bytes:
+        return hmac.new(key, msg.encode(), hashlib.sha256).digest()
+    k_signing = _hmac(_hmac(_hmac(_hmac(("AWS4" + secret_key).encode(), date_stamp),
+                                   region), "ses"), "aws4_request")
+    signature = hmac.new(k_signing, string_to_sign.encode(), hashlib.sha256).hexdigest()
+    return {"Content-Type": "application/json", "Host": host, "X-Amz-Date": amz_date,
+            "Authorization": (f"AWS4-HMAC-SHA256 Credential={access_key}/{scope}, "
+                              f"SignedHeaders={signed_headers}, Signature={signature}")}
+
+def _ses_request(account: SendingAccount, method: str, path: str,
+                 payload: dict | None = None) -> dict:
+    region = (account.region or "").strip()
+    if not region:
+        raise ValueError("SES region is not configured")
+    access_key = decrypt_secret(account.ses_access_key_encrypted)
+    secret_key = decrypt_secret(account.ses_secret_key_encrypted)
+    if not access_key or not secret_key:
+        raise ValueError("SES API credentials are not configured")
+    body = json.dumps(payload).encode() if payload is not None else b""
+    headers = _ses_sign(access_key, secret_key, region, method, path, body)
+    url = f"https://email.{region}.amazonaws.com{path}"
+    if SES_TRANSPORT is not None:
+        status, data = SES_TRANSPORT(method, url, headers, body)
+    else:
+        import urllib.request, urllib.error
+        req = urllib.request.Request(url, data=body or None, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                status, raw = resp.status, resp.read()
+        except urllib.error.HTTPError as exc:
+            status, raw = exc.code, exc.read()
+        try:
+            data = json.loads(raw.decode() or "{}")
+        except Exception:
+            data = {"message": raw.decode(errors="replace")[:300]}
+    if status >= 300:
+        msg = (data.get("message") or data.get("Message") or str(data))[:300] \
+            if isinstance(data, dict) else str(data)[:300]
+        raise ValueError(f"SES API error ({status}): {msg}")
+    return data if isinstance(data, dict) else {}
+
+def ses_send(account: SendingAccount, msg: EmailMessage) -> str:
+    """SES v2 SendEmail with raw MIME. Returns Message-ID header value."""
+    tags = []
+    for header, tag in (("X-CRM-Business-Id", "business_id"),
+                        ("X-CRM-Identity-Id", "identity_id")):
+        if msg[header]:
+            tags.append({"Name": tag, "Value": str(msg[header])[:256]})
+    payload = {
+        "FromEmailAddress": account.from_email,
+        "Destination": {"ToAddresses": [str(msg["To"])]},
+        "Content": {"Raw": {"Data": base64.b64encode(msg.as_bytes()).decode()}},
+    }
+    if account.configuration_set:
+        payload["ConfigurationSetName"] = account.configuration_set
+    if tags:
+        payload["EmailTags"] = tags
+    result = _ses_request(account, "POST", "/v2/email/outbound-emails", payload)
+    return msg["Message-ID"] or result.get("MessageId", "")
+
+def ses_test_connection(account: SendingAccount) -> None:
+    _ses_request(account, "GET", "/v2/email/account")
 
 # ---------- HTML sanitization (allowlist) ----------
 ALLOWED_TAGS = {"p","br","div","span","a","strong","b","em","i","u","ul","ol","li",
@@ -209,6 +346,9 @@ def build_message(account: SendingAccount, to_email: str, subject: str,
     msg["To"] = to_email
     msg["Subject"] = subject.replace("\r", " ").replace("\n", " ")[:500]
     if account.reply_to: msg["Reply-To"] = account.reply_to
+    if getattr(account, "business_id", None): msg["X-CRM-Business-Id"] = str(account.business_id)
+    if getattr(account, "email_identity_id", None):
+        msg["X-CRM-Identity-Id"] = str(account.email_identity_id)
     msg["Message-ID"] = make_msgid(domain=account.from_email.split("@")[-1])
     if in_reply_to:
         msg["In-Reply-To"] = in_reply_to.replace("\r", " ").replace("\n", " ")[:300]
@@ -223,7 +363,12 @@ def build_message(account: SendingAccount, to_email: str, subject: str,
     return msg
 
 def send_smtp(account: SendingAccount, msg: EmailMessage) -> str:
-    """Real SMTP send. Tests monkeypatch this. Returns Message-ID."""
+    """Real send via the account transport (SMTP / SES SMTP / SES API).
+    Tests monkeypatch this or inject SES_TRANSPORT. Returns Message-ID."""
+    if account.provider == "ses_api":
+        return ses_send(account, msg)
+    validate_email_host(account.host)
+    _assert_host_resolves_public(account.host.lower())
     password = decrypt_secret(account.password_encrypted)
     if account.use_ssl:
         server = smtplib.SMTP_SSL(account.host, account.port, timeout=20,
@@ -242,6 +387,10 @@ def send_smtp(account: SendingAccount, msg: EmailMessage) -> str:
     return msg["Message-ID"]
 
 def test_smtp_connection(account: SendingAccount) -> None:
+    if account.provider == "ses_api":
+        ses_test_connection(account); return
+    validate_email_host(account.host)
+    _assert_host_resolves_public(account.host.lower())
     password = decrypt_secret(account.password_encrypted)
     if account.use_ssl:
         server = smtplib.SMTP_SSL(account.host, account.port, timeout=15,
@@ -255,6 +404,44 @@ def test_smtp_connection(account: SendingAccount) -> None:
     finally:
         try: server.quit()
         except Exception: pass
+
+# ---------- identity assignment helpers (email connections) ----------
+def account_identity(db: Session, account: SendingAccount | None) -> EmailIdentity | None:
+    if not account or not account.email_identity_id:
+        return None
+    return db.get(EmailIdentity, account.email_identity_id)
+
+def is_system_account(db: Session, account: SendingAccount | None) -> bool:
+    ident = account_identity(db, account)
+    return bool(ident and ident.is_system)
+
+def default_identity_account(db: Session, business_id: str, purpose: str,
+                             user_id: str | None = None) -> SendingAccount | None:
+    """Shadow account of the default campaign/transactional/inbox identity
+    for a business (inbox defaults are per user)."""
+    flag = {"campaign": EmailIdentityAssignment.is_default_campaign,
+            "transactional": EmailIdentityAssignment.is_default_transactional,
+            "inbox": EmailIdentityAssignment.is_default_inbox}[purpose]
+    can = {"campaign": EmailIdentityAssignment.can_campaign,
+           "transactional": EmailIdentityAssignment.can_transactional,
+           "inbox": EmailIdentityAssignment.can_inbox}[purpose]
+    q = db.query(EmailIdentityAssignment).filter(
+        EmailIdentityAssignment.business_id == business_id, flag.is_(True), can.is_(True))
+    rows = q.all()
+    for row in rows:
+        if purpose == "inbox" and row.user_id != user_id:
+            continue
+        if purpose != "inbox" and row.user_id not in (None, user_id):
+            continue
+        ident = db.get(EmailIdentity, row.identity_id)
+        if not ident or not ident.is_active or ident.deleted_at or ident.is_system:
+            continue
+        acc = db.query(SendingAccount).filter_by(
+            business_id=business_id, email_identity_id=ident.id, is_active=True).filter(
+            SendingAccount.deleted_at.is_(None)).first()
+        if acc:
+            return acc
+    return None
 
 # ---------- caps / windows / rotation ----------
 def effective_daily_cap(account: SendingAccount, at: datetime | None = None) -> int:
@@ -282,7 +469,7 @@ def pick_account(db: Session, business_id: str, account_ids: list[str],
         acc = db.query(SendingAccount).filter_by(id=aid, business_id=business_id,
                                                  is_active=True).filter(
             SendingAccount.deleted_at.is_(None)).first()
-        if acc and sent_today(db, acc.id, at) < effective_daily_cap(acc, at):
+        if acc and not is_system_account(db, acc) and sent_today(db, acc.id, at) < effective_daily_cap(acc, at):
             candidates.append((sent_today(db, acc.id, at), acc))
     return min(candidates, key=lambda x: x[0])[1] if candidates else None
 
@@ -322,9 +509,14 @@ def _deliver(db: Session, send: EmailSend, account: SendingAccount, subject: str
                                send.business_id, cb_id, send.to_email)
     if not text_body:
         text_body = re.sub(r"<[^>]+>", " ", html_body)
+    signature = (getattr(account, "signature", None) or "").strip()
+    if signature and signature not in text_body:
+        text_body += f"\n\n{signature}"
+        html_body += "<p>" + html.escape(signature).replace("\n", "<br>") + "</p>"
     text_body += f"\n\nUnsubscribe: {unsub_url}"
     msg = build_message(account, send.to_email, subj, html_body, text_body, unsub_url)
     send.subject = subj; send.sending_account_id = account.id
+    send.email_identity_id = account.email_identity_id
     try:
         send.message_id = sender(account, msg)
         send.status = "sent"; send.sent_at = now(); send.error = None
@@ -347,6 +539,14 @@ def process_campaign_job(db: Session, job: EmailJob, sender=send_smtp) -> dict:
     if not campaign or campaign.deleted_at: return {"skipped": "campaign_missing"}
     if campaign.status in {"cancelled", "paused"}: return {"skipped": campaign.status}
     account = db.get(SendingAccount, campaign.sending_account_id) if campaign.sending_account_id else None
+    if account is None:
+        account = default_identity_account(db, campaign.business_id, "campaign",
+                                           campaign.created_by_user_id)
+        if account:
+            campaign.sending_account_id = account.id
+            campaign.email_identity_id = account.email_identity_id
+    if account is not None and is_system_account(db, account):
+        account = None  # system identity is hard-blocked for campaigns
     sends = db.query(EmailSend).filter_by(campaign_id=campaign.id, status="queued").all()
     sent = skipped = failed = deferred = 0
     for send in sends:
@@ -406,7 +606,12 @@ def process_sequence_job(db: Session, job: EmailJob, sender=send_smtp) -> dict:
         if today >= seq.daily_cap:
             job.status = "pending"; job.run_at = at + timedelta(hours=1)
             return {"deferred": "sequence_daily_cap"}
-    account = pick_account(db, seq.business_id, json.loads(seq.sending_account_ids or "[]"), at)
+    account_ids = json.loads(seq.sending_account_ids or "[]")
+    if not account_ids:
+        default_acc = default_identity_account(db, seq.business_id, "campaign",
+                                               seq.created_by_user_id)
+        account_ids = [default_acc.id] if default_acc else []
+    account = pick_account(db, seq.business_id, account_ids, at)
     if not account:
         job.status = "pending"; job.run_at = at + timedelta(hours=1)
         return {"deferred": "account_caps"}
@@ -458,6 +663,9 @@ def process_automation_email_job(db: Session, job: EmailJob, sender=send_smtp) -
         send.status = skip
         return {"skipped": skip}
     account = db.get(SendingAccount, send.sending_account_id) if send.sending_account_id else None
+    if account is not None and is_system_account(db, account):
+        send.status = "failed"; send.error = "System identity cannot send campaigns/automations"
+        return {"failed": send.error}
     if not account or not account.is_active:
         send.status = "failed"; send.error = "No active sending account"
         return {"failed": send.error}

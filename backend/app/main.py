@@ -7,7 +7,8 @@ from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from .config import get_settings, validate_settings
 from .routers import (ai, analytics, auth, automations, businesses, contacts,
-                      deals, email, finance, inbox, projects, productivity, public_api)
+                      deals, email, email_connections, finance, inbox, projects,
+                      productivity, public_api)
 
 settings = get_settings()
 logging.basicConfig(level=getattr(logging, settings.log_level.upper(), logging.INFO),
@@ -106,6 +107,7 @@ app.include_router(deals.router)
 app.include_router(finance.router)
 app.include_router(analytics.router)
 app.include_router(email.router)
+app.include_router(email_connections.router)
 app.include_router(inbox.router)
 app.include_router(automations.router)
 app.include_router(projects.router)

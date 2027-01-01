@@ -630,6 +630,15 @@ class SendingAccount(Base):
     last_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
     source: Mapped[str | None] = mapped_column(String(60), index=True, nullable=True)
+    # Email connections (migration 0014): this row may be a per-business
+    # shadow of a global EmailIdentity so the Phase 7 engine keeps working.
+    email_connection_id: Mapped[str | None] = mapped_column(ForeignKey("email_connections.id", ondelete="SET NULL"), index=True, nullable=True)
+    email_identity_id: Mapped[str | None] = mapped_column(ForeignKey("email_identities.id", ondelete="SET NULL"), index=True, nullable=True)
+    signature: Mapped[str | None] = mapped_column(Text, nullable=True)
+    region: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    configuration_set: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    ses_access_key_encrypted: Mapped[str | None] = mapped_column(Text, nullable=True)
+    ses_secret_key_encrypted: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -685,6 +694,7 @@ class EmailCampaign(Base):
     name: Mapped[str] = mapped_column(String(200))
     status: Mapped[str] = mapped_column(String(20), default="draft", index=True)  # draft|scheduled|sending|sent|paused|cancelled
     sending_account_id: Mapped[str | None] = mapped_column(ForeignKey("sending_accounts.id", ondelete="SET NULL"), index=True, nullable=True)
+    email_identity_id: Mapped[str | None] = mapped_column(ForeignKey("email_identities.id", ondelete="SET NULL"), index=True, nullable=True)
     template_id: Mapped[str | None] = mapped_column(ForeignKey("email_templates.id", ondelete="SET NULL"), nullable=True)
     subject: Mapped[str] = mapped_column(String(500), default="")
     subject_b: Mapped[str | None] = mapped_column(String(500), nullable=True)  # A/B subject test
@@ -775,6 +785,7 @@ class EmailSend(Base):
     step_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
     enrollment_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
     sending_account_id: Mapped[str | None] = mapped_column(ForeignKey("sending_accounts.id", ondelete="SET NULL"), index=True, nullable=True)
+    email_identity_id: Mapped[str | None] = mapped_column(ForeignKey("email_identities.id", ondelete="SET NULL"), index=True, nullable=True)
     contact_business_id: Mapped[str | None] = mapped_column(ForeignKey("contact_businesses.id", ondelete="SET NULL"), index=True, nullable=True)
     to_email: Mapped[str] = mapped_column(String(320), index=True)
     subject: Mapped[str] = mapped_column(String(500), default="")
@@ -833,9 +844,96 @@ class Mailbox(Base):
     last_uid: Mapped[int] = mapped_column(Integer, default=0)
     uid_validity: Mapped[str | None] = mapped_column(String(80), nullable=True)
     source: Mapped[str | None] = mapped_column(String(60), index=True, nullable=True)
+    # Email connections (0014): per user+business shadow of an identity.
+    email_connection_id: Mapped[str | None] = mapped_column(ForeignKey("email_connections.id", ondelete="SET NULL"), index=True, nullable=True)
+    email_identity_id: Mapped[str | None] = mapped_column(ForeignKey("email_identities.id", ondelete="SET NULL"), index=True, nullable=True)
+    assignment_user_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+class EmailConnection(Base):
+    """Global (all-businesses) email connection: SMTP / SES SMTP / SES API
+    transport + optional IMAP, managed by owner/admin only. All secrets
+    Fernet-encrypted, write-only via API (has_* booleans only)."""
+    __tablename__ = "email_connections"
+    __table_args__ = (UniqueConstraint("legacy_source_id", name="uq_email_connection_legacy"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    name: Mapped[str] = mapped_column(String(160))
+    provider: Mapped[str] = mapped_column(String(30), default="smtp", index=True)  # smtp|ses_smtp|ses_api
+    host: Mapped[str] = mapped_column(String(240), default="localhost")
+    port: Mapped[int] = mapped_column(Integer, default=587)
+    username: Mapped[str | None] = mapped_column(String(240), nullable=True)
+    password_encrypted: Mapped[str | None] = mapped_column(Text, nullable=True)
+    use_tls: Mapped[bool] = mapped_column(Boolean, default=True)
+    use_ssl: Mapped[bool] = mapped_column(Boolean, default=False)
+    region: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    configuration_set: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    access_key_encrypted: Mapped[str | None] = mapped_column(Text, nullable=True)
+    secret_key_encrypted: Mapped[str | None] = mapped_column(Text, nullable=True)
+    imap_host: Mapped[str | None] = mapped_column(String(240), nullable=True)
+    imap_port: Mapped[int] = mapped_column(Integer, default=993)
+    imap_username: Mapped[str | None] = mapped_column(String(240), nullable=True)
+    imap_password_encrypted: Mapped[str | None] = mapped_column(Text, nullable=True)
+    imap_use_ssl: Mapped[bool] = mapped_column(Boolean, default=True)
+    imap_folder: Mapped[str] = mapped_column(String(120), default="INBOX")
+    health_status: Mapped[str] = mapped_column(String(20), default="unknown", index=True)
+    health_message: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    last_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
+    legacy_source_id: Mapped[str | None] = mapped_column(String(120), index=True, nullable=True)
+    source: Mapped[str | None] = mapped_column(String(60), index=True, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+class EmailIdentity(Base):
+    """From-identity on a connection. is_system = the single global identity
+    for password reset / invites / system mail; hard-blocked for campaigns."""
+    __tablename__ = "email_identities"
+    __table_args__ = (UniqueConstraint("legacy_source_id", name="uq_email_identity_legacy"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    connection_id: Mapped[str] = mapped_column(ForeignKey("email_connections.id", ondelete="CASCADE"), index=True)
+    name: Mapped[str] = mapped_column(String(160))
+    from_name: Mapped[str] = mapped_column(String(160), default="")
+    from_email: Mapped[str] = mapped_column(String(320), index=True)
+    reply_to: Mapped[str | None] = mapped_column(String(320), nullable=True)
+    signature: Mapped[str | None] = mapped_column(Text, nullable=True)
+    daily_limit: Mapped[int] = mapped_column(Integer, default=50)
+    warmup_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    warmup_start_cap: Mapped[int] = mapped_column(Integer, default=10)
+    warmup_daily_increment: Mapped[int] = mapped_column(Integer, default=5)
+    warmup_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
+    is_system: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+    health_status: Mapped[str] = mapped_column(String(20), default="unknown", index=True)
+    legacy_source_id: Mapped[str | None] = mapped_column(String(120), index=True, nullable=True)
+    source: Mapped[str | None] = mapped_column(String(60), index=True, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+class EmailIdentityAssignment(Base):
+    """Identity -> business (+ optional user) with purpose roles.
+    user_id null = business-wide eligible (campaign/transactional), or a
+    legacy migrated inbox assignment (is_legacy) visible to inbox members
+    until an admin replaces assignments with dedicated user rows."""
+    __tablename__ = "email_identity_assignments"
+    __table_args__ = (UniqueConstraint("identity_id", "business_id", "user_id",
+                                       name="uq_email_assignment_identity_business_user"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    identity_id: Mapped[str] = mapped_column(ForeignKey("email_identities.id", ondelete="CASCADE"), index=True)
+    business_id: Mapped[str] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), index=True)
+    user_id: Mapped[str | None] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=True)
+    can_campaign: Mapped[bool] = mapped_column(Boolean, default=False)
+    can_inbox: Mapped[bool] = mapped_column(Boolean, default=False)
+    can_transactional: Mapped[bool] = mapped_column(Boolean, default=False)
+    is_default_campaign: Mapped[bool] = mapped_column(Boolean, default=False)
+    is_default_inbox: Mapped[bool] = mapped_column(Boolean, default=False)
+    is_default_transactional: Mapped[bool] = mapped_column(Boolean, default=False)
+    is_legacy: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
 
 class Conversation(Base):
     __tablename__ = "conversations"

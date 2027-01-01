@@ -28,6 +28,11 @@ from ..models import (Business, Company, ContactBusiness, ContactList,
                       Pipeline, PipelineStage, SendingAccount,
                       SequenceEnrollment, Tag, TimelineEvent, User)
 from ..permissions import has_permission
+from ..email_connections_service import (can_access_conversation,
+                                         can_access_mailbox,
+                                         ensure_identity_for_mailbox,
+                                         inbox_account_error, route_inbound_by_to)
+from ..email_service import default_identity_account, validate_email_host
 from .deals import (DealIn, ExitIn, MoveIn, apply_exit, create_deal,
                     get_pipeline, move_deal, serialize_deal)
 
@@ -140,7 +145,10 @@ def mailbox_dict(m: Mailbox):
             "create_contacts": m.create_contacts, "is_active": m.is_active,
             "sync_status": m.sync_status, "sync_message": m.sync_message,
             "last_synced_at": iso(m.last_synced_at), "last_uid": m.last_uid,
-            "source": m.source, "created_at": iso(m.created_at)}
+            "source": m.source, "email_identity_id": m.email_identity_id,
+            "email_connection_id": m.email_connection_id,
+            "assignment_user_id": m.assignment_user_id,
+            "created_at": iso(m.created_at)}
 
 
 def message_dict(msg: InboxMessage):
@@ -280,14 +288,31 @@ def check_sending_account(db, business_id, account_id):
     return acc
 
 
+def _propagate_legacy_mailbox(db, mailbox: Mailbox):
+    if not mailbox.email_connection_id or mailbox.source == "email_connection":
+        return
+    from ..models import EmailConnection
+    conn = db.get(EmailConnection, mailbox.email_connection_id)
+    if conn:
+        conn.imap_host, conn.imap_port = mailbox.imap_host, mailbox.imap_port
+        conn.imap_username = mailbox.imap_username
+        conn.imap_password_encrypted = mailbox.password_encrypted
+        conn.imap_use_ssl, conn.imap_folder = mailbox.use_ssl, mailbox.folder
+
+def _require_conversation_access(db, user, conv):
+    if not can_access_conversation(db, user, conv):
+        raise HTTPException(404, "Conversation not found")
+    return conv
+
 # ---------------- mailboxes ----------------
 @router.get(B + "/mailboxes")
 def list_mailboxes(business_id: str,
                    m: Membership = Depends(require_permission("inbox.view")),
+                   user: User = Depends(current_user),
                    db: Session = Depends(get_db)):
     rows = db.query(Mailbox).filter_by(business_id=business_id).filter(
         Mailbox.deleted_at.is_(None)).order_by(Mailbox.created_at).all()
-    return [mailbox_dict(r) for r in rows]
+    return [mailbox_dict(r) for r in rows if can_access_mailbox(db, user, r)]
 
 
 @router.post(B + "/mailboxes", status_code=201)
@@ -295,6 +320,8 @@ def create_mailbox(business_id: str, body: MailboxIn,
                    m: Membership = Depends(require_permission("email.accounts.manage")),
                    user: User = Depends(current_user), db: Session = Depends(get_db)):
     check_sending_account(db, business_id, body.sending_account_id)
+    try: validate_email_host(body.imap_host)
+    except ValueError as exc: raise HTTPException(422, str(exc))
     data = body.model_dump()
     password = data.pop("password", None)
     mailbox = Mailbox(business_id=business_id, **data)
@@ -302,6 +329,7 @@ def create_mailbox(business_id: str, body: MailboxIn,
     if password:
         mailbox.password_encrypted = encrypt_secret(password)
     db.add(mailbox); db.flush()
+    ensure_identity_for_mailbox(db, mailbox)  # connection+identity+assignment
     audit(db, business_id=business_id, actor_id=user.id, action="mailbox.created",
           entity_type="mailbox", entity_id=mailbox.id)
     db.commit(); db.refresh(mailbox)
@@ -311,9 +339,18 @@ def create_mailbox(business_id: str, body: MailboxIn,
 @router.patch(B + "/mailboxes/{mailbox_id}")
 def patch_mailbox(business_id: str, mailbox_id: str, body: MailboxPatch,
                   m: Membership = Depends(require_permission("email.accounts.manage")),
+                  user: User = Depends(current_user),
                   db: Session = Depends(get_db)):
     mailbox = get_mailbox(db, business_id, mailbox_id)
+    if mailbox.source == "email_connection":
+        raise HTTPException(403, "This mailbox is managed in All-Businesses "
+                                 "Email/SMTP settings")
+    if not can_access_mailbox(db, user, mailbox):
+        raise HTTPException(404, "Mailbox not found")
     data = body.model_dump(exclude_unset=True)
+    if data.get("imap_host"):
+        try: validate_email_host(data["imap_host"])
+        except ValueError as exc: raise HTTPException(422, str(exc))
     password = data.pop("password", None)
     if data.get("sending_account_id"):
         check_sending_account(db, business_id, data["sending_account_id"])
@@ -321,6 +358,7 @@ def patch_mailbox(business_id: str, mailbox_id: str, body: MailboxPatch,
         setattr(mailbox, k, v.lower() if k == "email_address" and v else v)
     if password:
         mailbox.password_encrypted = encrypt_secret(password)
+    _propagate_legacy_mailbox(db, mailbox)
     db.commit(); db.refresh(mailbox)
     return mailbox_dict(mailbox)
 
@@ -330,7 +368,13 @@ def delete_mailbox(business_id: str, mailbox_id: str,
                    m: Membership = Depends(require_permission("email.accounts.manage")),
                    user: User = Depends(current_user), db: Session = Depends(get_db)):
     mailbox = get_mailbox(db, business_id, mailbox_id)
+    if mailbox.source == "email_connection":
+        raise HTTPException(403, "This mailbox is managed in All-Businesses "
+                                 "Email/SMTP settings")
+    if not can_access_mailbox(db, user, mailbox):
+        raise HTTPException(404, "Mailbox not found")
     mailbox.is_active = False; mailbox.deleted_at = now()
+    _propagate_legacy_mailbox(db, mailbox)
     audit(db, business_id=business_id, actor_id=user.id, action="mailbox.deleted",
           entity_type="mailbox", entity_id=mailbox.id)
     db.commit()
@@ -340,8 +384,11 @@ def delete_mailbox(business_id: str, mailbox_id: str,
 @router.post(B + "/mailboxes/{mailbox_id}/sync")
 def sync_one_mailbox(business_id: str, mailbox_id: str,
                      m: Membership = Depends(require_permission("inbox.edit")),
+                     user: User = Depends(current_user),
                      db: Session = Depends(get_db)):
     mailbox = get_mailbox(db, business_id, mailbox_id)
+    if not can_access_mailbox(db, user, mailbox):
+        raise HTTPException(404, "Mailbox not found")
     if not mailbox.is_active:
         raise HTTPException(422, "Mailbox is inactive")
     try:
@@ -391,18 +438,21 @@ def list_conversations(business_id: str, filter: str | None = None,
                        limit: int = Query(default=100, ge=1, le=500),
                        offset: int = Query(default=0, ge=0),
                        m: Membership = Depends(require_permission("inbox.view")),
+                       user: User = Depends(current_user),
                        db: Session = Depends(get_db)):
     if filter == "mine":
         assigned_user_id = m.user_id; filter = None
     q = _conversation_query(db, [business_id], filter, classification,
                             assigned_user_id, search,
                             include_archived=(filter == "archived"))
-    rows = q.offset(offset).limit(limit).all()
-    return {"conversations": [conversation_dict(db, c) for c in rows],
+    rows = [c for c in q.all() if can_access_conversation(db, user, c)]
+    page = rows[offset:offset + limit]
+    return {"conversations": [conversation_dict(db, c) for c in page],
             "unread_count": sum(c.unread_count for c in db.query(Conversation).filter_by(
                 business_id=business_id).filter(
                 Conversation.deleted_at.is_(None),
-                Conversation.status != "archived").all())}
+                Conversation.status != "archived").all()
+                if can_access_conversation(db, user, c))}
 
 
 @router.get("/api/v1/inbox/conversations")
@@ -421,11 +471,12 @@ def list_all_conversations(filter: str | None = None,
     q = _conversation_query(db, business_ids, None if filter == "mine" else filter,
                             classification, assigned, search,
                             include_archived=(filter == "archived"))
-    rows = q.limit(limit).all()
+    rows = [c for c in q.all() if can_access_conversation(db, user, c)][:limit]
     unread = sum(c.unread_count for c in db.query(Conversation).filter(
         Conversation.business_id.in_(business_ids),
         Conversation.deleted_at.is_(None),
-        Conversation.status != "archived").all())
+        Conversation.status != "archived").all()
+        if can_access_conversation(db, user, c))
     return {"conversations": [conversation_dict(db, c) for c in rows],
             "unread_count": unread}
 
@@ -433,17 +484,21 @@ def list_all_conversations(filter: str | None = None,
 @router.get(B + "/conversations/{conversation_id}")
 def get_one_conversation(business_id: str, conversation_id: str,
                          m: Membership = Depends(require_permission("inbox.view")),
+                         user: User = Depends(current_user),
                          db: Session = Depends(get_db)):
-    return conversation_dict(db, get_conversation(db, business_id, conversation_id),
-                             detail=True, membership=m)
+    conv = _require_conversation_access(
+        db, user, get_conversation(db, business_id, conversation_id))
+    return conversation_dict(db, conv, detail=True, membership=m)
 
 
 @router.patch(B + "/conversations/{conversation_id}")
 def patch_conversation(business_id: str, conversation_id: str,
                        body: ConversationPatch,
                        m: Membership = Depends(require_permission("inbox.edit")),
+                       user: User = Depends(current_user),
                        db: Session = Depends(get_db)):
-    c = get_conversation(db, business_id, conversation_id)
+    c = _require_conversation_access(
+        db, user, get_conversation(db, business_id, conversation_id))
     data = body.model_dump(exclude_unset=True)
     if data.get("classification") and data["classification"] not in CLASSIFICATIONS:
         raise HTTPException(422, "Invalid classification")
@@ -479,7 +534,8 @@ def patch_conversation(business_id: str, conversation_id: str,
 def add_internal_note(business_id: str, conversation_id: str, body: NoteIn,
                       m: Membership = Depends(require_permission("inbox.edit")),
                       user: User = Depends(current_user), db: Session = Depends(get_db)):
-    c = get_conversation(db, business_id, conversation_id)
+    c = _require_conversation_access(
+        db, user, get_conversation(db, business_id, conversation_id))
     msg = InboxMessage(business_id=business_id, conversation_id=c.id,
                        direction="internal", from_email=user.email,
                        from_name=user.name, subject="Internal note",
@@ -494,22 +550,37 @@ def add_internal_note(business_id: str, conversation_id: str, body: NoteIn,
     return message_dict(msg)
 
 
-def _pick_sending_account(db, business_id, requested_id, conv=None):
+def _pick_sending_account(db, business_id, requested_id, conv=None, user=None):
+    def eligible(acc):
+        if acc is None or not acc.is_active:
+            return False
+        if user is None:
+            return True
+        return inbox_account_error(db, business_id, user, acc) is None
     if requested_id:
-        return check_sending_account(db, business_id, requested_id)
+        acc = check_sending_account(db, business_id, requested_id)
+        if user is not None:
+            error = inbox_account_error(db, business_id, user, acc)
+            if error:
+                raise HTTPException(422, error)
+        return acc
     if conv and conv.mailbox_id:
         mailbox = db.get(Mailbox, conv.mailbox_id)
         if mailbox and mailbox.sending_account_id:
             acc = check_sending_account(db, business_id, mailbox.sending_account_id)
-            if acc and acc.is_active:
+            if eligible(acc):
                 return acc
-    acc = db.query(SendingAccount).filter_by(business_id=business_id,
-                                             is_active=True).filter(
-        SendingAccount.deleted_at.is_(None)).order_by(
-        SendingAccount.created_at).first()
-    if not acc:
-        raise HTTPException(422, "No active sending account in this business")
-    return acc
+    if user is not None:
+        default_acc = default_identity_account(db, business_id, "inbox", user.id)
+        if eligible(default_acc):
+            return default_acc
+    for acc in db.query(SendingAccount).filter_by(
+            business_id=business_id, is_active=True).filter(
+            SendingAccount.deleted_at.is_(None)).order_by(
+            SendingAccount.created_at).all():
+        if eligible(acc):
+            return acc
+    raise HTTPException(422, "No active sending account available to you in this business")
 
 
 def _store_outbound(db, business_id, conv, account, to_email, subject,
@@ -551,10 +622,11 @@ def _store_outbound(db, business_id, conv, account, to_email, subject,
 def reply_conversation(business_id: str, conversation_id: str, body: ReplyIn,
                        m: Membership = Depends(require_permission("inbox.send")),
                        user: User = Depends(current_user), db: Session = Depends(get_db)):
-    c = get_conversation(db, business_id, conversation_id)
+    c = _require_conversation_access(
+        db, user, get_conversation(db, business_id, conversation_id))
     if body.mode not in {"reply", "forward"}:
         raise HTTPException(422, "Invalid mode")
-    account = _pick_sending_account(db, business_id, body.sending_account_id, c)
+    account = _pick_sending_account(db, business_id, body.sending_account_id, c, user)
     last_inbound = db.query(InboxMessage).filter_by(
         conversation_id=c.id, direction="inbound").order_by(
         InboxMessage.created_at.desc()).first()
@@ -597,7 +669,7 @@ def compose_email(business_id: str, body: ComposeIn,
                                         business_id=business_id).first()
         if not deal:
             raise HTTPException(422, "Deal not found in this business")
-    account = _pick_sending_account(db, business_id, body.sending_account_id)
+    account = _pick_sending_account(db, business_id, body.sending_account_id, user=user)
     conv = Conversation(business_id=business_id,
                         contact_business_id=cb.id if cb else None,
                         deal_id=body.deal_id, subject=body.subject,
@@ -619,7 +691,8 @@ def compose_email(business_id: str, body: ComposeIn,
 def conversation_action(business_id: str, conversation_id: str, body: ActionIn,
                         m: Membership = Depends(require_permission("inbox.edit")),
                         user: User = Depends(current_user), db: Session = Depends(get_db)):
-    c = get_conversation(db, business_id, conversation_id)
+    c = _require_conversation_access(
+        db, user, get_conversation(db, business_id, conversation_id))
     cb = db.get(ContactBusiness, c.contact_business_id) if c.contact_business_id else None
     action = body.action
 
@@ -818,7 +891,8 @@ def unread_count(user: User = Depends(current_user), db: Session = Depends(get_d
     conversations = sum(c.unread_count for c in db.query(Conversation).filter(
         Conversation.business_id.in_(business_ids or ["-"]),
         Conversation.deleted_at.is_(None),
-        Conversation.status != "archived").all())
+        Conversation.status != "archived").all()
+        if can_access_conversation(db, user, c))
     notifications = db.query(Notification).filter_by(
         user_id=user.id, is_read=False).count()
     return {"unread_conversations": conversations,
@@ -883,6 +957,11 @@ async def inbound_webhook(business_id: str, request: Request,
         data = parse_raw_email(raw_bytes)
     else:
         data = body
+    if mailbox is None:
+        from ..inbox_service import normalize_inbound
+        routed = route_inbound_by_to(db, normalize_inbound(data)["to"])
+        if routed:
+            business_id, mailbox = routed
     result = process_inbound(
         db, business_id, data, mailbox=mailbox,
         create_contacts=bool(body.get("create_contacts")

@@ -7,6 +7,8 @@ import {
 } from "lucide-react";
 import { api } from "../lib/api";
 import { useAuth } from "../lib/auth";
+import { EmailSettingsBanner } from "../components/EmailConnections";
+import { AvailableIdentity, useAvailableIdentities } from "../lib/email";
 
 type Conversation = {
   id: string; business_id: string; business_name?: string; mailbox_id?: string;
@@ -52,6 +54,15 @@ type Mailbox = { id: string; name: string; email_address: string; imap_host: str
 type Named = { id: string; name: string; email?: string; from_email?: string;
   is_active?: boolean; subject?: string; body_html?: string; body_text?: string;
   stages?: { id: string; name: string; is_won: boolean; is_lost: boolean }[] };
+
+/* Reply/compose senders come only from identities assigned for inbox use
+   to this user in the business (Settings -> Email / SMTP). */
+type InboxSender = { id: string; name: string; from_email: string;
+  is_default: boolean };
+const toInboxSenders = (items: AvailableIdentity[] | undefined): InboxSender[] =>
+  (items ?? []).flatMap(i => i.sending_account_id
+    ? [{ id: i.sending_account_id, name: i.name, from_email: i.from_email,
+         is_default: i.is_default }] : []);
 
 const FILTERS = [["all", "All"], ["interested", "Interested"], ["question", "Questions"],
   ["not_interested", "Not interested"], ["unread", "Unread"], ["needs_reply", "Needs reply"],
@@ -246,6 +257,9 @@ export default function InboxPage() {
 
     {showMailboxes && !isAll &&
       <Mailboxes businessId={businessId} onClose={() => setShowMailboxes(false)}
+        isAdmin={Boolean(me?.memberships.some(m =>
+          m.business_id === businessId &&
+          (m.role === "owner" || m.role === "admin")))}
         setNotice={setNotice} invalidate={invalidate} />}
     {showCompose &&
       <Compose defaultBusiness={isAll ? (me?.memberships[0]?.business_id ?? "") : businessId}
@@ -266,10 +280,15 @@ function Thread({ detail, onBack, invalidate, setNotice }: {
   const [schedule, setSchedule] = useState("");
   const [accountId, setAccountId] = useState("");
   const [templateId, setTemplateId] = useState("");
-  const accounts = useQuery({
-    queryKey: ["email-accounts", detail.business_id],
-    queryFn: () => api.get<Named[]>(`/api/v1/businesses/${detail.business_id}/email/accounts`),
-  });
+  const available = useAvailableIdentities(detail.business_id, "inbox");
+  const senderOptions = toInboxSenders(available.data?.items);
+  const sendersKey = senderOptions.map(a => a.id).join(",");
+  useEffect(() => { // preselect default inbox identity once loaded
+    if (senderOptions.length && !senderOptions.some(a => a.id === accountId))
+      setAccountId((senderOptions.find(a => a.is_default) ??
+        senderOptions[0]).id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sendersKey]);
   const templates = useQuery({
     queryKey: ["email-templates", detail.business_id],
     queryFn: () => api.get<Named[]>(`/api/v1/businesses/${detail.business_id}/email/templates`),
@@ -390,14 +409,20 @@ function Thread({ detail, onBack, invalidate, setNotice }: {
             <option value="">Insert template…</option>
             {(templates.data ?? []).map(t => <option key={t.id} value={t.id}>{t.name}</option>)}
           </select>
-          <select className="input !w-auto !h-9 text-sm" value={accountId} aria-label="Sending account"
+          <select className="input !w-auto !h-9 text-sm" value={accountId} aria-label="Sending identity"
             onChange={e => setAccountId(e.target.value)}>
-            <option value="">Default sending account</option>
-            {(accounts.data ?? []).filter(a => a.is_active).map(a =>
-              <option key={a.id} value={a.id}>{a.name} ({a.from_email})</option>)}
+            {!accountId && <option value="">
+              {senderOptions.length ? "Select identity…" : "No inbox identity assigned"}</option>}
+            {senderOptions.map(a =>
+              <option key={a.id} value={a.id}>
+                {a.name} ({a.from_email}){a.is_default ? " — default" : ""}</option>)}
           </select>
         </>}
       </div>
+      {!noteMode && !available.isLoading && senderOptions.length === 0 &&
+        <p className="text-sm text-[#92400E] bg-[#FEF3C7] rounded-xl px-3 py-2 mb-2">
+          No inbox identity is assigned to you for this business. An
+          Owner/Admin can assign one in Settings → Email / SMTP.</p>}
       {mode === "forward" && !noteMode &&
         <input className="input mb-2" type="email" placeholder="Forward to email"
           value={forwardTo} onChange={e => setForwardTo(e.target.value)} />}
@@ -658,30 +683,18 @@ function ActionPanel({ detail, invalidate, setNotice }: {
   </div>;
 }
 
-function Mailboxes({ businessId, onClose, setNotice, invalidate }: {
-  businessId: string; onClose: () => void; setNotice: (s: string) => void;
-  invalidate: () => void }) {
+function Mailboxes({ businessId, isAdmin, onClose, setNotice, invalidate }: {
+  businessId: string; isAdmin: boolean; onClose: () => void;
+  setNotice: (s: string) => void; invalidate: () => void }) {
   const qc = useQueryClient();
-  const [form, setForm] = useState({ name: "", email_address: "", imap_host: "",
-    imap_port: 993, imap_username: "", password: "", use_ssl: true, folder: "INBOX",
-    sending_account_id: "", create_contacts: false, is_active: true });
   const boxes = useQuery({
     queryKey: ["mailboxes", businessId],
-    queryFn: () => api.get<Mailbox[]>(`/api/v1/businesses/${businessId}/inbox/mailboxes`),
+    queryFn: () => api.get<Mailbox[]>(
+      `/api/v1/businesses/${businessId}/inbox/mailboxes`),
+    enabled: isAdmin, retry: false,
   });
-  const accounts = useQuery({
-    queryKey: ["email-accounts", businessId],
-    queryFn: () => api.get<Named[]>(`/api/v1/businesses/${businessId}/email/accounts`),
-  });
+  const available = useAvailableIdentities(businessId, "inbox", !isAdmin);
   const refresh = () => qc.invalidateQueries({ queryKey: ["mailboxes", businessId] });
-  const create = useMutation({
-    mutationFn: () => api.post(`/api/v1/businesses/${businessId}/inbox/mailboxes`, {
-      ...form, sending_account_id: form.sending_account_id || undefined,
-      password: form.password || undefined,
-    }),
-    onSuccess: () => { setNotice("Mailbox connected."); refresh(); },
-    onError: e => setNotice(e instanceof Error ? e.message : "Create failed"),
-  });
   const sync = useMutation({
     mutationFn: (id: string) => api.post<{ processed: number; duplicates: number }>(
       `/api/v1/businesses/${businessId}/inbox/mailboxes/${id}/sync`),
@@ -695,64 +708,60 @@ function Mailboxes({ businessId, onClose, setNotice, invalidate }: {
     mutationFn: (id: string) => api.del(`/api/v1/businesses/${businessId}/inbox/mailboxes/${id}`),
     onSuccess: refresh,
   });
-  const set = (k: string, v: unknown) => setForm(f => ({ ...f, [k]: v }));
+  const assigned = available.data?.items ?? [];
   return <Modal title="Mailboxes (IMAP)" onClose={onClose}>
-    <div className="space-y-3 mb-5">
-      {boxes.isLoading && <p className="text-sm text-[#555]">Loading mailboxes…</p>}
-      {(boxes.data ?? []).map(m =>
-        <div key={m.id} className="border border-[#E5E7EB] rounded-2xl p-3 flex flex-wrap items-center gap-2">
-          <Mail size={18} className="text-[#007A38]" />
-          <div className="flex-1 min-w-[180px]">
-            <div className="font-semibold text-sm">{m.name}</div>
-            <div className="text-xs text-[#555]">{m.email_address} · {m.imap_host}:{m.imap_port}/{m.folder}
-              {" · "}{m.sync_status}{m.last_synced_at ? ` · synced ${when(m.last_synced_at)}` : ""}
-              {m.source === "sample_seed" ? " · sample" : ""}</div>
-            {m.sync_message && <div className="text-xs text-[#B91C1C]">{m.sync_message}</div>}
-          </div>
-          <button className="btn-ghost text-sm" disabled={!m.is_active || sync.isPending}
-            onClick={() => sync.mutate(m.id)}>Sync now</button>
-          <button className="btn-ghost text-sm !text-[#B91C1C]" aria-label={`Delete ${m.name}`}
-            onClick={() => remove.mutate(m.id)}><Trash2 size={15} /></button>
-        </div>)}
-      {boxes.data?.length === 0 &&
-        <p className="text-sm text-[#555]">No mailbox yet. Add your outreach inbox below;
-          replies will sync into threads and stop sequences automatically.</p>}
-    </div>
-    <form className="grid sm:grid-cols-2 gap-3" onSubmit={e => { e.preventDefault(); create.mutate(); }}>
-      <Field label="Name"><input className="input" required value={form.name}
-        onChange={e => set("name", e.target.value)} placeholder="Outreach inbox" /></Field>
-      <Field label="Email address"><input className="input" required type="email"
-        value={form.email_address} onChange={e => set("email_address", e.target.value)} /></Field>
-      <Field label="IMAP host"><input className="input" required value={form.imap_host}
-        onChange={e => set("imap_host", e.target.value)} placeholder="imap.example.com" /></Field>
-      <Field label="IMAP port"><input className="input" type="number" value={form.imap_port}
-        onChange={e => set("imap_port", Number(e.target.value))} /></Field>
-      <Field label="IMAP username"><input className="input" value={form.imap_username}
-        onChange={e => set("imap_username", e.target.value)} autoComplete="username" /></Field>
-      <Field label="IMAP password (encrypted, never shown)">
-        <input className="input" type="password" value={form.password}
-          onChange={e => set("password", e.target.value)} autoComplete="new-password" /></Field>
-      <Field label="Folder"><input className="input" value={form.folder}
-        onChange={e => set("folder", e.target.value)} /></Field>
-      <Field label="Reply from sending account">
-        <select className="input" value={form.sending_account_id}
-          onChange={e => set("sending_account_id", e.target.value)}>
-          <option value="">Default account</option>
-          {(accounts.data ?? []).map(a =>
-            <option key={a.id} value={a.id}>{a.name} ({a.from_email})</option>)}
-        </select></Field>
-      <label className="flex items-center gap-2 text-sm">
-        <input type="checkbox" checked={form.use_ssl}
-          onChange={e => set("use_ssl", e.target.checked)} /> Use SSL</label>
-      <label className="flex items-center gap-2 text-sm">
-        <input type="checkbox" checked={form.create_contacts}
-          onChange={e => set("create_contacts", e.target.checked)} />
-        Create contacts for unknown senders</label>
-      <div className="sm:col-span-2 flex justify-end gap-2">
+    <div className="space-y-3">
+      <EmailSettingsBanner text={isAdmin
+        ? "Mailbox setup moved: add the connection (with IMAP fields), " +
+          "create an identity and assign it for Inbox use to a specific " +
+          "user in Settings. Existing mailboxes below can still be synced."
+        : "Mailboxes are set up by an Owner/Admin in Settings. You only " +
+          "see the inbox identities assigned to you — no credentials."} />
+      {isAdmin ? <>
+        {boxes.isLoading && <p className="text-sm text-[#555]">Loading mailboxes…</p>}
+        {boxes.isError && <p className="text-sm text-[#B91C1C]">
+          Could not load mailboxes. {(boxes.error as Error).message}</p>}
+        {(boxes.data ?? []).map(m =>
+          <div key={m.id} className="border border-[#E5E7EB] rounded-2xl p-3 flex flex-wrap items-center gap-2">
+            <Mail size={18} className="text-[#007A38]" />
+            <div className="flex-1 min-w-[180px]">
+              <div className="font-semibold text-sm">{m.name}</div>
+              <div className="text-xs text-[#555]">{m.email_address} · {m.imap_host}:{m.imap_port}/{m.folder}
+                {" · "}{m.sync_status}{m.last_synced_at ? ` · synced ${when(m.last_synced_at)}` : ""}
+                {m.source === "sample_seed" ? " · sample" : ""}</div>
+              {m.sync_message && <div className="text-xs text-[#B91C1C]">{m.sync_message}</div>}
+            </div>
+            <button className="btn-ghost text-sm" disabled={!m.is_active || sync.isPending}
+              onClick={() => sync.mutate(m.id)}>Sync now</button>
+            <button className="btn-ghost text-sm !text-[#B91C1C]" aria-label={`Delete ${m.name}`}
+              onClick={() => { if (confirm(`Delete mailbox "${m.name}"?`))
+                remove.mutate(m.id); }}><Trash2 size={15} /></button>
+          </div>)}
+        {boxes.data?.length === 0 &&
+          <p className="text-sm text-[#555]">No mailbox yet. Add a connection
+            with IMAP fields and an inbox identity in Settings → Email /
+            SMTP; replies will sync into threads and stop sequences
+            automatically.</p>}
+      </> : <>
+        <h3 className="font-semibold text-sm">Inbox identities assigned to you</h3>
+        {available.isLoading &&
+          <div className="h-14 rounded-xl bg-[#F0F2F1] animate-pulse" />}
+        {!available.isLoading && assigned.length === 0 &&
+          <p className="text-sm text-[#555]">None yet for this business. Ask
+            an Owner/Admin to assign an inbox identity to you.</p>}
+        <ul className="space-y-2">{assigned.map(i =>
+          <li key={i.identity_id} className="border border-[#E5E7EB] rounded-2xl p-3 text-sm">
+            <span className="font-medium">{i.name}</span>
+            <span className="block text-[#555] break-all">
+              {i.from_name ? `${i.from_name} <${i.from_email}>` : i.from_email}</span>
+            {i.is_default &&
+              <span className="inline-block mt-1 px-2.5 py-1 rounded-full text-xs font-semibold bg-[#E3FAF5] text-[#007A38]">Default</span>}
+          </li>)}</ul>
+      </>}
+      <div className="flex justify-end">
         <button type="button" className="btn-ghost" onClick={onClose}>Close</button>
-        <button className="btn-primary" disabled={create.isPending}>Connect mailbox</button>
       </div>
-    </form>
+    </div>
   </Modal>;
 }
 
@@ -774,11 +783,16 @@ function Compose({ defaultBusiness, memberships, presetContact, onClose, invalid
       `/api/v1/businesses/${businessId}/contacts`),
     enabled: Boolean(businessId),
   });
-  const accounts = useQuery({
-    queryKey: ["email-accounts", businessId],
-    queryFn: () => api.get<Named[]>(`/api/v1/businesses/${businessId}/email/accounts`),
-    enabled: Boolean(businessId),
-  });
+  const available = useAvailableIdentities(businessId, "inbox",
+    Boolean(businessId));
+  const senderOptions = toInboxSenders(available.data?.items);
+  const sendersKey = senderOptions.map(a => a.id).join(",");
+  useEffect(() => { // preselect default inbox identity for the business
+    if (senderOptions.length && !senderOptions.some(a => a.id === accountId))
+      setAccountId((senderOptions.find(a => a.is_default) ??
+        senderOptions[0]).id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sendersKey]);
   const send = useMutation({
     mutationFn: () => api.post(`/api/v1/businesses/${businessId}/inbox/compose`, {
       contact_business_id: contactId || undefined,
@@ -796,7 +810,7 @@ function Compose({ defaultBusiness, memberships, presetContact, onClose, invalid
     <form className="space-y-3" onSubmit={e => { e.preventDefault(); send.mutate(); }}>
       <Field label="Business">
         <select className="input" value={businessId}
-          onChange={e => { setBusinessId(e.target.value); setContactId(""); }}>
+          onChange={e => { setBusinessId(e.target.value); setContactId(""); setAccountId(""); }}>
           {memberships.map(m =>
             <option key={m.business_id} value={m.business_id}>{m.business_name}</option>)}
         </select></Field>
@@ -809,12 +823,19 @@ function Compose({ defaultBusiness, memberships, presetContact, onClose, invalid
       <Field label="To email (if no contact)">
         <input className="input" type="email" value={toEmail}
           onChange={e => setToEmail(e.target.value)} /></Field>
-      <Field label="Sending account">
+      <Field label="Sending identity">
         <select className="input" value={accountId} onChange={e => setAccountId(e.target.value)}>
-          <option value="">Default account</option>
-          {(accounts.data ?? []).filter(a => a.is_active).map(a =>
-            <option key={a.id} value={a.id}>{a.name} ({a.from_email})</option>)}
-        </select></Field>
+          {!accountId && <option value="">
+            {senderOptions.length ? "Select identity…" : "No inbox identity assigned"}</option>}
+          {senderOptions.map(a =>
+            <option key={a.id} value={a.id}>
+              {a.name} ({a.from_email}){a.is_default ? " — default" : ""}</option>)}
+        </select>
+        {!available.isLoading && senderOptions.length === 0 &&
+          <span className="block text-xs text-[#B91C1C] mt-1">
+            No inbox identity assigned to you for this business — an
+            Owner/Admin can assign one in Settings → Email / SMTP.</span>}
+      </Field>
       <Field label="Subject"><input className="input" required value={subject}
         onChange={e => setSubject(e.target.value)} /></Field>
       <Field label="Message"><textarea className="input !h-36 py-2" required value={body}

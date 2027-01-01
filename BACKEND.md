@@ -506,3 +506,80 @@ Management permission api_keys.manage (owner/admin only).
   the selected range, finance.view businesses only (empty when redacted).
   Finance summary monthly_series carries income/expenses/net alongside
   collected_minor (backward compatible).
+
+
+## Email connections (2027-01-01, migration 0014)
+
+- Model: global `email_connections` (provider smtp|ses_smtp|ses_api +
+  optional IMAP) -> `email_identities` (from/reply-to/signature/limits/
+  warmup, single `is_system`) -> `email_identity_assignments`
+  (business + optional user; can_campaign/can_inbox/can_transactional +
+  per-purpose defaults). Same identity may serve multiple businesses,
+  users and purposes. All secrets (SMTP/IMAP passwords, SES access/secret
+  keys) Fernet-encrypted (`EMAIL_CREDENTIAL_ENCRYPTION_KEY`, required in
+  production — startup validation fails without it), write-only via API
+  (`has_*` booleans only; PATCH blank keeps, `clear_*` clears). Every
+  connection/identity/assignment/system change is audited without secrets.
+- API (fixed frontend contract): `GET/POST/PATCH/DELETE
+  /api/v1/email-connections[/{id}]`, `POST .../{id}/test-connection`,
+  `POST .../{id}/test-send`, `POST/PATCH/DELETE
+  /api/v1/email-connections/identities[/{id}]`,
+  `PUT .../identities/{id}/assignments`,
+  `POST .../identities/{id}/dns-check`,
+  `GET /api/v1/email-identities/available?business_id=&purpose=`.
+  Owner/admin of at least one business only (else 403). Scope: businesses/
+  users/assignments in responses and assignment writes are limited to
+  businesses the admin admins; an identity/connection assigned to a
+  business they do not admin is visible only if also assigned to theirs
+  (or system/unassigned) and is locked for edit/delete/credential change;
+  foreign assignments are preserved on assignment PUT.
+- Assignments: inbox requires user_id (dedicated user+business; only that
+  user + owner/admin sees/uses the mailbox, its conversations and compose
+  identity); campaign/transactional user_id null = business-wide eligible
+  (any email.send member), specific user = only that user. Defaults unique
+  per business+purpose (inbox per business+user); setting a default clears
+  other identities' defaults in scope. System identity: setting it clears
+  the previous one and strips campaign rights; campaign assignments and
+  campaign/sequence/automation/inbox use are hard-blocked in API and
+  worker. Password reset/invites/system mail use the system identity,
+  falling back to env SMTP (`SMTP_HOST`/`SMTP_FROM`) when unconfigured or
+  failing.
+- Shadows: assignments create/update a per-business `SendingAccount`
+  shadow and per user+business `Mailbox` shadow (source=email_connection)
+  so caps/warmup/suppression/queue/IMAP sync keep working; connection or
+  identity edits propagate (incl. encrypted credentials); unassign/delete
+  deactivates shadows, never historical sends. Campaign/sequence creation
+  validates assignment eligibility and fills the default campaign identity
+  when no account is chosen; automation prefers default transactional,
+  then campaign. Signature is appended on campaign/sequence/automation
+  sends. Per-business legacy account/mailbox endpoints auto-link to a
+  connection+identity; connection-managed shadows are read-only there
+  (403, use All-Businesses settings).
+- SES: ses_smtp auto-fills `email-smtp.{region}.amazonaws.com:587` TLS;
+  ses_api uses stdlib SigV4-signed HTTPS to SES v2 SendEmail (raw MIME,
+  configuration set, business/identity email tags; injectable
+  `email_service.SES_TRANSPORT` for tests — no boto3). Bounce/complaint/
+  delivery via `POST /api/v1/public/email/ses-webhook`: real SNS signature
+  validation (cert must be `https://sns.*.amazonaws.com/*.pem`, SHA1 v1 /
+  SHA256 v2), optional `SES_SNS_TOPIC_ARNS` allowlist, subscription
+  confirmation only to SNS hosts; `X-Webhook-Secret` =
+  `EMAIL_WEBHOOK_SECRET` accepted as alternative. Suppression is
+  per-business, routed by email tags (business_id, then identity_id),
+  else identity from-address assignments, else matched send.
+- Host validation (SSRF): SMTP/IMAP hosts reject schemes, whitespace,
+  credentials/paths/ports and private/link-local/metadata IPs;
+  localhost/Mailpit allowed outside production (or dev-only
+  `EMAIL_ALLOW_PRIVATE_HOSTS`, forbidden in production); connect-time DNS
+  resolution to internal addresses is blocked.
+- DNS check: SPF (warning on +all/multiple), DKIM TXT/CNAME at common
+  selectors (or given selector), DMARC (ok only quarantine/reject).
+- Migration 0014 backfills existing accounts/mailboxes idempotently
+  (deterministic uuid5 + unique legacy_source_id; a mailbox linked to an
+  account merges into its identity, IMAP settings copied; encrypted
+  passwords copied as-is). Legacy assignments: campaign+transactional
+  business-wide; inbox business-wide with is_legacy (current inbox members
+  keep access until an admin saves dedicated per-user assignments, which
+  replaces the legacy row). Downgrade drops new tables/columns; legacy
+  rows and sends remain.
+- Inbound webhook routing by To: when no mailbox_id is given, the inbox
+  identity matching a To address routes to its business/mailbox.

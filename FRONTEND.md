@@ -336,3 +336,16 @@ state until hidden; never persisted in frontend storage.
   `finance_by_category`, `finance_by_business`, and `finance_by_account`;
   currency selector + 6/12/24-month timeline; no graphs when finance
   figures are redacted (no finance.view).
+
+## Email connections UI (2027-01-01)
+
+- Settings has General / Email-SMTP tabs (`/settings?tab=email`).
+  Owner/Admin manages connections (Simple SMTP, SES SMTP, SES API),
+  identities, assignment matrix (business x user x campaign/inbox/
+  transactional/default), system identity, test connection/send, and
+  DNS SPF/DKIM/DMARC checks. Secrets are write-only, never prefilled.
+- Regular users only see identities assigned to them (read-only).
+  Campaign/sequence sender pickers list campaign-assigned identities;
+  inbox compose/reply pickers list inbox-assigned identities; sending
+  account and mailbox credential forms are removed in favour of
+  Settings -> Email / SMTP.
