@@ -1,0 +1,106 @@
+# Easypanel Compose deployment (no Caddy, no host ports).
+# Easypanel routes your domain (HTTPS) to the frontend service, port 5173.
+# Frontend nginx proxies /api and /health to backend:8000 internally.
+#
+# In Easypanel: Compose service -> Git source -> this repo, branch main,
+# Build Path /, Docker Compose File: docker-compose.easypanel.yml
+# Enable "Create .env file" and paste the variables from DEPLOYMENT.md
+# (Easypanel section). First boot: RUN_SEED=true, then set false + redeploy.
+name: sellwithmi-crm
+
+x-backend-env: &backend-env
+  ENVIRONMENT: production
+  DEBUG: "false"
+  DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-crm}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in Easypanel env}@postgres:5432/${POSTGRES_DB:-crm}
+  SECRET_KEY: ${SECRET_KEY:?Set SECRET_KEY in Easypanel env}
+  FRONTEND_URL: https://${DOMAIN:?Set DOMAIN in Easypanel env}
+  CORS_ORIGINS: https://${DOMAIN:?Set DOMAIN in Easypanel env}
+  PUBLIC_BASE_URL: https://${DOMAIN:?Set DOMAIN in Easypanel env}
+  COOKIE_SECURE: "true"
+  SEED_OWNER_EMAIL: ${SEED_OWNER_EMAIL:?Set SEED_OWNER_EMAIL in Easypanel env}
+  SEED_OWNER_PASSWORD: ${SEED_OWNER_PASSWORD:?Set SEED_OWNER_PASSWORD in Easypanel env}
+  SEED_OWNER_NAME: ${SEED_OWNER_NAME:-Agency Owner}
+  EMAIL_CREDENTIAL_ENCRYPTION_KEY: ${EMAIL_CREDENTIAL_ENCRYPTION_KEY:-}
+  EMAIL_WEBHOOK_SECRET: ${EMAIL_WEBHOOK_SECRET:-}
+  SMTP_HOST: ${SMTP_HOST:-}
+  SMTP_PORT: ${SMTP_PORT:-587}
+  SMTP_FROM: ${SMTP_FROM:-crm@example.com}
+  OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+  VAPID_PUBLIC_KEY: ${VAPID_PUBLIC_KEY:-}
+  VAPID_PRIVATE_KEY: ${VAPID_PRIVATE_KEY:-}
+  VAPID_SUBJECT: ${VAPID_SUBJECT:-mailto:owner@example.com}
+  UPLOAD_DATA_DIR: /app/data/uploads
+  AUTOMATION_ALLOW_PRIVATE_WEBHOOKS: "false"
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-crm}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in Easypanel env}
+      POSTGRES_DB: ${POSTGRES_DB:-crm}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-crm} -d ${POSTGRES_DB:-crm}"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    restart: unless-stopped
+
+  backend:
+    build: ./backend
+    environment:
+      <<: *backend-env
+      RUN_MIGRATIONS: "true"
+      RUN_SEED: ${RUN_SEED:-false}
+    expose:
+      - "8000"
+    volumes:
+      - uploads:/app/data/uploads
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  worker:
+    build: ./backend
+    environment:
+      <<: *backend-env
+      RUN_MIGRATIONS: "false"
+      RUN_SEED: "false"
+    volumes:
+      - uploads:/app/data/uploads
+    depends_on:
+      backend:
+        condition: service_healthy
+    command: ["python", "-m", "app.worker"]
+    restart: unless-stopped
+
+  frontend:
+    build: ./frontend
+    expose:
+      - "5173"
+    depends_on:
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  pgdata: {}
+  redisdata: {}
+  uploads: {}

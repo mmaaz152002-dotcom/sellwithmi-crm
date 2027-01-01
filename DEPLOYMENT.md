@@ -112,3 +112,48 @@ Businesses, owner, pipelines, products, templates are kept.
 - `GET /health` liveness · `GET /health/ready` DB + integration status
 - `docker compose logs -f backend worker` (request IDs in every log line)
 - Worker handles email queue, inbox sync, automations, webhooks, scans.
+
+## Option D — Easypanel (Compose service)
+
+Use `docker-compose.easypanel.yml`: no Caddy, no host ports, no
+Mailpit/MinIO. Easypanel terminates HTTPS and routes your domain to the
+`frontend` service on internal port **5173**; frontend nginx proxies
+`/api` + `/health` to `backend:8000`. Postgres/Redis/uploads use named
+volumes (`pgdata`, `redisdata`, `uploads`) — they survive redeploys.
+
+Easypanel settings:
+- Service type: **Compose** → Source: **Git**
+- Repository: `https://github.com/mmaaz152002-dotcom/sellwithmi-crm.git`
+- Branch: `main` · Build Path: `/`
+- Docker Compose File: `docker-compose.easypanel.yml`
+- Enable **Create .env file** and paste the template below (fill secrets).
+- Domain: add your domain, route to service `frontend`, port `5173`, HTTPS on.
+- First deploy with `RUN_SEED=true` (creates owner + sample data), log in,
+  then set `RUN_SEED=false` and redeploy. Remove sample data when ready:
+  run `python -m app.remove_sample_data --yes` in the backend container.
+
+```env
+DOMAIN=crm.yourdomain.com
+POSTGRES_USER=crm
+POSTGRES_PASSWORD=<long-random-password>
+POSTGRES_DB=crm
+SECRET_KEY=<48+ char random>
+SEED_OWNER_EMAIL=you@yourdomain.com
+SEED_OWNER_PASSWORD=<strong-unique-password>
+SEED_OWNER_NAME=Your Name
+RUN_SEED=true
+EMAIL_CREDENTIAL_ENCRYPTION_KEY=<fernet-key>
+EMAIL_WEBHOOK_SECRET=<32+ char random>
+SMTP_HOST=
+SMTP_PORT=587
+SMTP_FROM=crm@yourdomain.com
+OPENROUTER_API_KEY=
+VAPID_PUBLIC_KEY=
+VAPID_PRIVATE_KEY=
+VAPID_SUBJECT=mailto:you@yourdomain.com
+```
+
+Generate secrets: `python -c "import secrets; print(secrets.token_urlsafe(48))"`;
+Fernet key: `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`.
+Never commit real values. PWA icons are generated during the frontend
+Docker build (`frontend/scripts/generate_icons.py`), nothing to upload.

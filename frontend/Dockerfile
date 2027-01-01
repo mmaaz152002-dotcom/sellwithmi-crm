@@ -3,6 +3,9 @@ WORKDIR /app
 COPY package*.json ./
 RUN npm ci --no-audit --no-fund || npm install --no-audit --no-fund
 COPY . .
+# PWA icons are generated (not in git): create them before the build.
+RUN apk add --no-cache python3 py3-pillow font-dejavu \
+    && python3 scripts/generate_icons.py
 RUN npm run build
 
 FROM nginx:1.27-alpine

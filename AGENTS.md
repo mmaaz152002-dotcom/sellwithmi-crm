@@ -135,7 +135,9 @@ Contact/Company → Deal (sales Kanban, product line items with prices)
   Repo: github.com/mmaaz152002-dotcom/sellwithmi-crm (initial push
   2027-01-01). PWA icons + docs/ui mockups are binary and not in git;
   regenerate icons with scripts/generate_icons.py after cloning.
-  Next: OpenRouter key / email accounts / Fluent import / VPS deploy.
+  Easypanel: docker-compose.easypanel.yml (no Caddy/host ports/Mailpit/
+  MinIO; domain -> frontend:5173; icons generated in frontend build).
+  Next: Easypanel deploy, OpenRouter key / email / Fluent import.
 - Last completed (Phase 13): PWA manifest SellWithMI CRM + generated
   192/512/maskable icons + hand-written service worker (app-shell cache,
   offline fallback, /api + /health network-only never cached, push +
