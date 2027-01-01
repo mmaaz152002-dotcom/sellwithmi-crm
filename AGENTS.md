@@ -1,0 +1,427 @@
+# AGENTS.md — Project Instructions & Status
+
+> Read this file first in every session. Keep it up to date: update **Current
+> status** at the end of every phase/task, in the same commit as the work.
+> If this file and the code disagree, fix this file immediately.
+
+## Instruction files (routing)
+
+- `AGENTS.md` (this file): overall project, workflow, status. Always read.
+- `BACKEND.md`: all backend + security rules. Required for any backend task.
+- `FRONTEND.md`: all frontend + design rules. Required for any frontend task.
+- Task touches both → read and follow **both** `BACKEND.md` and `FRONTEND.md`.
+- Update the applicable file(s) whenever rules, architecture, or decisions change.
+  Never replace `BACKEND.md`/`FRONTEND.md` with generic versions.
+
+## Project
+
+Multi-business agency CRM + project management system, replacing
+FluentCRM + FluentBoards, with AI.
+
+- Businesses: **Khutbif AI**, **Sellwithmi**, **Agency Services**; more must be
+  addable without code changes. Each business is managed separately, with a
+  global (all-businesses) dashboard on top.
+- Core modules: contacts/companies (tags, lists, custom fields, segments),
+  multiple sales pipelines per business (Kanban, add/delete/reorder stages),
+  products/plans with prices on deals, contact finance (subscriptions,
+  invoices, payments, LTV, MRR), cold-email sequences + unified inbox +
+  campaigns, automations, projects/tasks, AI (OpenRouter), per-business API
+  contact sync, user roles/permissions, PWA.
+- Dashboard must include a funnel chart (count/conversion/lost/avg-days/MRR
+  per pipeline stage) and lost-reason analysis with AI summary.
+- Design reference: approved UI mockups (agency dashboard, pipeline Kanban,
+  contact finance, cold-email inbox), Sellwithmi colors — charcoal `#2E2E2E`,
+  green `#00B14F`, off-white `#F7F7F7`, mint `#E3FAF5`. Tokens in `FRONTEND.md`.
+
+## Core data flow (never merge these)
+
+```text
+Contact/Company → Deal (sales Kanban, product line items with prices)
+  → Won → Project/Tasks (delivery Kanban) + Subscription/Invoice
+  → Payments → Revenue reports (total, recurring/MRR, per contact/business/person)
+```
+
+- Person stored once; tags/lists/lifecycle/consent/deals are per business.
+- Every deal stage change writes immutable stage history. Lost/disqualified/
+  archived/deleted deals require an exit reason (+ optional note/competitor).
+- Payments are the source of truth for collected revenue. AI summarizes
+  numbers from the database; it never invents counts.
+
+## Stack (locked — ask before changing)
+
+- Backend: Python, FastAPI, SQLAlchemy 2, Alembic, Pydantic, PostgreSQL.
+- Frontend: React + TypeScript (.tsx), Vite, Tailwind, TanStack Query,
+  React Router, dnd-kit, Lucide, Recharts/ECharts.
+- Redis + ARQ/Celery worker (email, IMAP sync, automations, AI jobs).
+- S3-compatible storage (MinIO locally), Docker Compose local dev,
+  Mailpit for local email, vite-plugin-pwa.
+- AI: OpenRouter, backend only. Key in backend `.env`, never in frontend/prompts.
+- Tests: pytest, Vitest, Playwright.
+
+## Non-negotiables
+
+1. Every business-owned table has `business_id`; every query is business-scoped
+   and permission-checked on the backend. Cross-business access must be
+   impossible and covered by tests (see `BACKEND.md` §2).
+2. Money = integer minor units + currency. Never floats. Price snapshots on
+   deal line items/subscriptions/invoices.
+3. Secrets only in environment variables; `.env.example` maintained; never
+   commit real keys or expose them in logs/reports.
+4. Alembic migration for every schema change. Soft-delete important records.
+5. Email/AI/automation external actions: human approval unless a narrow,
+   explicitly authorized automation covers them. Suppression/unsubscribe
+   always honored. Jobs idempotent (no duplicate emails/payments).
+6. No fake data, placeholder features, fake success states, or invented
+   endpoints/fields. Verify API contracts and library versions.
+7. Small, reviewable steps. One phase at a time; stop and report at phase end;
+   do not start the next phase without instruction.
+8. Never claim tests/checks passed unless actually executed. Report
+   assumptions, limitations, and risks honestly.
+
+## Workflow
+
+1. Read this file + applicable `BACKEND.md`/`FRONTEND.md`. Inspect existing
+   code/components before creating new ones; reuse over duplication.
+2. Implement only the requested phase/task scope. Note ambiguities: choose the
+   simplest sensible option, record it under **Decisions**, continue — unless
+   it has major security/data/compatibility impact, then ask first.
+3. Run relevant tests, lint, type checks, and build. Fix failures; never
+   weaken tests or security checks to pass.
+4. Update **Current status** below (+ `BACKEND.md`/`FRONTEND.md` if rules
+   changed) in the same commit. Summarize: done, test results, how to verify,
+   limitations, next step.
+
+## Commands
+
+- Run everything (Docker): `cp .env.example .env && docker compose up --build`
+- Backend local: `cd backend && python3 -m venv .venv && .venv/bin/pip install -r requirements.txt`
+- Backend run (SQLite): `DATABASE_URL=sqlite:///./agency_crm.db .venv/bin/uvicorn app.main:app --reload --port 8000`
+- Frontend local: `cd frontend && npm install && npm run dev` (http://localhost:5173)
+- Backend tests: `cd backend && .venv/bin/python -m pytest -q`
+- Frontend build/typecheck: `cd frontend && npm run build`
+- Migrations: `cd backend && DATABASE_URL=<url> .venv/bin/alembic upgrade head`
+- Seed data: `cd backend && DATABASE_URL=<url> .venv/bin/python -m app.seed`
+
+## Repo map
+
+- `backend/app/` — FastAPI app: `main.py`, `config.py`, `db.py`, `models.py`,
+  `permissions.py`, `security.py`, `schemas.py`, `deps.py`, `audit.py`,
+  `routers/auth.py`, `routers/businesses.py`, `routers/contacts.py`, `routers/deals.py`,
+  `routers/finance.py`, `routers/analytics.py`, `routers/email.py`, `routers/inbox.py`, `routers/automations.py`, `routers/projects.py`, `email_service.py`, `inbox_service.py`, `automation_service.py`, `project_service.py` (templates/tasks/recurring/overdue scan), `seed.py`, `worker.py` (email queue + replies + mailbox sync + automations + overdue tasks)
+- `backend/alembic/` migrations; `backend/tests/` pytest suite
+- `frontend/src/` — `main.tsx`, `components/Shell.tsx`, `pages/` (Dashboard (+Reports/funnel/lost/forecast),
+  Contacts, Pipeline (+Products/ContactDeals), Finance (+ContactFinance), Email, Inbox, Automations, Projects (+ContactProjects/TaskDrawer),
+  Settings, AuthPages, Empty), `lib/api.ts`, `lib/auth.tsx`, `index.css` (tokens)
+- `docs/` — spec, sequential prompts, color theme, `ui/` mockups,
+  `PERMISSIONS.md`, `ARCHITECTURE.md`, `DECISIONS.md`, `PROGRESS.md`
+- `docker-compose.yml`, `.env.example`, `README.md`
+- `AGENTS.md`, `BACKEND.md`, `FRONTEND.md` — instruction files (repo root)
+
+## Current status
+
+- Phase: 14 complete (2027-01-01) — ALL PHASES 0-14 DONE. Hardening/
+  deployment/launch: prod config fail-fast, security headers/request IDs/
+  logging, failed-login rate limiting, TOTP 2FA + sessions, /health/ready,
+  worker graceful shutdown, pinned deps, pip-audit (1 transitive Pillow
+  CVE no fix, unused path), secrets scan clean; Docker: nginx frontend
+  proxying /api to backend, non-root backend entrypoint migrations+seed,
+  healthchecks, prod compose + Caddy auto-HTTPS; backup/e2e-smoke/
+  remove-sample-data scripts; DEPLOYMENT.md + LAUNCH-CHECKLIST.md.
+  Migration 0012 (users totp fields, refresh_tokens device metadata).
+  Tests: backend 93 passed, frontend build passed, migration up/down/up,
+  E2E smoke ALL PASS (SQLite), sample removal 57->0 rows.
+  Docker/Postgres confirmed working: Geráld ran the final pack in
+  Docker Desktop on Windows (2027-01-01) — running fine.
+  Repo: github.com/mmaaz152002-dotcom/sellwithmi-crm (initial push
+  2027-01-01). PWA icons + docs/ui mockups are binary and not in git;
+  regenerate icons with scripts/generate_icons.py after cloning.
+  Next: OpenRouter key / email accounts / Fluent import / VPS deploy.
+- Last completed (Phase 13): PWA manifest SellWithMI CRM + generated
+  192/512/maskable icons + hand-written service worker (app-shell cache,
+  offline fallback, /api + /health network-only never cached, push +
+  notification-click deep links), install prompt + update toast
+  (lib/pwa.ts). Push: VAPID env (VAPID_PUBLIC_KEY/PRIVATE_KEY/SUBJECT,
+  backend/generate_vapid.py), subscriptions per user/device, pywebpush
+  sender injectable/fake in tests + graceful unconfigured, preferences
+  replies/tasks_due/payment_failed/trial_ending/mentions (email_digest
+  stored only, sender later), central notification_service (membership
+  recheck, dedupe_key, category suppression, deep link_url) now used by
+  inbox/projects/automations; payment-failed + worker trial-ending scan
+  wired; bell mark-all-read + click deep link. Global search Cmd+K:
+  GET /api/v1/search permission-scoped grouped (contacts/companies/deals/
+  projects/tasks/conversations/products/invoices), keyboard nav, recents,
+  quick actions, business switch. Calendar GET /api/v1/calendar (tasks,
+  bookings, deal next actions/close, trials/renewals, scheduled email;
+  NO Google sync yet) month/list page. Booking pages per business/user
+  (booking.manage owner/admin/manager/sales): slug/duration/buffer/
+  timezone/availability, public /book/:slug slots + book creates
+  contact (that business only) + deal (stage history) + task +
+  notification + automation event, overlap double-book 409 (app-level
+  check, no DB exclusion constraint yet), honeypot + rate limit,
+  /book/manage/:token cancel/reschedule. Fluent migration: contacts
+  import preset=fluentcrm auto-detect (Name split, Status normalize,
+  Tags/Lists, external_source=fluentcrm) + POST projects/import/
+  fluentboards (board->project, stage->stage, done stages completed,
+  dedupe re-import); wizard preset buttons in Contacts/Projects.
+  Polish: lazy routes (chunk warning gone; Dashboard/Recharts 456 kB
+  largest), skeletons, dark mode tokens, mobile nav Dashboard/Inbox/
+  Pipeline/Projects/More, focus rings + aria labels, error boundary,
+  real 404, Hungarian accents verified in tests/UI.
+- Tests (Phase 13): backend pytest 87 passed (81 prior + 6 new: search
+  scoping, push sub/prefs/fake send, booking double-book/reschedule/
+  cancel, calendar aggregation, FluentCRM preset, FluentBoards preset);
+  frontend build passed; dist manifest.webmanifest/sw.js/offline.html/
+  icons verified present; migration 0011 upgrade->downgrade 0010->upgrade
+  SQLite OK; seed x2 idempotent; live smoke health phase 0-13, login,
+  search, calendar kinds, prefs unconfigured, booking page/slots/book
+  Ágnes Nagy/cancel, notification deep links.
+- Last completed (Phase 12): API keys per business (shown once, SHA-256
+  hash + prefix stored, scopes contacts/companies/deals read/write +
+  events:write + finance:read, expiry, IP allowlist CIDR, per-key rate
+  limit, usage/last-used, revoke/rotate immediate, audit log; Bearer or
+  X-API-Key; key determines business so cross-business is impossible).
+  Public API /api/public/v1: contacts CRUD/upsert/bulk-upsert (500 max,
+  per-row results, external_id/email match, tag/list names, company
+  resolve/create, conflict last_write|skip_older), tags/lists attach/
+  detach, companies CRUD/upsert, deals create/get/list/move (lost requires
+  exit reason), events/track (timeline + custom_event automation trigger
+  with event_name config), subscriptions read (finance:read), sync pull
+  updated_since + cursor pagination, tombstones endpoint, Idempotency-Key
+  stored-response replay (409 on payload mismatch), consistent errors,
+  OpenAPI tag public-api. Outgoing webhooks per business (events
+  contact.created/updated/deleted, deal.stage_changed/won/lost,
+  payment.succeeded/failed, reply.received, form.submitted, * wildcard;
+  secret shown once Fernet-encrypted, HMAC-SHA256 X-CRM-Signature over
+  timestamp.body, delivery log, worker retry backoff 1m/5m/30m/2h/12h max
+  5 attempts, test ping, manual retry, SSRF guard reused, auto-disable
+  after 10 consecutive failures; internal events mirrored via emit_event).
+  Management API + Settings UI (components/ApiSettings.tsx: keys/scopes/
+  IP/rate, copy-once secret banner, revoke/rotate, webhooks/events/test/
+  pause/rotate-secret/delete, delivery log + retry, usage counts, curl
+  examples, OpenAPI link note). Permissions api_keys.manage (owner/admin).
+- Tests (Phase 12): backend pytest 81 passed (75 prior + 6 new: key hash
+  not exposed + scope denial + isolation, bulk upsert 50 idempotent +
+  skip_older + updated_since/cursor + tombstone, companies/tags/lists,
+  deal create/move lost-reason + event automation, webhook signature/
+  retry/test/SSRF, rate limit/IP allowlist/expiry/revoke/rotate/usage);
+  frontend build passed (chunk warning only); migration 0010
+  upgrade->downgrade 0009->upgrade SQLite OK; seed x2 idempotent; live
+  uvicorn smoke health phase 0-12 + key create + bulk sync 50 twice
+  (created 50 then updated 50, no duplicates) + trial_started event.
+- Last completed (Phase 11): OpenRouter client backend-only (key from
+  OPENROUTER_API_KEY env, never returned/logged/frontend; per-task models
+  AI_MODEL_* default openai/gpt-4o-mini + per-business overrides; injectable
+  transport for tests; timeout/retry/backoff; structured JSON Pydantic
+  validation + one repair retry; usage/cost log without prompt/secrets;
+  per-business monthly budget cap micro-USD + rate limit; prompt-injection
+  guardrails — untrusted email/contact data delimited, AI suggestions only,
+  no direct actions/auto-send). Features: inbound auto-classify (heuristic
+  fallback, manual override wins, unsubscribe suppresses, automation event
+  carries classification), suggested reply draft, cold-email personalization,
+  rejection summary from Phase 6 ai_payload validated against DB
+  counts/percents + cache, contact summary/next action, daily briefing,
+  copilot over predefined permission-scoped data tools (no raw SQL, finance
+  only finance.view), automation AI step classify/summarize/draft logged,
+  per-business AI settings (enabled/budget/models/auto-classify/suggested).
+  Permissions ai.view/use/manage. Frontend components/Ai.tsx: dashboard
+  briefing + rejection cards, Reports rejection, inbox AI panel
+  (classify/confidence/tone/insert/regenerate), contact AI summary, email
+  personalization box, Shell copilot drawer, Settings AI section; clear
+  not-configured states, no fake AI output.
+- Tests (Phase 11): backend pytest 75 passed (68 prior + 7 new: not-configured
+  graceful, inbound auto-classify + suggested reply + prompt injection
+  executes nothing, personalize repair retry + usage log no secrets,
+  rejection numbers validation/cache, contact summary/briefing/automation
+  AI step, budget cap + isolation, copilot finance scoping + viewer denied;
+  fake transport, no real key/network); frontend npm run build passed
+  (chunk warning only); migration 0009 upgrade->downgrade 0008->upgrade on
+  SQLite OK; seed twice idempotent; live uvicorn smoke health phase 0-11 +
+  login passed.
+- Last completed (Phase 10): projects per business (contact/company/deal/
+  subscription links, status planned/active/on_hold/done/archived,
+  owner/members, budget hours/amount, hourly/cost rates, color) with
+  templates seeded per business (Khutbif Mosque Onboarding, Sellwithmi
+  Store Setup, Agency Website Project; stages + task templates with due
+  offsets/checklists), instantiate + create-from-won-deal (duplicate 409);
+  board stages add/rename/reorder/delete-with-move (done stage completes);
+  tasks standalone or in project (contact/deal/conversation links),
+  assignees, priority, due/start, estimate, labels, validated custom-field
+  JSON, checklist/subtasks, blocked_by dependencies with cycle check,
+  recurring daily/weekly/monthly spawning next on complete (idempotent),
+  comments with @mention notifications, attachments local upload
+  (allowlist + sniffing + size cap, UPLOAD_DATA_DIR/UPLOAD_MAX_BYTES,
+  permission-checked download; S3/MinIO later); time tracking one running
+  timer per user + manual entries + billable/rate snapshots + timesheet
+  per project/user/contact; profitability collected linked revenue - time
+  cost - linked expenses (money redacted without finance.view incl. board);
+  My Tasks + calendar endpoints, overdue scan notifications (worker +
+  manual), automation create_next_action + inbox next-action now create
+  real tasks, dashboard task KPIs/widget live. Frontend /projects (cards
+  progress/budget/due, board drag-drop + list, calendar month grid, My
+  Tasks, templates, task drawer checklist/subtasks/comments/timer/time/
+  attachments/dependencies/recurring, running-timer pill), create-from-deal
+  button on deal drawer, contact Projects tab real, dashboard Tasks widget.
+  Seed: templates all businesses + labeled sample Al-Noor onboarding
+  project (5 tasks) + standalone sample task.
+- Tests (Phase 10): backend pytest 68 passed (61 prior + 7 new: template
+  instantiate/from-deal, stage delete/move + task CRUD/subtask/checklist/
+  mention, dependency cycle + recurring, timer one-running + manual +
+  profitability math + timesheet, attachment upload/download/rejections,
+  automation+inbox real tasks + dashboard live, overdue scan + isolation/
+  permissions + calendar; Phase 6 tasks_due assertion updated to live 0);
+  frontend npm run build passed (chunk warning only); migration 0008
+  upgrade->downgrade 0007->upgrade on SQLite OK; seed twice idempotent;
+  live uvicorn smoke health phase 0-10, login, /projects sample project
+  5 tasks, /my-tasks 6 tasks.
+- Last completed: IMAP mailboxes per business (Fernet-encrypted password,
+  never returned, linked sending account, folder, create-contacts setting,
+  UID-cursor sync via worker poll + manual Sync now, injectable client);
+  signed inbound webhook (EMAIL_WEBHOOK_SECRET) as provider alternative;
+  one inbound pipeline (RFC822/webhook parse, Message-ID dedupe, threading
+  by In-Reply-To/References then normalized subject+contact, contact match
+  or optional create, campaign/sequence send match by headers then
+  sender+account, deal auto-link, timeline events); heuristic classification
+  interested/question/not_interested/auto_reply/other/needs_review (manual
+  override; ai_classification/ai_confidence/suggested_reply fields reserved
+  Phase 11); genuine replies mark EmailSend replied_at/reply_count (email
+  analytics replied now real), stop sequence enrollments (stop_on_reply),
+  notify inbox members/assignee; OOO/auto-reply does not count or stop;
+  removal requests suppress as unsubscribe. Conversations API: list filters
+  (unread/needs-reply/classification/assigned/mine/search, per-business +
+  all-businesses aggregate), detail thread (sanitized HTML, attachments
+  metadata), assign/snooze/archive/star/labels/read-unread, internal notes,
+  reply/forward/compose via Phase 7 sending accounts with In-Reply-To/
+  References headers, templates, scheduled send (worker), suppression
+  rechecked at send; one-click actions (move/create deal, next action/task,
+  add tag/list, start/stop sequence, mark won/lost with exit reason,
+  suppress/unsubscribe) rechecking underlying permissions; notifications
+  table + unread-count API. Permissions inbox.view/edit/send
+  (owner/admin/manager/sales), mailbox manage = email.accounts.manage.
+  Frontend /inbox 3-pane matching mockup 04 (thread list filters/badges,
+  thread view sandboxed-iframe HTML, right contact/deal/finance/AI-actions
+  panel labeled "AI in Phase 11", reply composer, mailbox settings modal,
+  compose modal, nav unread badge + notifications bell, mobile list->thread);
+  contact profile Send email opens compose. Seed: inactive sample mailbox +
+  3 labeled sample conversations (Ahmed interested, Yusuf question, Sara
+  not-interested) linked to sample contacts/deals.
+- Tests: backend pytest 51 passed (41 prior + 10 Phase 8: mailbox password
+  encryption, raw parse/thread/sanitize, reply stops sequence + analytics +
+  dedupe, OOO heuristic, removal suppresses, webhook secret + isolation +
+  all-businesses, reply threading headers + compose, one-click tag/next
+  action/move/lost/suppress, fake-IMAP sync + dedupe + contact creation,
+  viewer denial + notifications); frontend `npm run build` passed
+  (chunk-size warning only); migration 0006 upgrade->downgrade 0005->upgrade
+  on SQLite OK; seed twice idempotent + live uvicorn smoke (health phase
+  0-8, login, all-businesses inbox 3 sample threads unread=3) passed.
+- Phase 9 done: automations engine (backend/app/automation_service.py +
+  routers/automations.py, migration 0007). Automations per business
+  (trigger+config, AND/OR conditions, validated ordered steps JSON,
+  draft/active/paused, re-entry once/always/cooldown, stats) with
+  enrollment/run/step logs, event dedupe (unique automation+event_key),
+  wait delays via due_at (worker + manual process-due), scheduled scans
+  (trial ending/renewal due/invoice overdue/no reply, deduped), manual
+  enroll + dry-run test (would-do logs, no side effects), signed webhook
+  trigger (per-automation secret hash, shown once). Triggers wired via
+  emit_event: contact created, form submitted, tag/list added, lifecycle
+  changed, deal created/stage changed/won/lost, reply received +
+  classification, email opened/clicked/bounced/unsubscribed, payment
+  succeeded/failed. Actions: tag/list add-remove, lifecycle/score/owner/
+  custom field, create/move deal (lost requires exit reason), next-action
+  placeholder (deal next action + activity + notification; Phase 10 tasks
+  later), send email template (queued automation_email job, suppression +
+  caps rechecked), enroll/stop sequence, notify, wait, if/else branch,
+  signed webhook POST out with SSRF guard (private IPs/localhost blocked
+  unless AUTOMATION_ALLOW_PRIVATE_WEBHOOKS dev env), AI step reserved
+  Phase 11 no-op logged. Loop protection: max 50 steps, event depth 3;
+  action retry once then failed run/step log. Permissions
+  automations.view (owner/admin/manager/sales) / automations.edit
+  (owner/admin/manager). Frontend /automations: list + stats + toggle,
+  builder (trigger/config, condition rows, step add/reorder/remove with
+  per-action fields, branch JSON), template gallery clone (7 seeded draft
+  templates in Khutbif, none active), run history with step logs,
+  test/enroll panel, process-due/run-scans buttons; contact profile
+  manual enroll + dry-run.
+- Tests: backend pytest 61 passed (51 prior + 10 Phase 9: CRUD/validation/
+  template clone, tag trigger + conditions, reply classification moves
+  deal, payment-failed trigger + trial scan dedupe, wait delay +
+  process-due, branch + dry-run no side effects, re-entry once + webhook
+  trigger dedupe/secret, webhook-out SSRF block + signed fake payload,
+  send-email action queue + loop protection, isolation + viewer denied);
+  frontend build passed (chunk warning only); migration 0007
+  upgrade->downgrade 0006->upgrade OK; seed twice idempotent (7 draft
+  templates, 0 active) + health phase 0-9 smoke passed.
+- In progress: —
+- Next step: preview + final pack + Geráld Docker run. AI needs
+  Geráld's OPENROUTER_API_KEY in backend .env to go live (never
+  chat/frontend); until then not-configured states + heuristic fallback.
+  API keys/webhook secrets are created in Settings per business (shown
+  once); production webhook receivers must verify X-CRM-Signature.
+- Known limitations / blockers: no real IMAP/SMTP credentials or outreach
+  domains yet — Geráld must provide mailbox + sending accounts, SPF/DKIM/
+  DMARC, EMAIL_CREDENTIAL_ENCRYPTION_KEY, EMAIL_WEBHOOK_SECRET,
+  PUBLIC_BASE_URL for production; IMAP is polling (no IDLE), inbox
+  attachments metadata-only (task attachments stored locally, S3/MinIO
+  later; deleted attachment files not yet cleaned from disk),
+  AI not live until OPENROUTER_API_KEY set (heuristic fallback); SES/Resend adapters not built (SMTP/IMAP only);
+  queue/sync/webhook-retry DB-polled + API rate limit in-memory per process (Redis/ARQ later); Docker/Postgres still untested in
+  build env (SQLite tested); Stripe/Hungarian invoicing later; drag-drop
+  HTML5 mouse-only; form rate limit in-memory.
+- How to verify current state: see README; seed, log in, open Projects
+  (sample Al-Noor onboarding), open board, drag a task, open task drawer,
+  start/stop timer, check My Tasks + Calendar + Templates; dashboard Tasks
+  widget shows live counts.
+
+## Decisions
+
+<!-- Date — decision — reason. Append, don't rewrite history. -->
+- Stack locked as above; Vite (not Next.js) because FastAPI is the backend
+  and this is an internal app (no SSR/SEO need).
+- OpenRouter for all LLM features, backend-only, model configurable per task.
+- Per-business API keys/endpoints for contact sync (external_id upserts).
+- Design follows approved mockups + Sellwithmi colors; tokens in `FRONTEND.md`.
+- 2027-01-01 — JWT access + rotating refresh in httpOnly cookies; CSRF header guard.
+- 2027-01-01 — SQLite fallback for local dev/tests; Postgres Docker/prod default.
+- 2027-01-01 — First-owner registration only; teammates join by invite.
+- 2027-01-01 — Phase 3: companies are per-business; person global, relationship per business.
+- 2027-01-01 — Export routes are /contacts-export (avoid clash with /contacts/{id}).
+- 2027-01-01 — Phase 4: exit stage = stage exited from; exit reasons customizable
+  per business (seeded defaults, lazy-seeded for new businesses); deal delete is
+  soft-delete via exit flow requiring a reason.
+- 2027-01-01 — Phase 5: payments are collected-revenue truth (succeeded minus
+  refund rows); invoice amount_paid cached from payments; multi-currency grouped
+  by currency (no fake FX) until exchange-rate snapshots exist; renewal invoices
+  idempotent via unique (business, subscription, period_start); won-deal finance
+  conversion is explicit (finance.edit), not automatic on stage move.
+- 2027-01-01 — Phase 6: funnel entered/conversion are cohort-based on immutable
+  stage history (conversion = entering immediate next stage); avg days mixes
+  completed + current stays; dashboard finance figures redacted without
+  finance.view; marketing/tasks metrics are null until their phases.
+- 2027-01-01 — Phase 7: SMTP-first provider-agnostic email engine (SES/Resend
+  adapters later behind same sender callable); DB-backed job queue instead of
+  Redis/ARQ transport for now (dedupe keys keep handlers idempotent);
+  sending-account passwords Fernet-encrypted, never API-returned; suppression
+  enforced at audience + send time; campaigns subscribed-only, sequences
+  exclude customers by default; signed tracking/unsubscribe tokens.
+- 2027-01-01 — Phase 10: task attachments on local disk (UPLOAD_DATA_DIR,
+  allowlist+sniffing+size cap) until S3/MinIO adapter; profitability from
+  collected payments linked via deal/subscription/invoices minus time cost
+  minus expenses.project_id, redacted without finance.view; one running
+  timer per user globally; recurring spawn idempotent by parent+due date.
+- 2027-01-01 — Phase 9: automations run in-process via emit_event hooks +
+  DB-polled worker (waits/scans); runs deduped by event key; dry-run logs
+  would-do steps only; webhook-out SSRF-guarded + HMAC-signed; AI step is
+  a logged no-op until Phase 11; next-action action uses deal next action
+  + notification until Phase 10 task table exists.
+- 2027-01-01 — Phase 8: IMAP polling + signed inbound webhook share one
+  reply pipeline; Message-ID dedupe; genuine replies stop sequences and mark
+  sends replied, auto-reply/OOO does neither; heuristic classification until
+  Phase 11 AI fields are filled by OpenRouter; attachments metadata-only.
+
+## Definition of done (every task)
+
+- [ ] Scope complete, existing functionality preserved, no duplicate logic
+- [ ] Business isolation + permissions enforced and tested where relevant
+- [ ] Loading/empty/error/success states handled (frontend); secure errors (backend)
+- [ ] Tests/lint/type checks/build actually run; results reported
+- [ ] `AGENTS.md` status updated; `BACKEND.md`/`FRONTEND.md` updated if rules changed
+- [ ] Limitations, assumptions, and next step stated clearly

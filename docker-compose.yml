@@ -1,0 +1,81 @@
+# Local development / first run (Windows, Mac, Linux).
+#   copy .env.example .env   (PowerShell)  /  cp .env.example .env
+#   docker compose up --build
+#   open http://localhost:5173
+# Migrations + seed run automatically on first backend start (RUN_SEED=true).
+# Change SEED_OWNER_PASSWORD + SECRET_KEY in .env before real use.
+name: agency-crm
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-crm}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-crm-local-only}
+      POSTGRES_DB: ${POSTGRES_DB:-crm}
+    ports: ["${POSTGRES_PORT:-5432}:5432"]
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-crm} -d ${POSTGRES_DB:-crm}"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+  redis:
+    image: redis:7-alpine
+    ports: ["${REDIS_PORT:-6379}:6379"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+  minio:
+    image: minio/minio:latest
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin-local-only}
+    ports: ["9000:9000", "9001:9001"]
+    volumes: [miniodata:/data]
+    profiles: ["storage"]
+  mailpit:
+    image: axllent/mailpit:latest
+    ports: ["${MAILPIT_SMTP_PORT:-1025}:1025", "${MAILPIT_UI_PORT:-8025}:8025"]
+  backend:
+    build: ./backend
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-crm}:${POSTGRES_PASSWORD:-crm-local-only}@postgres:5432/${POSTGRES_DB:-crm}
+      SMTP_HOST: ${SMTP_HOST:-mailpit}
+      RUN_MIGRATIONS: "true"
+      RUN_SEED: ${RUN_SEED:-true}
+      UPLOAD_DATA_DIR: /app/data/uploads
+    ports: ["${BACKEND_PORT:-8000}:8000"]
+    volumes: [uploads:/app/data/uploads]
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      mailpit: { condition: service_started }
+  worker:
+    build: ./backend
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-crm}:${POSTGRES_PASSWORD:-crm-local-only}@postgres:5432/${POSTGRES_DB:-crm}
+      RUN_MIGRATIONS: "false"
+      RUN_SEED: "false"
+      UPLOAD_DATA_DIR: /app/data/uploads
+    volumes: [uploads:/app/data/uploads]
+    depends_on:
+      backend: { condition: service_healthy }
+    command: ["python", "-m", "app.worker"]
+  frontend:
+    build: ./frontend
+    ports: ["${FRONTEND_PORT:-5173}:5173"]
+    depends_on:
+      backend: { condition: service_healthy }
+volumes:
+  pgdata: {}
+  miniodata: {}
+  uploads: {}

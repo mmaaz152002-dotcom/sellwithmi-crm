@@ -1,0 +1,757 @@
+"""Phase 6 analytics: dashboard, funnel, lost-reason analysis, forecast.
+
+Every number is computed from real database rows (payments, stage history,
+deal exits). Nothing is invented: email/marketing metrics return nulls with
+status "not_configured" until Phase 7/8; tasks are real since Phase 10.
+
+Funnel cohort logic (documented):
+- entered_in_period: distinct deals with a stage-history row INTO the stage
+  inside the period (initial creation writes such a row).
+- conversion_to_next_percent: of that cohort, the share that has a history
+  row into the NEXT stage (in stage order) at any time after entering.
+  Skipping a stage therefore does not count as converting through it.
+- exited_lost: deal_exits rows whose exit_stage is this stage in period.
+- avg_days_in_stage: mean of completed stays (history duration_seconds when
+  leaving the stage) and current stays (now - stage_entered_at for deals
+  still in the stage).
+Money is grouped by currency; top-level *_minor fields mirror the primary
+currency (EUR when present). No FX conversion is applied.
+"""
+import csv
+import io
+from collections import defaultdict
+from datetime import datetime, timedelta, timezone
+
+from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import PlainTextResponse
+from sqlalchemy.orm import Session
+
+from ..db import get_db
+from ..deps import current_user, get_membership, require_permission
+from ..models import (AuditLog, Business, ContactBusiness, Deal, DealExit,
+                      DealStageHistory, Expense, Invoice, Membership, Payment,
+                      Pipeline, PipelineStage, Subscription, Task,
+                      TaskAssignee, TimelineEvent, User)
+from ..permissions import has_permission
+from .deals import line_totals
+from .finance import (collected_amount, finance_summary, invoice_balance,
+                      invoice_is_overdue, subscription_mrr)
+
+router = APIRouter(tags=["analytics"])
+
+
+def now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def aware(dt):
+    if dt is None:
+        return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def iso(dt):
+    return aware(dt).isoformat() if dt else None
+
+
+def parse_range(period: str = "30d", date_from: str | None = None,
+                date_to: str | None = None):
+    """Return (start, end, prev_start, prev_end). End is exclusive-ish: 'now'."""
+    end = now()
+    if date_from or date_to:
+        try:
+            start = aware(datetime.fromisoformat(date_from)) if date_from else end - timedelta(days=30)
+            end = aware(datetime.fromisoformat(date_to)) if date_to else end
+        except ValueError:
+            raise HTTPException(422, "Invalid date_from/date_to (use ISO format)")
+        if end <= start:
+            raise HTTPException(422, "date_to must be after date_from")
+        label = "custom"
+    else:
+        days = {"7d": 7, "30d": 30, "90d": 90, "365d": 365}.get(period)
+        if days is None:
+            raise HTTPException(422, "period must be 7d, 30d, 90d, 365d or custom dates")
+        start = end - timedelta(days=days)
+        label = period
+    span = end - start
+    return start, end, start - span, start, label
+
+
+def in_range(dt, start, end) -> bool:
+    dt = aware(dt)
+    return dt is not None and start <= dt < end
+
+
+def primary_currency(currencies) -> str:
+    return "EUR" if "EUR" in currencies else (sorted(currencies)[0] if currencies else "EUR")
+
+
+def business_name(db, business_id):
+    b = db.get(Business, business_id)
+    return b.name if b else None
+
+
+def user_name(db, user_id):
+    u = db.get(User, user_id) if user_id else None
+    return u.name if u else None
+
+
+def deal_value(deal) -> dict:
+    return line_totals(deal.line_items)
+
+
+# ---------------------------------------------------------------- dashboard
+def dashboard_data(db, business_ids, finance_ids, start, end, prev_start, prev_end, project_ids=None, user_id=None):
+    moment = now()
+    deals = (db.query(Deal).filter(Deal.business_id.in_(business_ids))
+             .filter(Deal.deleted_at.is_(None)).all()) if business_ids else []
+    exits = (db.query(DealExit).filter(DealExit.business_id.in_(business_ids)).all()
+             ) if business_ids else []
+    contacts = (db.query(ContactBusiness)
+                .filter(ContactBusiness.business_id.in_(business_ids))
+                .filter(ContactBusiness.deleted_at.is_(None)).all()) if business_ids else []
+    subs = (db.query(Subscription).filter(Subscription.business_id.in_(finance_ids))
+            .filter(Subscription.deleted_at.is_(None)).all()) if finance_ids else []
+    invoices = (db.query(Invoice).filter(Invoice.business_id.in_(finance_ids))
+                .filter(Invoice.deleted_at.is_(None)).all()) if finance_ids else []
+    payments = (db.query(Payment).filter(Payment.business_id.in_(finance_ids))
+                .filter(Payment.deleted_at.is_(None)).all()) if finance_ids else []
+    expenses = (db.query(Expense).filter(Expense.business_id.in_(finance_ids))
+                .filter(Expense.deleted_at.is_(None)).all()) if finance_ids else []
+    invoice_by_id = {i.id: i for i in invoices}
+
+    def is_recurring(pay) -> bool:
+        if pay.subscription_id:
+            return True
+        inv = invoice_by_id.get(pay.invoice_id) if pay.invoice_id else None
+        return bool(inv and inv.subscription_id)
+
+    currencies: dict[str, dict] = defaultdict(lambda: {
+        "mrr_minor": 0, "arr_minor": 0, "collected_minor": 0,
+        "collected_prev_minor": 0, "collected_delta_percent": None,
+        "recurring_collected_minor": 0, "one_time_collected_minor": 0,
+        "expenses_minor": 0, "profit_minor": 0, "outstanding_minor": 0,
+        "overdue_minor": 0, "open_pipeline_mrr_minor": 0,
+        "open_pipeline_one_time_minor": 0, "weighted_mrr_minor": 0,
+        "weighted_one_time_minor": 0})
+    for sub in subs:
+        currencies[sub.currency]["mrr_minor"] += subscription_mrr(sub)
+    for pay in payments:
+        amount = collected_amount(pay)
+        if amount == 0:
+            continue
+        bucket = currencies[pay.currency]
+        if in_range(pay.paid_at, start, end):
+            bucket["collected_minor"] += amount
+            key = ("recurring_collected_minor" if is_recurring(pay)
+                   else "one_time_collected_minor")
+            bucket[key] += amount
+        if in_range(pay.paid_at, prev_start, prev_end):
+            bucket["collected_prev_minor"] += amount
+    for exp in expenses:
+        if in_range(exp.expense_date, start, end):
+            currencies[exp.currency]["expenses_minor"] += exp.amount_minor
+    for inv in invoices:
+        if inv.status in {"sent", "partially_paid", "overdue"}:
+            currencies[inv.currency]["outstanding_minor"] += invoice_balance(inv)
+            if invoice_is_overdue(inv):
+                currencies[inv.currency]["overdue_minor"] += invoice_balance(inv)
+    open_deals = [d for d in deals if d.status == "open"]
+    for deal in open_deals:
+        totals = deal_value(deal)
+        bucket = currencies[deal.currency]
+        bucket["open_pipeline_mrr_minor"] += totals["mrr_minor"]
+        bucket["open_pipeline_one_time_minor"] += totals["one_time_minor"] + totals["setup_fee_minor"]
+        bucket["weighted_mrr_minor"] += totals["mrr_minor"] * deal.probability // 100
+        bucket["weighted_one_time_minor"] += (
+            (totals["one_time_minor"] + totals["setup_fee_minor"]) * deal.probability // 100)
+    for bucket in currencies.values():
+        bucket["arr_minor"] = bucket["mrr_minor"] * 12
+        bucket["profit_minor"] = bucket["collected_minor"] - bucket["expenses_minor"]
+        if bucket["collected_prev_minor"]:
+            bucket["collected_delta_percent"] = round(
+                (bucket["collected_minor"] - bucket["collected_prev_minor"]) * 100
+                / bucket["collected_prev_minor"], 1)
+
+    primary = primary_currency(set(currencies))
+    if primary not in currencies:
+        currencies[primary]
+
+    active_subs = [s for s in subs if s.status in {"active", "past_due"}]
+    active_customers = {(s.business_id, s.contact_business_id or s.company_id)
+                        for s in active_subs if s.contact_business_id or s.company_id}
+    cancelled_range = [s for s in subs if s.cancelled_at
+                       and in_range(s.cancelled_at, start, end)]
+    churn_base = len(active_subs) + len(cancelled_range)
+    won_range = [d for d in deals if d.won_at and in_range(d.won_at, start, end)]
+    lost_range = [e for e in exits if e.exit_type in {"lost", "disqualified"}
+                  and in_range(e.created_at, start, end)]
+    win_base = len(won_range) + len(lost_range)
+    trials_ending = [s for s in subs if s.status == "trial" and s.trial_end_at
+                     and moment <= aware(s.trial_end_at) <= moment + timedelta(days=14)]
+    overdue_invoices = [i for i in invoices if invoice_is_overdue(i)
+                        and i.status in {"sent", "partially_paid", "overdue"}]
+    overdue_actions = [d for d in open_deals if d.next_action_date
+                       and aware(d.next_action_date) < moment]
+    stage_by_id = {s.id: s for s in db.query(PipelineStage)
+                   .filter(PipelineStage.business_id.in_(business_ids)).all()} if business_ids else {}
+    stale_deals = []
+    for deal in open_deals:
+        stage = stage_by_id.get(deal.stage_id)
+        if stage and stage.stale_after_days and deal.stage_entered_at:
+            if (moment - aware(deal.stage_entered_at)).days > stage.stale_after_days:
+                stale_deals.append(deal)
+    failed_payments = [p for p in payments if p.status == "failed"
+                       and in_range(p.paid_at, start, end)]
+
+    # 12-month collected series by business (primary currency).
+    month_start = moment.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    months = []
+    cursor = month_start
+    for _ in range(11):
+        cursor = (cursor - timedelta(days=1)).replace(day=1)
+        months.append(cursor)
+    months = list(reversed(months)) + [month_start]
+    series = []
+    for m_start in months:
+        m_end = (m_start + timedelta(days=32)).replace(day=1)
+        values = {}
+        for bid in finance_ids:
+            values[bid] = sum(collected_amount(p) for p in payments
+                              if p.business_id == bid and p.currency == primary
+                              and in_range(p.paid_at, m_start, m_end))
+        series.append({"month": m_start.strftime("%Y-%m"), "values": values,
+                       "total_minor": sum(values.values())})
+
+    # Revenue by business/person in period (primary + other currencies kept).
+    by_business: dict[tuple, dict] = {}
+    by_person: dict[tuple, dict] = {}
+    for pay in payments:
+        amount = collected_amount(pay)
+        if amount == 0 or not in_range(pay.paid_at, start, end):
+            continue
+        row = by_business.setdefault((pay.business_id, pay.currency), {
+            "business_id": pay.business_id,
+            "business_name": business_name(db, pay.business_id),
+            "currency": pay.currency, "amount_minor": 0, "mrr_minor": 0})
+        row["amount_minor"] += amount
+        prow = by_person.setdefault((pay.owner_user_id, pay.currency), {
+            "user_id": pay.owner_user_id,
+            "name": user_name(db, pay.owner_user_id) or "Unassigned",
+            "currency": pay.currency, "amount_minor": 0})
+        prow["amount_minor"] += amount
+    for sub in subs:
+        row = by_business.setdefault((sub.business_id, sub.currency), {
+            "business_id": sub.business_id,
+            "business_name": business_name(db, sub.business_id),
+            "currency": sub.currency, "amount_minor": 0, "mrr_minor": 0})
+        row["mrr_minor"] += subscription_mrr(sub)
+
+    fin = finance_summary(db, finance_ids) if finance_ids else None
+    top_customers = fin["revenue_per_contact"][:10] if fin else []
+    revenue_by_product = fin["revenue_by_product"] if fin else []
+
+    # Recent activity: timeline + audit merged.
+    activity = []
+    if business_ids:
+        for ev in (db.query(TimelineEvent)
+                   .filter(TimelineEvent.business_id.in_(business_ids))
+                   .order_by(TimelineEvent.created_at.desc()).limit(30).all()):
+            activity.append({"kind": "timeline", "business_id": ev.business_id,
+                             "business_name": business_name(db, ev.business_id),
+                             "title": ev.title, "event_type": ev.event_type,
+                             "created_at": iso(ev.created_at)})
+        for log in (db.query(AuditLog).filter(AuditLog.business_id.in_(business_ids))
+                    .order_by(AuditLog.created_at.desc()).limit(30).all()):
+            activity.append({"kind": "audit", "business_id": log.business_id,
+                             "business_name": business_name(db, log.business_id),
+                             "title": log.action, "event_type": log.action,
+                             "created_at": iso(log.created_at)})
+    activity.sort(key=lambda r: r["created_at"] or "", reverse=True)
+
+    # Phase 10 tasks (only businesses with projects.view).
+    task_scope = project_ids if project_ids is not None else business_ids
+    all_tasks = (db.query(Task).filter(Task.business_id.in_(task_scope))
+                 .filter(Task.deleted_at.is_(None)).all()) if task_scope else []
+    open_tasks = [t for t in all_tasks if t.status in ("open", "in_progress")]
+    tasks_due_soon = [t for t in open_tasks if t.due_at
+                      and aware(t.due_at) <= moment + timedelta(days=7)]
+    tasks_overdue = [t for t in open_tasks if t.due_at and aware(t.due_at) < moment]
+    my_task_ids = set()
+    if user_id:
+        my_task_ids = {a.task_id for a in db.query(TaskAssignee)
+                       .filter_by(user_id=user_id).all()}
+    task_rows = sorted(open_tasks,
+                       key=lambda t: (aware(t.due_at) is None, aware(t.due_at)
+                                      or moment))[:10]
+    tasks_widget = [{
+        "id": t.id, "business_id": t.business_id,
+        "business_name": business_name(db, t.business_id), "title": t.title,
+        "status": t.status, "priority": t.priority, "due_at": iso(t.due_at),
+        "project_id": t.project_id, "overdue": t in tasks_overdue,
+        "mine": t.id in my_task_ids} for t in task_rows]
+
+    upcoming = []
+    for sub in subs:
+        if sub.status == "trial" and sub.trial_end_at and aware(sub.trial_end_at) >= moment - timedelta(days=1):
+            upcoming.append({"kind": "trial_ending", "business_id": sub.business_id,
+                             "business_name": business_name(db, sub.business_id),
+                             "title": f"Trial ending: {sub.name}",
+                             "date": iso(sub.trial_end_at), "currency": sub.currency,
+                             "amount_minor": subscription_mrr(sub)})
+        elif sub.status in {"active", "past_due"} and sub.next_billing_at \
+                and moment - timedelta(days=1) <= aware(sub.next_billing_at) <= moment + timedelta(days=30):
+            upcoming.append({"kind": "renewal", "business_id": sub.business_id,
+                             "business_name": business_name(db, sub.business_id),
+                             "title": f"Renewal: {sub.name}",
+                             "date": iso(sub.next_billing_at), "currency": sub.currency,
+                             "amount_minor": subscription_mrr(sub)})
+    for deal in open_deals:
+        if deal.next_action_date and aware(deal.next_action_date) <= moment + timedelta(days=14):
+            upcoming.append({"kind": "next_action", "business_id": deal.business_id,
+                             "business_name": business_name(db, deal.business_id),
+                             "title": f"{deal.title}: {deal.next_action or 'Follow up'}",
+                             "date": iso(deal.next_action_date),
+                             "currency": deal.currency, "amount_minor": None,
+                             "deal_id": deal.id, "pipeline_id": deal.pipeline_id,
+                             "overdue": aware(deal.next_action_date) < moment})
+    for t in tasks_due_soon:
+        upcoming.append({"kind": "task", "business_id": t.business_id,
+                         "business_name": business_name(db, t.business_id),
+                         "title": f"Task: {t.title}", "date": iso(t.due_at),
+                         "currency": None, "amount_minor": None,
+                         "task_id": t.id, "project_id": t.project_id,
+                         "overdue": t in tasks_overdue})
+    upcoming.sort(key=lambda r: r["date"] or "")
+
+    alerts = []
+    if tasks_overdue:
+        alerts.append({"kind": "overdue_task", "count": len(tasks_overdue),
+                       "title": f"{len(tasks_overdue)} overdue task(s)"})
+    if failed_payments:
+        alerts.append({"kind": "payment_failed", "count": len(failed_payments),
+                       "title": f"{len(failed_payments)} failed payment(s) in period"})
+    if overdue_invoices:
+        alerts.append({"kind": "overdue_invoice", "count": len(overdue_invoices),
+                       "title": f"{len(overdue_invoices)} overdue invoice(s)"})
+    if trials_ending:
+        alerts.append({"kind": "trial_ending", "count": len(trials_ending),
+                       "title": f"{len(trials_ending)} trial(s) ending within 14 days"})
+    if stale_deals:
+        alerts.append({"kind": "stale_deal", "count": len(stale_deals),
+                       "title": f"{len(stale_deals)} stale deal(s)"})
+    if overdue_actions:
+        alerts.append({"kind": "overdue_next_action", "count": len(overdue_actions),
+                       "title": f"{len(overdue_actions)} overdue next action(s)"})
+
+    sample = bool(fin and fin.get("sample_data_present"))
+    return {
+        "period": {"start": iso(start), "end": iso(end),
+                   "prev_start": iso(prev_start), "prev_end": iso(prev_end)},
+        "business_ids": business_ids, "finance_business_ids": finance_ids,
+        "finance_access": bool(finance_ids),
+        "primary_currency": primary, "currencies": dict(currencies),
+        **currencies[primary],
+        "kpis": {
+            "active_customers": len(active_customers),
+            "active_subscriptions": len(active_subs),
+            "trial_subscriptions": len([s for s in subs if s.status == "trial"]),
+            "past_due_subscriptions": len([s for s in subs if s.status == "past_due"]),
+            "cancelled_in_period": len(cancelled_range),
+            "churn_rate_percent": round(len(cancelled_range) * 100 / churn_base, 1) if churn_base else 0,
+            "open_deals": len(open_deals),
+            "won_in_period": len(won_range), "lost_in_period": len(lost_range),
+            "win_rate_percent": round(len(won_range) * 100 / win_base, 1) if win_base else None,
+            "new_leads_in_period": len([c for c in contacts
+                                        if in_range(c.created_at, start, end)]),
+            "trials_ending_14d": len(trials_ending),
+            "overdue_invoices": len(overdue_invoices),
+            "overdue_next_actions": len(overdue_actions),
+            "stale_deals": len(stale_deals),
+            "tasks_due": len(tasks_due_soon), "tasks_overdue": len(tasks_overdue),
+            "tasks_open": len(open_tasks), "tasks_status": "live",
+        },
+        "revenue_series_12m": series,
+        "revenue_by_business": sorted(by_business.values(), key=lambda r: -r["amount_minor"]),
+        "revenue_by_person": sorted(by_person.values(), key=lambda r: -r["amount_minor"]),
+        "revenue_by_product_all_time": revenue_by_product,
+        "top_customers": top_customers,
+        "recent_activity": activity[:20], "tasks": tasks_widget,
+        "upcoming": upcoming[:20],
+        "alerts": alerts,
+        "marketing": {"status": "not_configured", "phase": "7-8",
+                      "emails_sent": None, "replies": None, "meetings_booked": None,
+                      "note": "Email sending/inbox arrive in Phase 7/8; no numbers invented."},
+        "sample_data_present": sample,
+        "note": "Collected = succeeded payments minus refunds. Amounts grouped "
+                "by currency; no FX conversion applied.",
+    }
+
+
+# ------------------------------------------------------------------- funnel
+def funnel_data(db, business_id, pipeline_id, start, end):
+    pipeline = db.query(Pipeline).filter_by(id=pipeline_id, business_id=business_id) \
+        .filter(Pipeline.deleted_at.is_(None)).first()
+    if not pipeline:
+        raise HTTPException(404, "Pipeline not found")
+    stages = sorted(pipeline.stages, key=lambda s: s.sort_order)
+    deals = db.query(Deal).filter_by(business_id=business_id, pipeline_id=pipeline_id).all()
+    deal_by_id = {d.id: d for d in deals}
+    history = (db.query(DealStageHistory)
+               .filter_by(business_id=business_id, pipeline_id=pipeline_id)
+               .order_by(DealStageHistory.created_at).all())
+    exits = [e for e in db.query(DealExit).filter_by(business_id=business_id).all()
+             if e.deal_id in deal_by_id]
+    moment = now()
+
+    rows = []
+    for idx, stage in enumerate(stages):
+        current = [d for d in deals if d.stage_id == stage.id and d.deleted_at is None]
+        entered_ids = {h.deal_id for h in history
+                       if h.to_stage_id == stage.id and in_range(h.created_at, start, end)}
+        entered_all = {h.deal_id for h in history if h.to_stage_id == stage.id}
+        next_stage = stages[idx + 1] if idx + 1 < len(stages) else None
+        converted = None
+        conversion = None
+        if next_stage and not stage.is_won and not stage.is_lost:
+            converted_ids = {h.deal_id for h in history
+                             if h.to_stage_id == next_stage.id and h.deal_id in entered_ids}
+            converted = len(converted_ids)
+            conversion = round(converted * 100 / len(entered_ids), 1) if entered_ids else None
+        stage_exits = [e for e in exits if e.exit_stage_id == stage.id
+                       and in_range(e.created_at, start, end)]
+        completed_days = [h.duration_seconds / 86400 for h in history
+                          if h.from_stage_id == stage.id and h.duration_seconds is not None]
+        current_days = [(moment - aware(d.stage_entered_at)).total_seconds() / 86400
+                        for d in current if d.status == "open" and d.stage_entered_at]
+        all_days = completed_days + current_days
+        values: dict[str, dict] = defaultdict(lambda: {"mrr_minor": 0, "one_time_minor": 0})
+        for deal in current:
+            if deal.status in {"open", "won"}:
+                totals = deal_value(deal)
+                values[deal.currency]["mrr_minor"] += totals["mrr_minor"]
+                values[deal.currency]["one_time_minor"] += (
+                    totals["one_time_minor"] + totals["setup_fee_minor"])
+        primary = primary_currency(set(values))
+        rows.append({
+            "stage_id": stage.id, "stage_name": stage.name, "color": stage.color,
+            "sort_order": stage.sort_order, "probability": stage.probability,
+            "is_won": stage.is_won, "is_lost": stage.is_lost,
+            "current_count": len(current),
+            "entered_in_period": len(entered_ids),
+            "entered_all_time": len(entered_all),
+            "converted_to_next": converted,
+            "conversion_to_next_percent": conversion,
+            "exited_lost": len(stage_exits),
+            "exits_by_type": {t: len([e for e in stage_exits if e.exit_type == t])
+                              for t in sorted({e.exit_type for e in stage_exits})},
+            "avg_days_in_stage": round(sum(all_days) / len(all_days), 1) if all_days else None,
+            "avg_completed_days": round(sum(completed_days) / len(completed_days), 1)
+                if completed_days else None,
+            "avg_current_days": round(sum(current_days) / len(current_days), 1)
+                if current_days else None,
+            "days_sample_size": len(all_days),
+            "values_by_currency": dict(values), "primary_currency": primary,
+            "mrr_minor": values[primary]["mrr_minor"] if primary in values else 0,
+            "one_time_minor": values[primary]["one_time_minor"] if primary in values else 0,
+        })
+    return {
+        "business_id": business_id, "business_name": business_name(db, business_id),
+        "pipeline_id": pipeline.id, "pipeline_name": pipeline.name,
+        "period": {"start": iso(start), "end": iso(end)},
+        "stages": rows,
+        "totals": {
+            "current_deals": sum(r["current_count"] for r in rows),
+            "entered_in_period": rows[0]["entered_in_period"] if rows else 0,
+            "exited_lost_in_period": sum(r["exited_lost"] for r in rows),
+            "open_mrr_minor": sum(r["mrr_minor"] for r in rows if not r["is_won"] and not r["is_lost"]),
+        },
+        "method": "entered = distinct deals with history into stage in period; "
+                  "conversion = cohort share later entering the next stage; "
+                  "avg days = completed stays + current stays.",
+    }
+
+
+# -------------------------------------------------------------- lost reasons
+def lost_reasons_data(db, business_ids, start, end, pipeline_id=None):
+    deals = (db.query(Deal).filter(Deal.business_id.in_(business_ids)).all()
+             ) if business_ids else []
+    deal_by_id = {d.id: d for d in deals}
+    exits = [e for e in (db.query(DealExit)
+                         .filter(DealExit.business_id.in_(business_ids)).all()
+                         if business_ids else [])
+             if in_range(e.created_at, start, end)
+             and (pipeline_id is None
+                  or (deal_by_id.get(e.deal_id)
+                      and deal_by_id[e.deal_id].pipeline_id == pipeline_id))]
+    total = len(exits)
+
+    def exit_value(e):
+        deal = deal_by_id.get(e.deal_id)
+        if not deal:
+            return "EUR", {"mrr_minor": 0, "one_time_minor": 0, "setup_fee_minor": 0,
+                           "first_year_minor": 0}
+        return deal.currency, deal_value(deal)
+
+    by_reason: dict[tuple, dict] = {}
+    by_stage: dict[tuple, dict] = {}
+    by_pipeline: dict[str, dict] = {}
+    by_month: dict[str, dict] = {}
+    notes = []
+    for e in exits:
+        deal = deal_by_id.get(e.deal_id)
+        currency, totals = exit_value(e)
+        one_time = totals["one_time_minor"] + totals["setup_fee_minor"]
+        key = (e.category, e.reason_name or e.category, currency)
+        row = by_reason.setdefault(key, {
+            "category": e.category, "reason_name": e.reason_name or e.category,
+            "currency": currency, "count": 0, "percent": 0,
+            "lost_mrr_minor": 0, "lost_one_time_minor": 0,
+            "lost_first_year_minor": 0})
+        row["count"] += 1
+        row["lost_mrr_minor"] += totals["mrr_minor"]
+        row["lost_one_time_minor"] += one_time
+        row["lost_first_year_minor"] += totals["first_year_minor"]
+        skey = (e.exit_stage_name or "Unknown", currency)
+        srow = by_stage.setdefault(skey, {
+            "stage_name": e.exit_stage_name or "Unknown", "currency": currency,
+            "count": 0, "lost_mrr_minor": 0, "lost_one_time_minor": 0})
+        srow["count"] += 1
+        srow["lost_mrr_minor"] += totals["mrr_minor"]
+        srow["lost_one_time_minor"] += one_time
+        if deal:
+            pipe = db.get(Pipeline, deal.pipeline_id)
+            prow = by_pipeline.setdefault(deal.pipeline_id, {
+                "pipeline_id": deal.pipeline_id,
+                "pipeline_name": pipe.name if pipe else None,
+                "business_id": deal.business_id,
+                "business_name": business_name(db, deal.business_id),
+                "count": 0, "lost_mrr_minor": 0, "currency": currency})
+            prow["count"] += 1
+            if currency == prow["currency"]:
+                prow["lost_mrr_minor"] += totals["mrr_minor"]
+        month = aware(e.created_at).strftime("%Y-%m")
+        mrow = by_month.setdefault(month, {"month": month, "count": 0,
+                                           "lost_mrr_minor": 0, "currency": currency})
+        mrow["count"] += 1
+        if currency == mrow["currency"]:
+            mrow["lost_mrr_minor"] += totals["mrr_minor"]
+        if e.note or e.competitor:
+            notes.append({"deal_id": e.deal_id,
+                          "deal_title": deal.title if deal else None,
+                          "business_name": business_name(db, e.business_id),
+                          "reason_name": e.reason_name, "category": e.category,
+                          "stage_name": e.exit_stage_name, "note": e.note,
+                          "competitor": e.competitor, "exit_type": e.exit_type,
+                          "created_at": iso(e.created_at)})
+    for row in by_reason.values():
+        row["percent"] = round(row["count"] * 100 / total, 1) if total else 0
+    notes.sort(key=lambda r: r["created_at"] or "", reverse=True)
+    reasons = sorted(by_reason.values(), key=lambda r: (-r["count"], -r["lost_mrr_minor"]))
+    return {
+        "period": {"start": iso(start), "end": iso(end)},
+        "business_ids": business_ids, "pipeline_id": pipeline_id,
+        "total_exits": total,
+        "by_reason": reasons,
+        "by_stage": sorted(by_stage.values(), key=lambda r: -r["count"]),
+        "by_pipeline": sorted(by_pipeline.values(), key=lambda r: -r["count"]),
+        "trend_by_month": [by_month[m] for m in sorted(by_month)],
+        "by_exit_type": {t: len([e for e in exits if e.exit_type == t])
+                         for t in sorted({e.exit_type for e in exits})},
+        "sample_notes": notes[:20],
+        "ai_payload": {
+            "status": "ready_for_phase_11", "total_exits": total,
+            "period": {"start": iso(start), "end": iso(end)},
+            "by_reason": reasons,
+            "by_stage": sorted(by_stage.values(), key=lambda r: -r["count"]),
+            "notes": notes[:20],
+            "instruction": "Summarize common rejection reasons from this data only; "
+                           "do not invent counts.",
+        },
+    }
+
+
+# ------------------------------------------------------------------ forecast
+def forecast_data(db, business_ids):
+    deals = [d for d in (db.query(Deal).filter(Deal.business_id.in_(business_ids))
+                         .filter(Deal.deleted_at.is_(None)).all() if business_ids else [])
+             if d.status == "open"]
+    moment = now()
+    buckets: dict[tuple, dict] = {}
+    by_owner: dict[tuple, dict] = {}
+
+    def bucket_for(deal):
+        if not deal.expected_close_date:
+            return "no_date", "No close date"
+        close = aware(deal.expected_close_date)
+        if close < moment.replace(day=1, hour=0, minute=0, second=0, microsecond=0):
+            return "overdue", "Overdue"
+        return close.strftime("%Y-%m"), close.strftime("%Y-%m")
+
+    for deal in deals:
+        totals = deal_value(deal)
+        one_time = totals["one_time_minor"] + totals["setup_fee_minor"]
+        key_month, label = bucket_for(deal)
+        row = buckets.setdefault((key_month, deal.currency), {
+            "month": key_month, "label": label, "currency": deal.currency,
+            "deal_count": 0, "gross_mrr_minor": 0, "gross_one_time_minor": 0,
+            "weighted_mrr_minor": 0, "weighted_one_time_minor": 0,
+            "commit_mrr_minor": 0, "commit_one_time_minor": 0})
+        row["deal_count"] += 1
+        row["gross_mrr_minor"] += totals["mrr_minor"]
+        row["gross_one_time_minor"] += one_time
+        row["weighted_mrr_minor"] += totals["mrr_minor"] * deal.probability // 100
+        row["weighted_one_time_minor"] += one_time * deal.probability // 100
+        if deal.probability >= 70:
+            row["commit_mrr_minor"] += totals["mrr_minor"]
+            row["commit_one_time_minor"] += one_time
+        orow = by_owner.setdefault((deal.owner_user_id, deal.currency), {
+            "user_id": deal.owner_user_id,
+            "name": user_name(db, deal.owner_user_id) or "Unassigned",
+            "currency": deal.currency, "deal_count": 0,
+            "gross_mrr_minor": 0, "weighted_mrr_minor": 0,
+            "gross_one_time_minor": 0, "weighted_one_time_minor": 0})
+        orow["deal_count"] += 1
+        orow["gross_mrr_minor"] += totals["mrr_minor"]
+        orow["weighted_mrr_minor"] += totals["mrr_minor"] * deal.probability // 100
+        orow["gross_one_time_minor"] += one_time
+        orow["weighted_one_time_minor"] += one_time * deal.probability // 100
+
+    order = {"overdue": "0000-00", "no_date": "9999-99"}
+    rows = sorted(buckets.values(),
+                  key=lambda r: (order.get(r["month"], r["month"]), r["currency"]))
+    for row in rows:
+        row["best_case_mrr_minor"] = row["gross_mrr_minor"]
+        row["best_case_one_time_minor"] = row["gross_one_time_minor"]
+        row["worst_case_mrr_minor"] = row["commit_mrr_minor"]
+        row["worst_case_one_time_minor"] = row["commit_one_time_minor"]
+    totals: dict[str, dict] = defaultdict(lambda: {
+        "deal_count": 0, "gross_mrr_minor": 0, "weighted_mrr_minor": 0,
+        "gross_one_time_minor": 0, "weighted_one_time_minor": 0,
+        "commit_mrr_minor": 0, "commit_one_time_minor": 0})
+    for row in rows:
+        t = totals[row["currency"]]
+        for field in t:
+            t[field] += row[field]
+    return {
+        "business_ids": business_ids, "by_month": rows,
+        "by_owner": sorted(by_owner.values(), key=lambda r: -r["weighted_mrr_minor"]),
+        "totals_by_currency": dict(totals),
+        "method": "weighted = value x deal probability; best = gross pipeline; "
+                  "worst/commit = deals with probability >= 70%.",
+    }
+
+
+def csv_response(rows, fieldnames, filename):
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=fieldnames, extrasaction="ignore")
+    writer.writeheader()
+    writer.writerows(rows)
+    return PlainTextResponse(buf.getvalue(), media_type="text/csv", headers={
+        "Content-Disposition": f'attachment; filename="{filename}"'})
+
+
+def authorized_ids(db, user, permission):
+    memberships = (db.query(Membership).filter_by(user_id=user.id)
+                   .join(Business, Business.id == Membership.business_id)
+                   .filter(Business.deleted_at.is_(None)).all())
+    return [m.business_id for m in memberships if has_permission(m.role, permission)]
+
+
+# ------------------------------------------------------------------ endpoints
+@router.get("/api/v1/businesses/{business_id}/analytics/dashboard")
+def business_dashboard(business_id: str, period: str = "30d",
+                       date_from: str | None = None, date_to: str | None = None,
+                       m: Membership = Depends(require_permission("business.view")),
+                       db: Session = Depends(get_db)):
+    start, end, prev_start, prev_end, label = parse_range(period, date_from, date_to)
+    finance_ids = [business_id] if has_permission(m.role, "finance.view") else []
+    project_ids = [business_id] if has_permission(m.role, "projects.view") else []
+    out = dashboard_data(db, [business_id], finance_ids, start, end, prev_start,
+                         prev_end, project_ids=project_ids, user_id=m.user_id)
+    out.update({"business_id": business_id,
+                "business_name": business_name(db, business_id), "range": label})
+    return out
+
+
+@router.get("/api/v1/analytics/dashboard")
+def all_dashboard(period: str = "30d", date_from: str | None = None,
+                  date_to: str | None = None,
+                  user: User = Depends(current_user), db: Session = Depends(get_db)):
+    start, end, prev_start, prev_end, label = parse_range(period, date_from, date_to)
+    out = dashboard_data(db, authorized_ids(db, user, "business.view"),
+                         authorized_ids(db, user, "finance.view"),
+                         start, end, prev_start, prev_end,
+                         project_ids=authorized_ids(db, user, "projects.view"),
+                         user_id=user.id)
+    out.update({"business_id": "all", "business_name": "All Businesses", "range": label})
+    return out
+
+
+@router.get("/api/v1/businesses/{business_id}/analytics/funnel")
+def business_funnel(business_id: str, pipeline_id: str | None = None,
+                    period: str = "30d", date_from: str | None = None,
+                    date_to: str | None = None, format: str = "json",
+                    m: Membership = Depends(require_permission("deals.view")),
+                    db: Session = Depends(get_db)):
+    if not pipeline_id:
+        pipe = (db.query(Pipeline).filter_by(business_id=business_id)
+                .filter(Pipeline.deleted_at.is_(None))
+                .order_by(Pipeline.is_default.desc(), Pipeline.sort_order).first())
+        if not pipe:
+            raise HTTPException(404, "No pipeline for this business")
+        pipeline_id = pipe.id
+    start, end, _, _, _ = parse_range(period, date_from, date_to)
+    data = funnel_data(db, business_id, pipeline_id, start, end)
+    if format == "csv":
+        return csv_response(data["stages"],
+                            ["stage_name", "current_count", "entered_in_period",
+                             "converted_to_next", "conversion_to_next_percent",
+                             "exited_lost", "avg_days_in_stage", "mrr_minor",
+                             "one_time_minor", "primary_currency"], "funnel.csv")
+    return data
+
+
+@router.get("/api/v1/businesses/{business_id}/analytics/lost-reasons")
+def business_lost_reasons(business_id: str, pipeline_id: str | None = None,
+                          period: str = "90d", date_from: str | None = None,
+                          date_to: str | None = None, format: str = "json",
+                          m: Membership = Depends(require_permission("deals.view")),
+                          db: Session = Depends(get_db)):
+    start, end, _, _, _ = parse_range(period, date_from, date_to)
+    data = lost_reasons_data(db, [business_id], start, end, pipeline_id)
+    if format == "csv":
+        return csv_response(data["by_reason"],
+                            ["category", "reason_name", "count", "percent",
+                             "lost_mrr_minor", "lost_one_time_minor",
+                             "lost_first_year_minor", "currency"], "lost-reasons.csv")
+    return data
+
+
+@router.get("/api/v1/analytics/lost-reasons")
+def all_lost_reasons(period: str = "90d", date_from: str | None = None,
+                     date_to: str | None = None, format: str = "json",
+                     user: User = Depends(current_user), db: Session = Depends(get_db)):
+    start, end, _, _, _ = parse_range(period, date_from, date_to)
+    data = lost_reasons_data(db, authorized_ids(db, user, "deals.view"), start, end)
+    if format == "csv":
+        return csv_response(data["by_reason"],
+                            ["category", "reason_name", "count", "percent",
+                             "lost_mrr_minor", "lost_one_time_minor",
+                             "lost_first_year_minor", "currency"], "lost-reasons.csv")
+    return data
+
+
+@router.get("/api/v1/businesses/{business_id}/analytics/forecast")
+def business_forecast(business_id: str,
+                      m: Membership = Depends(require_permission("deals.view")),
+                      db: Session = Depends(get_db)):
+    out = forecast_data(db, [business_id])
+    out.update({"business_id": business_id,
+                "business_name": business_name(db, business_id)})
+    return out
+
+
+@router.get("/api/v1/analytics/forecast")
+def all_forecast(user: User = Depends(current_user), db: Session = Depends(get_db)):
+    return forecast_data(db, authorized_ids(db, user, "deals.view"))

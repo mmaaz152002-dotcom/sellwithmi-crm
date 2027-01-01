@@ -1,0 +1,114 @@
+# Deployment Guide
+
+## Option A — Run on your Windows PC with Docker (first click-around)
+
+Prereqs: Docker Desktop running ("Engine running"), WSL2. Verify in PowerShell:
+`docker --version` and `docker run hello-world`.
+
+```powershell
+cd agency-crm-app
+copy .env.example .env
+notepad .env   # set SECRET_KEY (long random), SEED_OWNER_EMAIL, SEED_OWNER_PASSWORD
+docker compose up --build
+```
+
+First start builds images, waits for Postgres, runs migrations, seeds owner +
+Khutbif AI / Sellwithmi / Agency Services + labeled sample data. Then open
+**http://localhost:5173** and log in with your seed email/password.
+Mailpit (captured email): http://localhost:8025 · API docs: http://localhost:8000/docs
+
+Stop with Ctrl+C, or `docker compose down` (add `-v` only to wipe all data).
+Restart later: `docker compose up` (no rebuild needed unless code changed).
+
+### Troubleshooting (Windows)
+- `docker : The term 'docker' is not recognized` → close PowerShell, open a
+  **new** window (PATH refresh), start Docker Desktop first.
+- Installer exit code 8 → restart PC after WSL install, run PowerShell as
+  Administrator, retry; or use the installer from docker.com as admin.
+- `winget: command not found` in Ubuntu terminal → you're in WSL; type `exit`,
+  use Windows PowerShell (`PS C:\...>` prompt).
+- Port already in use (5173/8000/5432) → set `FRONTEND_PORT`/`BACKEND_PORT`/
+  `POSTGRES_PORT` in `.env`, or stop the other app. Check: `netstat -ano | findstr :5173`
+- Backend unhealthy / login fails → `docker compose logs backend --tail 50`.
+  Production-mode config errors are printed clearly at startup.
+- Changed `.env` but nothing changed → `docker compose up -d --force-recreate`.
+
+## Option B — Local without Docker (SQLite, for development)
+
+```powershell
+cd backend
+python -m venv .venv
+.venv\Scripts\pip install -r requirements.txt
+$env:DATABASE_URL="sqlite:///./agency_crm.db"
+.venv\Scripts\alembic upgrade head
+.venv\Scripts\python -m app.seed
+.venv\Scripts\uvicorn app.main:app --reload --port 8000
+# second terminal:
+cd frontend; npm install; npm run dev
+```
+
+## Option C — Production VPS (Hetzner) + domain + auto-HTTPS
+
+1. Create a Hetzner Cloud server (CX22 or bigger, Ubuntu 24.04), add your SSH key.
+2. DNS: A record `crm.yourdomain.com` → server IP. Wait for propagation.
+3. SSH in, install Docker:
+   ```bash
+   curl -fsSL https://get.docker.com | sh
+   ```
+4. Copy the project to the server (git clone / scp zip), then:
+   ```bash
+   cd agency-crm-app
+   cp .env.example .env
+   nano .env
+   ```
+   Set: `DOMAIN=crm.yourdomain.com`, `ENVIRONMENT=production`, `DEBUG=false`,
+   strong `SECRET_KEY`, `POSTGRES_PASSWORD`, `SEED_OWNER_*`,
+   `COOKIE_SECURE=true`, `FRONTEND_URL=https://crm.yourdomain.com`,
+   `CORS_ORIGINS=https://crm.yourdomain.com`,
+   `PUBLIC_BASE_URL=https://crm.yourdomain.com`, `RUN_SEED=true` (first boot only),
+   `EMAIL_CREDENTIAL_ENCRYPTION_KEY`, `EMAIL_WEBHOOK_SECRET`,
+   `OPENROUTER_API_KEY`, VAPID keys.
+5. Start: `docker compose -f docker-compose.prod.yml up -d --build`
+   Caddy obtains Let's Encrypt HTTPS automatically. Open https://crm.yourdomain.com
+6. After first login: set `RUN_SEED=false`, change owner password, enable 2FA
+   (Settings → Security), remove sample data (below), invite team.
+
+### Updates
+```bash
+git pull   # or copy new files
+docker compose -f docker-compose.prod.yml up -d --build
+```
+Migrations run automatically on backend start. Back up before updating.
+
+## Backups & restore
+
+Daily backup (cron on VPS, Task Scheduler on Windows):
+```bash
+DATABASE_URL=postgresql://crm:PASSWORD@localhost:5432/crm python scripts/backup.py backups
+# Docker alternative:
+docker compose exec postgres pg_dump -U crm -Fc crm > backups/crm-$(date +%F).dump
+```
+Copy backups off-server (Hetzner Storage Box / S3 / another machine).
+Also back up the `uploads` volume and your `.env` (secrets!) separately.
+
+Restore Postgres:
+```bash
+docker compose exec -T postgres pg_restore -U crm -d crm --clean --if-exists < backups/crm-YYYY-MM-DD.dump
+docker compose restart backend worker
+```
+Restore SQLite: stop backend, replace the `.db` file with the backup copy, start.
+**Test a restore before launch** and monthly after.
+
+## Remove sample data
+Seed creates labeled sample contacts/deals/finance/inbox/project so you can
+click around. When ready for real data:
+```bash
+docker compose exec backend python -m app.remove_sample_data        # dry run
+docker compose exec backend python -m app.remove_sample_data --yes  # delete
+```
+Businesses, owner, pipelines, products, templates are kept.
+
+## Health & logs
+- `GET /health` liveness · `GET /health/ready` DB + integration status
+- `docker compose logs -f backend worker` (request IDs in every log line)
+- Worker handles email queue, inbox sync, automations, webhooks, scans.

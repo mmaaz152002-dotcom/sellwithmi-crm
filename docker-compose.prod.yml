@@ -1,0 +1,92 @@
+# Production: Caddy auto-HTTPS in front of frontend+backend.
+# Required in .env: DOMAIN=crm.yourdomain.com, strong SECRET_KEY,
+# POSTGRES_PASSWORD, SEED_OWNER_PASSWORD, ENVIRONMENT=production,
+# COOKIE_SECURE=true, FRONTEND_URL/CORS_ORIGINS=https://DOMAIN,
+# PUBLIC_BASE_URL=https://DOMAIN. See DEPLOYMENT.md.
+#   docker compose -f docker-compose.prod.yml up -d --build
+name: agency-crm-prod
+services:
+  caddy:
+    image: caddy:2-alpine
+    environment:
+      DOMAIN: ${DOMAIN:?Set DOMAIN in .env}
+    ports: ["80:80", "443:443"]
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on: [frontend, backend]
+    restart: unless-stopped
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-crm}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-crm}
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-crm} -d ${POSTGRES_DB:-crm}"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    restart: unless-stopped
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    restart: unless-stopped
+  mailpit:
+    image: axllent/mailpit:latest
+    profiles: ["mailpit"]
+    restart: unless-stopped
+  minio:
+    image: minio/minio:latest
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?Set MINIO_ROOT_USER in .env}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?Set MINIO_ROOT_PASSWORD in .env}
+    volumes: [miniodata:/data]
+    profiles: ["storage"]
+    restart: unless-stopped
+  backend:
+    build: ./backend
+    env_file: [.env]
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-crm}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-crm}
+      ENVIRONMENT: production
+      RUN_MIGRATIONS: "true"
+      RUN_SEED: ${RUN_SEED:-false}
+      UPLOAD_DATA_DIR: /app/data/uploads
+    volumes: [uploads:/app/data/uploads]
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    restart: unless-stopped
+  worker:
+    build: ./backend
+    env_file: [.env]
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-crm}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-crm}
+      ENVIRONMENT: production
+      RUN_MIGRATIONS: "false"
+      RUN_SEED: "false"
+      UPLOAD_DATA_DIR: /app/data/uploads
+    volumes: [uploads:/app/data/uploads]
+    depends_on:
+      backend: { condition: service_healthy }
+    command: ["python", "-m", "app.worker"]
+    restart: unless-stopped
+  frontend:
+    build: ./frontend
+    depends_on:
+      backend: { condition: service_healthy }
+    restart: unless-stopped
+volumes:
+  pgdata: {}
+  miniodata: {}
+  uploads: {}
+  caddy_data: {}
+  caddy_config: {}

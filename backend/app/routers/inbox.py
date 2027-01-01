@@ -1,0 +1,891 @@
+"""Phase 8: unified inbox + reply sync.
+
+Mailboxes (IMAP), conversations/threads, reply/compose (Phase 7 sending
+accounts), one-click actions, notifications, inbound webhook. All
+business-scoped and permission-checked; inbound HTML sanitized in
+inbox_service; mailbox passwords Fernet-encrypted, never returned.
+"""
+import base64, hashlib, hmac, json
+from datetime import datetime, timezone
+
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
+from pydantic import BaseModel, EmailStr, Field
+from sqlalchemy import or_
+from sqlalchemy.orm import Session
+
+from ..audit import audit
+from ..config import get_settings
+from ..db import get_db
+from ..deps import current_user, get_membership, require_permission
+from ..email_service import (encrypt_secret, is_suppressed, now, sanitize_html,
+                             send_smtp, suppress)
+from ..inbox_service import (CLASSIFICATIONS, normalize_subject, parse_raw_email,
+                             process_inbound, send_outbound_message, sync_mailbox)
+from ..models import (Business, Company, ContactBusiness, ContactList,
+                      ContactListMember, ContactTag, Conversation, Deal,
+                      DealActivity, EmailJob, EmailSequence, ExitReason,
+                      InboxMessage, Mailbox, Membership, Note, Notification,
+                      Pipeline, PipelineStage, SendingAccount,
+                      SequenceEnrollment, Tag, TimelineEvent, User)
+from ..permissions import has_permission
+from .deals import (DealIn, ExitIn, MoveIn, apply_exit, create_deal,
+                    get_pipeline, move_deal, serialize_deal)
+
+router = APIRouter(tags=["inbox"])
+B = "/api/v1/businesses/{business_id}/inbox"
+
+
+def iso(v):
+    if not v:
+        return None
+    return (v if v.tzinfo else v.replace(tzinfo=timezone.utc)).isoformat()
+
+
+def aware(v):
+    if v is None:
+        return None
+    return v if v.tzinfo else v.replace(tzinfo=timezone.utc)
+
+
+# ---------------- schemas ----------------
+class MailboxIn(BaseModel):
+    name: str = Field(min_length=1, max_length=160)
+    email_address: EmailStr
+    imap_host: str = Field(default="localhost", max_length=240)
+    imap_port: int = Field(default=993, ge=1, le=65535)
+    imap_username: str | None = Field(default=None, max_length=240)
+    password: str | None = Field(default=None, max_length=500)
+    use_ssl: bool = True
+    folder: str = Field(default="INBOX", max_length=120)
+    sending_account_id: str | None = None
+    create_contacts: bool = False
+    is_active: bool = True
+
+
+class MailboxPatch(BaseModel):
+    name: str | None = None
+    email_address: EmailStr | None = None
+    imap_host: str | None = None
+    imap_port: int | None = None
+    imap_username: str | None = None
+    password: str | None = None
+    use_ssl: bool | None = None
+    folder: str | None = None
+    sending_account_id: str | None = None
+    create_contacts: bool | None = None
+    is_active: bool | None = None
+
+
+class ConversationPatch(BaseModel):
+    assigned_user_id: str | None = None
+    classification: str | None = None
+    status: str | None = None  # open|archived|snoozed
+    snoozed_until: datetime | None = None
+    labels: list[str] | None = Field(default=None, max_length=20)
+    is_starred: bool | None = None
+    unread: bool | None = None
+    needs_reply: bool | None = None
+    deal_id: str | None = None
+
+
+class NoteIn(BaseModel):
+    body: str = Field(min_length=1, max_length=10000)
+
+
+class ReplyIn(BaseModel):
+    body_text: str = Field(default="", max_length=100000)
+    body_html: str = Field(default="", max_length=200000)
+    subject: str | None = Field(default=None, max_length=500)
+    to_email: EmailStr | None = None  # forward target
+    mode: str = "reply"  # reply|forward
+    sending_account_id: str | None = None
+    scheduled_at: datetime | None = None
+
+
+class ComposeIn(BaseModel):
+    contact_business_id: str | None = None
+    to_email: EmailStr | None = None
+    subject: str = Field(min_length=1, max_length=500)
+    body_text: str = Field(default="", max_length=100000)
+    body_html: str = Field(default="", max_length=200000)
+    sending_account_id: str | None = None
+    scheduled_at: datetime | None = None
+    deal_id: str | None = None
+
+
+class ActionIn(BaseModel):
+    action: str
+    deal_id: str | None = None
+    stage_id: str | None = None
+    pipeline_id: str | None = None
+    title: str | None = Field(default=None, max_length=300)
+    due_at: datetime | None = None
+    tag_id: str | None = None
+    list_id: str | None = None
+    sequence_id: str | None = None
+    exit_reason_id: str | None = None
+    exit_category: str | None = None
+    exit_note: str | None = Field(default=None, max_length=5000)
+    competitor: str | None = Field(default=None, max_length=200)
+
+
+# ---------------- serializers ----------------
+def mailbox_dict(m: Mailbox):
+    return {"id": m.id, "business_id": m.business_id, "name": m.name,
+            "email_address": m.email_address, "imap_host": m.imap_host,
+            "imap_port": m.imap_port, "imap_username": m.imap_username,
+            "has_password": bool(m.password_encrypted),
+            "use_ssl": m.use_ssl, "folder": m.folder,
+            "sending_account_id": m.sending_account_id,
+            "create_contacts": m.create_contacts, "is_active": m.is_active,
+            "sync_status": m.sync_status, "sync_message": m.sync_message,
+            "last_synced_at": iso(m.last_synced_at), "last_uid": m.last_uid,
+            "source": m.source, "created_at": iso(m.created_at)}
+
+
+def message_dict(msg: InboxMessage):
+    return {"id": msg.id, "direction": msg.direction,
+            "from_email": msg.from_email, "from_name": msg.from_name,
+            "to_emails": json.loads(msg.to_emails or "[]"),
+            "cc_emails": json.loads(msg.cc_emails or "[]"),
+            "subject": msg.subject, "body_text": msg.body_text,
+            "body_html": msg.body_html, "snippet": msg.snippet,
+            "message_id": msg.message_id, "in_reply_to": msg.in_reply_to,
+            "references": json.loads(msg.references or "[]"),
+            "attachments": json.loads(msg.attachments or "[]"),
+            "classification": msg.classification,
+            "is_auto_reply": msg.is_auto_reply, "status": msg.status,
+            "scheduled_at": iso(msg.scheduled_at), "sent_at": iso(msg.sent_at),
+            "received_at": iso(msg.received_at), "created_at": iso(msg.created_at)}
+
+
+def conversation_dict(db, c: Conversation, detail: bool = False,
+                      membership: Membership | None = None):
+    cb = db.get(ContactBusiness, c.contact_business_id) if c.contact_business_id else None
+    contact = cb.contact if cb else None
+    company = (db.get(Company, cb.company_id) if cb and cb.company_id else None)
+    deal = db.get(Deal, c.deal_id) if c.deal_id else None
+    stage = db.get(PipelineStage, deal.stage_id) if deal else None
+    assigned = db.get(User, c.assigned_user_id) if c.assigned_user_id else None
+    business = db.get(Business, c.business_id)
+    last = db.query(InboxMessage).filter_by(conversation_id=c.id).filter(
+        InboxMessage.direction != "internal").order_by(
+        InboxMessage.created_at.desc()).first()
+    out = {
+        "id": c.id, "business_id": c.business_id,
+        "business_name": business.name if business else None,
+        "mailbox_id": c.mailbox_id, "contact_business_id": c.contact_business_id,
+        "contact_name": (f"{contact.first_name} {contact.last_name}".strip()
+                         or contact.email) if contact else c.participant_name,
+        "contact_email": (contact.email if contact else c.participant_email),
+        "company_name": company.name if company else None,
+        "company_role": cb.company_role if cb else None,
+        "lead_score": cb.lead_score if cb else None,
+        "lifecycle_stage": cb.lifecycle_stage if cb else None,
+        "email_status": cb.email_status if cb else None,
+        "deal_id": c.deal_id, "deal_title": deal.title if deal else None,
+        "deal_status": deal.status if deal else None,
+        "deal_stage_id": deal.stage_id if deal else None,
+        "deal_stage_name": stage.name if stage else None,
+        "pipeline_id": deal.pipeline_id if deal else None,
+        "campaign_id": c.campaign_id, "sequence_id": c.sequence_id,
+        "subject": c.subject, "status": c.status,
+        "classification": c.classification,
+        "classification_source": c.classification_source,
+        "ai_classification": c.ai_classification,
+        "ai_confidence": c.ai_confidence, "suggested_reply": c.suggested_reply,
+        "assigned_user_id": c.assigned_user_id,
+        "assigned_name": assigned.name if assigned else None,
+        "labels": json.loads(c.labels or "[]"),
+        "unread_count": c.unread_count, "needs_reply": c.needs_reply,
+        "is_starred": c.is_starred, "snoozed_until": iso(c.snoozed_until),
+        "last_message_at": iso(c.last_message_at),
+        "last_inbound_at": iso(c.last_inbound_at),
+        "snippet": last.snippet if last else "",
+        "source": c.source, "created_at": iso(c.created_at),
+    }
+    if detail:
+        messages = db.query(InboxMessage).filter_by(conversation_id=c.id).order_by(
+            InboxMessage.created_at).all()
+        out["messages"] = [message_dict(m) for m in messages]
+        out["contact"] = None
+        if cb and contact:
+            tags = db.query(Tag).join(ContactTag, ContactTag.tag_id == Tag.id).filter(
+                ContactTag.contact_business_id == cb.id).all()
+            lists = db.query(ContactList).join(
+                ContactListMember, ContactListMember.list_id == ContactList.id).filter(
+                ContactListMember.contact_business_id == cb.id).all()
+            out["contact"] = {
+                "id": cb.id, "name": out["contact_name"], "email": contact.email,
+                "phone": contact.phone, "job_title": contact.job_title,
+                "city": contact.city, "country": contact.country,
+                "company_name": out["company_name"],
+                "company_role": cb.company_role, "lead_score": cb.lead_score,
+                "lifecycle_stage": cb.lifecycle_stage,
+                "email_status": cb.email_status,
+                "tags": [{"id": t.id, "name": t.name, "color": t.color} for t in tags],
+                "lists": [{"id": l.id, "name": l.name} for l in lists],
+            }
+        out["deal"] = serialize_deal(db, deal) if deal else None
+        out["finance"] = None
+        if membership and has_permission(membership.role, "finance.view") and cb:
+            from .finance import contact_finance
+            try:
+                fin = contact_finance(db, c.business_id, cb.id)
+                out["finance"] = {"ltv_minor": fin.get("ltv_minor"),
+                                  "mrr_minor": fin.get("mrr_minor"),
+                                  "outstanding_minor": fin.get("outstanding_minor"),
+                                  "currency": fin.get("primary_currency"),
+                                  "next_billing_at": fin.get("next_billing_at")}
+            except Exception:
+                out["finance"] = None
+        members = db.query(Membership).filter_by(business_id=c.business_id).all()
+        out["members"] = [{"user_id": m.user_id,
+                           "name": (db.get(User, m.user_id).name
+                                    if db.get(User, m.user_id) else m.user_id),
+                           "role": m.role} for m in members]
+        out["exit_reasons"] = [
+            {"id": r.id, "name": r.name, "category": r.category}
+            for r in db.query(ExitReason).filter_by(
+                business_id=c.business_id, is_active=True).order_by(
+                ExitReason.sort_order).all()]
+    return out
+
+
+def get_conversation(db, business_id, conversation_id) -> Conversation:
+    c = db.query(Conversation).filter_by(id=conversation_id,
+                                         business_id=business_id).filter(
+        Conversation.deleted_at.is_(None)).first()
+    if not c:
+        raise HTTPException(404, "Conversation not found")
+    return c
+
+
+def get_mailbox(db, business_id, mailbox_id) -> Mailbox:
+    m = db.query(Mailbox).filter_by(id=mailbox_id, business_id=business_id).filter(
+        Mailbox.deleted_at.is_(None)).first()
+    if not m:
+        raise HTTPException(404, "Mailbox not found")
+    return m
+
+
+def check_sending_account(db, business_id, account_id):
+    if not account_id:
+        return None
+    acc = db.query(SendingAccount).filter_by(id=account_id,
+                                             business_id=business_id).filter(
+        SendingAccount.deleted_at.is_(None)).first()
+    if not acc:
+        raise HTTPException(422, "Sending account not found in this business")
+    return acc
+
+
+# ---------------- mailboxes ----------------
+@router.get(B + "/mailboxes")
+def list_mailboxes(business_id: str,
+                   m: Membership = Depends(require_permission("inbox.view")),
+                   db: Session = Depends(get_db)):
+    rows = db.query(Mailbox).filter_by(business_id=business_id).filter(
+        Mailbox.deleted_at.is_(None)).order_by(Mailbox.created_at).all()
+    return [mailbox_dict(r) for r in rows]
+
+
+@router.post(B + "/mailboxes", status_code=201)
+def create_mailbox(business_id: str, body: MailboxIn,
+                   m: Membership = Depends(require_permission("email.accounts.manage")),
+                   user: User = Depends(current_user), db: Session = Depends(get_db)):
+    check_sending_account(db, business_id, body.sending_account_id)
+    data = body.model_dump()
+    password = data.pop("password", None)
+    mailbox = Mailbox(business_id=business_id, **data)
+    mailbox.email_address = mailbox.email_address.lower()
+    if password:
+        mailbox.password_encrypted = encrypt_secret(password)
+    db.add(mailbox); db.flush()
+    audit(db, business_id=business_id, actor_id=user.id, action="mailbox.created",
+          entity_type="mailbox", entity_id=mailbox.id)
+    db.commit(); db.refresh(mailbox)
+    return mailbox_dict(mailbox)
+
+
+@router.patch(B + "/mailboxes/{mailbox_id}")
+def patch_mailbox(business_id: str, mailbox_id: str, body: MailboxPatch,
+                  m: Membership = Depends(require_permission("email.accounts.manage")),
+                  db: Session = Depends(get_db)):
+    mailbox = get_mailbox(db, business_id, mailbox_id)
+    data = body.model_dump(exclude_unset=True)
+    password = data.pop("password", None)
+    if data.get("sending_account_id"):
+        check_sending_account(db, business_id, data["sending_account_id"])
+    for k, v in data.items():
+        setattr(mailbox, k, v.lower() if k == "email_address" and v else v)
+    if password:
+        mailbox.password_encrypted = encrypt_secret(password)
+    db.commit(); db.refresh(mailbox)
+    return mailbox_dict(mailbox)
+
+
+@router.delete(B + "/mailboxes/{mailbox_id}")
+def delete_mailbox(business_id: str, mailbox_id: str,
+                   m: Membership = Depends(require_permission("email.accounts.manage")),
+                   user: User = Depends(current_user), db: Session = Depends(get_db)):
+    mailbox = get_mailbox(db, business_id, mailbox_id)
+    mailbox.is_active = False; mailbox.deleted_at = now()
+    audit(db, business_id=business_id, actor_id=user.id, action="mailbox.deleted",
+          entity_type="mailbox", entity_id=mailbox.id)
+    db.commit()
+    return {"ok": True}
+
+
+@router.post(B + "/mailboxes/{mailbox_id}/sync")
+def sync_one_mailbox(business_id: str, mailbox_id: str,
+                     m: Membership = Depends(require_permission("inbox.edit")),
+                     db: Session = Depends(get_db)):
+    mailbox = get_mailbox(db, business_id, mailbox_id)
+    if not mailbox.is_active:
+        raise HTTPException(422, "Mailbox is inactive")
+    try:
+        result = sync_mailbox(db, mailbox)
+    except ValueError as exc:
+        db.commit()  # persist sync_status=error
+        raise HTTPException(502, str(exc))
+    db.commit()
+    return {**result, "mailbox": mailbox_dict(mailbox)}
+
+
+# ---------------- conversations ----------------
+def _conversation_query(db, business_ids, filter_name=None, classification=None,
+                        assigned_user_id=None, search=None, include_archived=False):
+    q = db.query(Conversation).filter(
+        Conversation.business_id.in_(business_ids),
+        Conversation.deleted_at.is_(None))
+    if not include_archived:
+        q = q.filter(Conversation.status != "archived")
+    if filter_name == "unread":
+        q = q.filter(Conversation.unread_count > 0)
+    elif filter_name == "needs_reply":
+        q = q.filter(Conversation.needs_reply.is_(True))
+    elif filter_name == "archived":
+        q = q.filter(Conversation.status == "archived")
+    elif filter_name == "snoozed":
+        q = q.filter(Conversation.status == "snoozed")
+    elif filter_name == "starred":
+        q = q.filter(Conversation.is_starred.is_(True))
+    if classification:
+        q = q.filter(Conversation.classification == classification)
+    if assigned_user_id:
+        q = q.filter(Conversation.assigned_user_id == assigned_user_id)
+    if search:
+        like = f"%{search}%"
+        q = q.filter(or_(Conversation.subject.ilike(like),
+                         Conversation.participant_email.ilike(like),
+                         Conversation.participant_name.ilike(like)))
+    return q.order_by(Conversation.last_message_at.desc())
+
+
+@router.get(B + "/conversations")
+def list_conversations(business_id: str, filter: str | None = None,
+                       classification: str | None = None,
+                       assigned_user_id: str | None = None,
+                       search: str | None = None,
+                       limit: int = Query(default=100, ge=1, le=500),
+                       offset: int = Query(default=0, ge=0),
+                       m: Membership = Depends(require_permission("inbox.view")),
+                       db: Session = Depends(get_db)):
+    if filter == "mine":
+        assigned_user_id = m.user_id; filter = None
+    q = _conversation_query(db, [business_id], filter, classification,
+                            assigned_user_id, search,
+                            include_archived=(filter == "archived"))
+    rows = q.offset(offset).limit(limit).all()
+    return {"conversations": [conversation_dict(db, c) for c in rows],
+            "unread_count": sum(c.unread_count for c in db.query(Conversation).filter_by(
+                business_id=business_id).filter(
+                Conversation.deleted_at.is_(None),
+                Conversation.status != "archived").all())}
+
+
+@router.get("/api/v1/inbox/conversations")
+def list_all_conversations(filter: str | None = None,
+                           classification: str | None = None,
+                           search: str | None = None,
+                           limit: int = Query(default=100, ge=1, le=500),
+                           user: User = Depends(current_user),
+                           db: Session = Depends(get_db)):
+    memberships = [m for m in db.query(Membership).filter_by(user_id=user.id).all()
+                   if has_permission(m.role, "inbox.view")]
+    business_ids = [m.business_id for m in memberships]
+    if not business_ids:
+        return {"conversations": [], "unread_count": 0}
+    assigned = user.id if filter == "mine" else None
+    q = _conversation_query(db, business_ids, None if filter == "mine" else filter,
+                            classification, assigned, search,
+                            include_archived=(filter == "archived"))
+    rows = q.limit(limit).all()
+    unread = sum(c.unread_count for c in db.query(Conversation).filter(
+        Conversation.business_id.in_(business_ids),
+        Conversation.deleted_at.is_(None),
+        Conversation.status != "archived").all())
+    return {"conversations": [conversation_dict(db, c) for c in rows],
+            "unread_count": unread}
+
+
+@router.get(B + "/conversations/{conversation_id}")
+def get_one_conversation(business_id: str, conversation_id: str,
+                         m: Membership = Depends(require_permission("inbox.view")),
+                         db: Session = Depends(get_db)):
+    return conversation_dict(db, get_conversation(db, business_id, conversation_id),
+                             detail=True, membership=m)
+
+
+@router.patch(B + "/conversations/{conversation_id}")
+def patch_conversation(business_id: str, conversation_id: str,
+                       body: ConversationPatch,
+                       m: Membership = Depends(require_permission("inbox.edit")),
+                       db: Session = Depends(get_db)):
+    c = get_conversation(db, business_id, conversation_id)
+    data = body.model_dump(exclude_unset=True)
+    if data.get("classification") and data["classification"] not in CLASSIFICATIONS:
+        raise HTTPException(422, "Invalid classification")
+    if data.get("status") and data["status"] not in {"open", "archived", "snoozed"}:
+        raise HTTPException(422, "Invalid status")
+    if data.get("assigned_user_id"):
+        member = db.query(Membership).filter_by(
+            business_id=business_id, user_id=data["assigned_user_id"]).first()
+        if not member:
+            raise HTTPException(422, "Assignee is not a member of this business")
+    if data.get("deal_id"):
+        deal = db.query(Deal).filter_by(id=data["deal_id"],
+                                        business_id=business_id).first()
+        if not deal:
+            raise HTTPException(422, "Deal not found in this business")
+    unread = data.pop("unread", None)
+    if "labels" in data and data["labels"] is not None:
+        data["labels"] = json.dumps([str(x)[:60] for x in data["labels"]])
+    for k, v in data.items():
+        setattr(c, k, aware(v) if isinstance(v, datetime) else v)
+    if data.get("classification"):
+        c.classification_source = "manual"
+    if data.get("status") == "snoozed" and not c.snoozed_until:
+        from datetime import timedelta
+        c.snoozed_until = now() + timedelta(days=1)
+    if unread is not None:
+        c.unread_count = 1 if unread else 0
+    db.commit(); db.refresh(c)
+    return conversation_dict(db, c, detail=True, membership=m)
+
+
+@router.post(B + "/conversations/{conversation_id}/notes", status_code=201)
+def add_internal_note(business_id: str, conversation_id: str, body: NoteIn,
+                      m: Membership = Depends(require_permission("inbox.edit")),
+                      user: User = Depends(current_user), db: Session = Depends(get_db)):
+    c = get_conversation(db, business_id, conversation_id)
+    msg = InboxMessage(business_id=business_id, conversation_id=c.id,
+                       direction="internal", from_email=user.email,
+                       from_name=user.name, subject="Internal note",
+                       body_text=body.body, snippet=body.body[:280],
+                       status="note", author_user_id=user.id)
+    db.add(msg)
+    if c.contact_business_id:
+        db.add(Note(business_id=business_id,
+                    contact_business_id=c.contact_business_id,
+                    author_user_id=user.id, body=body.body))
+    db.commit(); db.refresh(msg)
+    return message_dict(msg)
+
+
+def _pick_sending_account(db, business_id, requested_id, conv=None):
+    if requested_id:
+        return check_sending_account(db, business_id, requested_id)
+    if conv and conv.mailbox_id:
+        mailbox = db.get(Mailbox, conv.mailbox_id)
+        if mailbox and mailbox.sending_account_id:
+            acc = check_sending_account(db, business_id, mailbox.sending_account_id)
+            if acc and acc.is_active:
+                return acc
+    acc = db.query(SendingAccount).filter_by(business_id=business_id,
+                                             is_active=True).filter(
+        SendingAccount.deleted_at.is_(None)).order_by(
+        SendingAccount.created_at).first()
+    if not acc:
+        raise HTTPException(422, "No active sending account in this business")
+    return acc
+
+
+def _store_outbound(db, business_id, conv, account, to_email, subject,
+                    body_text, body_html, user, scheduled_at=None,
+                    in_reply_to=None, references=None):
+    if is_suppressed(db, business_id, to_email):
+        raise HTTPException(422, "Recipient is suppressed in this business")
+    if not body_text and not body_html:
+        raise HTTPException(422, "Message body is required")
+    scheduled = aware(scheduled_at)
+    is_scheduled = bool(scheduled and scheduled > now())
+    msg = InboxMessage(
+        business_id=business_id, conversation_id=conv.id, direction="outbound",
+        from_email=account.from_email, from_name=account.from_name,
+        to_emails=json.dumps([to_email.lower()]), subject=subject[:500],
+        body_text=body_text, body_html=sanitize_html(body_html),
+        snippet=(body_text or subject)[:280], in_reply_to=in_reply_to,
+        references=json.dumps(references or []),
+        status="scheduled" if is_scheduled else "queued",
+        sending_account_id=account.id, author_user_id=user.id,
+        scheduled_at=scheduled if is_scheduled else None)
+    db.add(msg); db.flush()
+    if is_scheduled:
+        db.add(EmailJob(business_id=business_id, job_type="inbox_reply",
+                        payload=json.dumps({"message_id": msg.id}),
+                        dedupe_key=f"job:inbox:{msg.id}", run_at=scheduled))
+        db.commit(); db.refresh(msg)
+        return msg
+    try:
+        send_outbound_message(db, msg, sender=send_smtp)
+    except ValueError as exc:
+        db.commit()
+        raise HTTPException(502, str(exc))
+    db.commit(); db.refresh(msg)
+    return msg
+
+
+@router.post(B + "/conversations/{conversation_id}/reply", status_code=201)
+def reply_conversation(business_id: str, conversation_id: str, body: ReplyIn,
+                       m: Membership = Depends(require_permission("inbox.send")),
+                       user: User = Depends(current_user), db: Session = Depends(get_db)):
+    c = get_conversation(db, business_id, conversation_id)
+    if body.mode not in {"reply", "forward"}:
+        raise HTTPException(422, "Invalid mode")
+    account = _pick_sending_account(db, business_id, body.sending_account_id, c)
+    last_inbound = db.query(InboxMessage).filter_by(
+        conversation_id=c.id, direction="inbound").order_by(
+        InboxMessage.created_at.desc()).first()
+    to_email = body.to_email or c.participant_email
+    if not to_email:
+        raise HTTPException(422, "Conversation has no participant email")
+    subject = body.subject or (
+        f"Fwd: {c.subject}" if body.mode == "forward"
+        else (c.subject if c.subject.lower().startswith("re:") else f"Re: {c.subject}"))
+    references = []
+    if last_inbound:
+        references = json.loads(last_inbound.references or "[]")
+        if last_inbound.message_id:
+            references.append(last_inbound.message_id)
+    msg = _store_outbound(db, business_id, c, account, to_email, subject,
+                          body.body_text, body.body_html, user,
+                          scheduled_at=body.scheduled_at,
+                          in_reply_to=(last_inbound.message_id
+                                       if last_inbound and body.mode == "reply" else None),
+                          references=references if body.mode == "reply" else [])
+    return message_dict(msg)
+
+
+@router.post(B + "/compose", status_code=201)
+def compose_email(business_id: str, body: ComposeIn,
+                  m: Membership = Depends(require_permission("inbox.send")),
+                  user: User = Depends(current_user), db: Session = Depends(get_db)):
+    cb = None
+    if body.contact_business_id:
+        cb = db.query(ContactBusiness).filter_by(
+            id=body.contact_business_id, business_id=business_id).filter(
+            ContactBusiness.deleted_at.is_(None)).first()
+        if not cb:
+            raise HTTPException(404, "Contact not found")
+    to_email = body.to_email or (cb.contact.email if cb else None)
+    if not to_email:
+        raise HTTPException(422, "to_email or a contact with email is required")
+    if body.deal_id:
+        deal = db.query(Deal).filter_by(id=body.deal_id,
+                                        business_id=business_id).first()
+        if not deal:
+            raise HTTPException(422, "Deal not found in this business")
+    account = _pick_sending_account(db, business_id, body.sending_account_id)
+    conv = Conversation(business_id=business_id,
+                        contact_business_id=cb.id if cb else None,
+                        deal_id=body.deal_id, subject=body.subject,
+                        normalized_subject=normalize_subject(body.subject),
+                        participant_email=to_email.lower(),
+                        participant_name=(f"{cb.contact.first_name} {cb.contact.last_name}".strip()
+                                          if cb else None),
+                        assigned_user_id=user.id, last_message_at=now())
+    db.add(conv); db.flush()
+    msg = _store_outbound(db, business_id, conv, account, to_email, body.subject,
+                          body.body_text, body.body_html, user,
+                          scheduled_at=body.scheduled_at)
+    return {"conversation": conversation_dict(db, conv, detail=True, membership=m),
+            "message": message_dict(msg)}
+
+
+# ---------------- one-click actions ----------------
+@router.post(B + "/conversations/{conversation_id}/actions")
+def conversation_action(business_id: str, conversation_id: str, body: ActionIn,
+                        m: Membership = Depends(require_permission("inbox.edit")),
+                        user: User = Depends(current_user), db: Session = Depends(get_db)):
+    c = get_conversation(db, business_id, conversation_id)
+    cb = db.get(ContactBusiness, c.contact_business_id) if c.contact_business_id else None
+    action = body.action
+
+    def need(permission):
+        if not has_permission(m.role, permission):
+            raise HTTPException(403, f"Missing permission: {permission}")
+
+    def get_deal():
+        deal_id = body.deal_id or c.deal_id
+        if not deal_id:
+            raise HTTPException(422, "No deal linked to this conversation")
+        deal = db.query(Deal).filter_by(id=deal_id, business_id=business_id).filter(
+            Deal.deleted_at.is_(None)).first()
+        if not deal:
+            raise HTTPException(404, "Deal not found")
+        return deal
+
+    if action == "move_deal":
+        need("deals.edit")
+        deal = get_deal()
+        if not body.stage_id:
+            raise HTTPException(422, "stage_id is required")
+        stage = db.query(PipelineStage).filter_by(id=body.stage_id,
+                                                  business_id=business_id).first()
+        exit_payload = None
+        if stage and stage.is_lost:
+            exit_payload = ExitIn(exit_type="lost", reason_id=body.exit_reason_id,
+                                  category=body.exit_category, note=body.exit_note,
+                                  competitor=body.competitor)
+        result = move_deal(business_id, deal.id,
+                           MoveIn(stage_id=body.stage_id, exit=exit_payload), m, user, db)
+        c.deal_id = deal.id; db.commit()
+        return {"ok": True, "deal": result,
+                "conversation": conversation_dict(db, c, detail=True, membership=m)}
+    if action == "create_deal":
+        need("deals.edit")
+        pipeline_id = body.pipeline_id
+        if not pipeline_id:
+            pipeline = db.query(Pipeline).filter_by(
+                business_id=business_id, is_default=True).filter(
+                Pipeline.deleted_at.is_(None)).first() or db.query(Pipeline).filter_by(
+                business_id=business_id).filter(Pipeline.deleted_at.is_(None)).first()
+            if not pipeline:
+                raise HTTPException(422, "No pipeline in this business")
+            pipeline_id = pipeline.id
+        title = body.title or f"{c.participant_name or c.participant_email or 'Inbox lead'} — {c.subject}"[:300]
+        result = create_deal(business_id, DealIn(
+            title=title, pipeline_id=pipeline_id, stage_id=body.stage_id,
+            contact_business_id=c.contact_business_id,
+            company_id=cb.company_id if cb else None, source="inbox"), m, user, db)
+        c.deal_id = result["id"]; db.commit()
+        return {"ok": True, "deal": result,
+                "conversation": conversation_dict(db, c, detail=True, membership=m)}
+    if action == "create_next_action":
+        # Phase 10: real Task linked to conversation/contact/deal.
+        if not (has_permission(m.role, "projects.edit")
+                or has_permission(m.role, "deals.edit")):
+            raise HTTPException(403, "Missing permission: projects.edit")
+        from ..project_service import create_task_record
+        title = body.title or "Follow up on email reply"
+        deal_id = body.deal_id or c.deal_id
+        deal = get_deal() if deal_id else None
+        if not deal and not cb:
+            raise HTTPException(422, "No deal or contact linked to this conversation")
+        task = create_task_record(
+            db, business_id, title=title, actor_id=user.id,
+            contact_business_id=c.contact_business_id,
+            company_id=cb.company_id if cb else (deal.company_id if deal else None),
+            deal_id=deal.id if deal else None, conversation_id=c.id,
+            due_at=aware(body.due_at), assignee_ids=[user.id], source="inbox")
+        activity_id = None
+        if deal:
+            activity = DealActivity(business_id=business_id, deal_id=deal.id,
+                                    activity_type="task", title=title,
+                                    due_at=aware(body.due_at), owner_user_id=user.id)
+            db.add(activity)
+            deal.next_action = title
+            deal.next_action_date = aware(body.due_at)
+            db.flush()
+            activity_id = activity.id
+        result = {"activity_id": activity_id, "task_id": task.id,
+                  "deal_id": deal.id if deal else None, "title": title}
+        db.commit()
+        return {"ok": True, **result,
+                "conversation": conversation_dict(db, c, detail=True, membership=m)}
+    if action in {"add_tag", "add_list"}:
+        need("contacts.edit")
+        if not cb:
+            raise HTTPException(422, "No contact linked to this conversation")
+        if action == "add_tag":
+            tag = db.query(Tag).filter_by(id=body.tag_id or "",
+                                          business_id=business_id).first()
+            if not tag:
+                raise HTTPException(422, "Tag not found in this business")
+            if not db.query(ContactTag).filter_by(contact_business_id=cb.id,
+                                                  tag_id=tag.id).first():
+                db.add(ContactTag(business_id=business_id,
+                                  contact_business_id=cb.id, tag_id=tag.id))
+        else:
+            lst = db.query(ContactList).filter_by(id=body.list_id or "",
+                                                  business_id=business_id).first()
+            if not lst:
+                raise HTTPException(422, "List not found in this business")
+            if not db.query(ContactListMember).filter_by(
+                    contact_business_id=cb.id, list_id=lst.id).first():
+                db.add(ContactListMember(business_id=business_id,
+                                         contact_business_id=cb.id, list_id=lst.id))
+        db.commit()
+        return {"ok": True,
+                "conversation": conversation_dict(db, c, detail=True, membership=m)}
+    if action in {"suppress", "unsubscribe"}:
+        need("email.edit")
+        email = c.participant_email or (cb.contact.email if cb else None)
+        if not email:
+            raise HTTPException(422, "No participant email to suppress")
+        suppress(db, business_id, email,
+                 "unsubscribe" if action == "unsubscribe" else "manual", cb,
+                 "Suppressed from inbox")
+        c.needs_reply = False
+        db.commit()
+        return {"ok": True,
+                "conversation": conversation_dict(db, c, detail=True, membership=m)}
+    if action == "stop_sequence":
+        need("email.edit")
+        if not cb:
+            raise HTTPException(422, "No contact linked to this conversation")
+        stopped = 0
+        for enr in db.query(SequenceEnrollment).filter_by(
+                contact_business_id=cb.id, status="active").all():
+            enr.status = "stopped"; enr.stopped_reason = "inbox_action"
+            enr.next_send_at = None; stopped += 1
+        db.commit()
+        return {"ok": True, "stopped": stopped,
+                "conversation": conversation_dict(db, c, detail=True, membership=m)}
+    if action == "start_sequence":
+        need("email.edit")
+        if not cb or not body.sequence_id:
+            raise HTTPException(422, "Contact and sequence_id are required")
+        seq = db.query(EmailSequence).filter_by(id=body.sequence_id,
+                                                business_id=business_id).filter(
+            EmailSequence.deleted_at.is_(None)).first()
+        if not seq:
+            raise HTTPException(422, "Sequence not found in this business")
+        enr = db.query(SequenceEnrollment).filter_by(
+            sequence_id=seq.id, contact_business_id=cb.id).first()
+        if enr and enr.status == "active":
+            return {"ok": True, "enrollment_id": enr.id, "already_active": True}
+        if enr:
+            enr.status = "active"; enr.current_step_order = 0
+            enr.stopped_reason = None; enr.next_send_at = now()
+        else:
+            enr = SequenceEnrollment(business_id=business_id, sequence_id=seq.id,
+                                     contact_business_id=cb.id, status="active",
+                                     next_send_at=now())
+            db.add(enr)
+        db.flush()
+        db.add(EmailJob(business_id=business_id, job_type="sequence_step",
+                        payload=json.dumps({"enrollment_id": enr.id}),
+                        dedupe_key=f"job:inbox-start:{enr.id}:{int(now().timestamp())}",
+                        run_at=now()))
+        db.commit()
+        return {"ok": True, "enrollment_id": enr.id}
+    if action in {"mark_won", "mark_lost"}:
+        need("deals.edit")
+        deal = get_deal()
+        stages = db.query(PipelineStage).filter_by(
+            business_id=business_id, pipeline_id=deal.pipeline_id).all()
+        target = next((s for s in stages
+                       if s.is_won if action == "mark_won"), None) or \
+            next((s for s in stages if s.is_lost if action == "mark_lost"), None)
+        if action == "mark_lost" and not target:
+            apply_exit(db, deal, ExitIn(
+                exit_type="lost", reason_id=body.exit_reason_id,
+                category=body.exit_category, note=body.exit_note,
+                competitor=body.competitor), user.id)
+            db.commit(); db.refresh(deal)
+            return {"ok": True, "deal": serialize_deal(db, deal, detail=True)}
+        if not target:
+            raise HTTPException(422, "Pipeline has no won/lost stage")
+        exit_payload = ExitIn(exit_type="lost", reason_id=body.exit_reason_id,
+                              category=body.exit_category, note=body.exit_note,
+                              competitor=body.competitor) if action == "mark_lost" else None
+        result = move_deal(business_id, deal.id,
+                           MoveIn(stage_id=target.id, exit=exit_payload), m, user, db)
+        return {"ok": True, "deal": result,
+                "conversation": conversation_dict(db, c, detail=True, membership=m)}
+    raise HTTPException(422, f"Unknown action: {action}")
+
+
+# ---------------- notifications + unread ----------------
+@router.get("/api/v1/inbox/unread-count")
+def unread_count(user: User = Depends(current_user), db: Session = Depends(get_db)):
+    memberships = [m for m in db.query(Membership).filter_by(user_id=user.id).all()
+                   if has_permission(m.role, "inbox.view")]
+    business_ids = [m.business_id for m in memberships]
+    conversations = sum(c.unread_count for c in db.query(Conversation).filter(
+        Conversation.business_id.in_(business_ids or ["-"]),
+        Conversation.deleted_at.is_(None),
+        Conversation.status != "archived").all())
+    notifications = db.query(Notification).filter_by(
+        user_id=user.id, is_read=False).count()
+    return {"unread_conversations": conversations,
+            "unread_notifications": notifications}
+
+
+@router.get("/api/v1/inbox/notifications")
+def list_notifications(limit: int = Query(default=30, ge=1, le=100),
+                       user: User = Depends(current_user),
+                       db: Session = Depends(get_db)):
+    rows = db.query(Notification).filter_by(user_id=user.id).order_by(
+        Notification.created_at.desc()).limit(limit).all()
+    return [{"id": n.id, "business_id": n.business_id, "type": n.notification_type,
+             "title": n.title, "body": n.body, "entity_type": n.entity_type,
+             "entity_id": n.entity_id, "link_url": n.link_url,
+             "is_read": n.is_read,
+             "created_at": iso(n.created_at)} for n in rows]
+
+
+@router.post("/api/v1/inbox/notifications/{notification_id}/read")
+def read_notification(notification_id: str, user: User = Depends(current_user),
+                      db: Session = Depends(get_db)):
+    n = db.query(Notification).filter_by(id=notification_id, user_id=user.id).first()
+    if not n:
+        raise HTTPException(404, "Notification not found")
+    n.is_read = True; db.commit()
+    return {"ok": True}
+
+
+@router.post("/api/v1/inbox/notifications/read-all")
+def read_all_notifications(user: User = Depends(current_user),
+                           db: Session = Depends(get_db)):
+    db.query(Notification).filter_by(user_id=user.id, is_read=False).update(
+        {"is_read": True})
+    db.commit()
+    return {"ok": True}
+
+
+# ---------------- public inbound webhook ----------------
+@router.post("/api/v1/public/inbox/webhooks/{business_id}")
+async def inbound_webhook(business_id: str, request: Request,
+                          x_webhook_secret: str | None = Header(default=None),
+                          db: Session = Depends(get_db)):
+    secret = get_settings().email_webhook_secret
+    if not secret:
+        raise HTTPException(503, "Webhook secret not configured")
+    if not x_webhook_secret or not hmac.compare_digest(x_webhook_secret, secret):
+        raise HTTPException(401, "Invalid webhook secret")
+    if not db.get(Business, business_id):
+        raise HTTPException(404, "Business not found")
+    body = await request.json()
+    mailbox = None
+    if body.get("mailbox_id"):
+        mailbox = db.query(Mailbox).filter_by(id=body["mailbox_id"],
+                                              business_id=business_id).first()
+        if not mailbox:
+            raise HTTPException(422, "Mailbox not found in this business")
+    if body.get("raw_email"):
+        raw = body["raw_email"]
+        raw_bytes = base64.b64decode(raw) if body.get("raw_email_base64") \
+            else str(raw).encode()
+        data = parse_raw_email(raw_bytes)
+    else:
+        data = body
+    result = process_inbound(
+        db, business_id, data, mailbox=mailbox,
+        create_contacts=bool(body.get("create_contacts")
+                             or (mailbox.create_contacts if mailbox else False)))
+    db.commit()
+    return {"ok": True, **result}

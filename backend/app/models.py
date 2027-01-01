@@ -1,0 +1,1325 @@
+import uuid
+from datetime import datetime, timezone
+from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+from .db import Base
+
+def uid(): return str(uuid.uuid4())
+def now(): return datetime.now(timezone.utc)
+
+class User(Base):
+    __tablename__ = "users"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    email: Mapped[str] = mapped_column(String(320), unique=True, index=True)
+    name: Mapped[str] = mapped_column(String(200))
+    password_hash: Mapped[str] = mapped_column(String(500))
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    totp_secret_encrypted: Mapped[str | None] = mapped_column(Text, nullable=True)
+    totp_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    totp_recovery_hashes: Mapped[str | None] = mapped_column(Text, nullable=True)  # JSON list of sha256 hashes
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    memberships = relationship("Membership", back_populates="user", cascade="all, delete-orphan")
+
+class Business(Base):
+    __tablename__ = "businesses"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    name: Mapped[str] = mapped_column(String(200))
+    slug: Mapped[str] = mapped_column(String(100), unique=True, index=True)
+    color: Mapped[str] = mapped_column(String(7), default="#00B14F")
+    currency: Mapped[str] = mapped_column(String(3), default="EUR")
+    timezone: Mapped[str] = mapped_column(String(64), default="Europe/Budapest")
+    status: Mapped[str] = mapped_column(String(20), default="active")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    memberships = relationship("Membership", back_populates="business", cascade="all, delete-orphan")
+
+class Membership(Base):
+    __tablename__ = "memberships"
+    __table_args__ = (UniqueConstraint("user_id", "business_id"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    business_id: Mapped[str] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), index=True)
+    role: Mapped[str] = mapped_column(String(20), default="viewer")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    user = relationship("User", back_populates="memberships")
+    business = relationship("Business", back_populates="memberships")
+
+class RefreshToken(Base):
+    __tablename__ = "refresh_tokens"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    user_agent: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    ip_address: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+class ActionToken(Base):
+    """Password-reset and invite tokens; only SHA-256 hash is stored."""
+    __tablename__ = "action_tokens"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    kind: Mapped[str] = mapped_column(String(30), index=True)  # password_reset | invite
+    email: Mapped[str] = mapped_column(String(320), index=True)
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    business_id: Mapped[str | None] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), nullable=True)
+    role: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    invited_by: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+class AuditLog(Base):
+    __tablename__ = "audit_logs"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
+    actor_user_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
+    action: Mapped[str] = mapped_column(String(100), index=True)
+    entity_type: Mapped[str] = mapped_column(String(50))
+    entity_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    details: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, index=True)
+
+# ---- Phase 3: contacts & companies ----
+class Contact(Base):
+    """Person stored once globally; per-business state lives on ContactBusiness."""
+    __tablename__ = "contacts"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    first_name: Mapped[str] = mapped_column(String(120), default="")
+    last_name: Mapped[str] = mapped_column(String(120), default="")
+    email: Mapped[str | None] = mapped_column(String(320), unique=True, index=True, nullable=True)
+    phone: Mapped[str | None] = mapped_column(String(50), index=True, nullable=True)
+    whatsapp: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    job_title: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    address: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    city: Mapped[str | None] = mapped_column(String(120), index=True, nullable=True)
+    country: Mapped[str | None] = mapped_column(String(120), index=True, nullable=True)
+    language: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    timezone: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    website: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    linkedin: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    socials: Mapped[str | None] = mapped_column(Text, nullable=True)  # JSON object
+    avatar_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+class Company(Base):
+    __tablename__ = "companies"
+    __table_args__ = (UniqueConstraint("business_id", "domain", name="uq_company_business_domain"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), index=True)
+    name: Mapped[str] = mapped_column(String(240), index=True)
+    domain: Mapped[str | None] = mapped_column(String(240), index=True, nullable=True)
+    industry: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    size: Mapped[str | None] = mapped_column(String(60), nullable=True)
+    country: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    city: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    address: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    website: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    vat_id: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    billing_name: Mapped[str | None] = mapped_column(String(240), nullable=True)
+    billing_email: Mapped[str | None] = mapped_column(String(320), nullable=True)
+    billing_address: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    owner_user_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
+    external_id: Mapped[str | None] = mapped_column(String(160), index=True, nullable=True)
+    external_source: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+class ContactBusiness(Base):
+    __tablename__ = "contact_businesses"
+    __table_args__ = (UniqueConstraint("business_id", "contact_id", name="uq_cb_business_contact"),
+                      UniqueConstraint("business_id", "external_source", "external_id", name="uq_cb_external"))
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), index=True)
+    contact_id: Mapped[str] = mapped_column(ForeignKey("contacts.id", ondelete="CASCADE"), index=True)
+    company_id: Mapped[str | None] = mapped_column(ForeignKey("companies.id", ondelete="SET NULL"), index=True, nullable=True)
+    company_role: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    lifecycle_stage: Mapped[str] = mapped_column(String(30), default="lead", index=True)
+    lead_score: Mapped[int] = mapped_column(Integer, default=0, index=True)
+    email_status: Mapped[str] = mapped_column(String(30), default="subscribed", index=True)
+    consent_status: Mapped[str] = mapped_column(String(30), default="unknown")
+    consent_source: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    consent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    owner_user_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
+    source: Mapped[str | None] = mapped_column(String(120), index=True, nullable=True)
+    external_id: Mapped[str | None] = mapped_column(String(160), index=True, nullable=True)
+    external_source: Mapped[str | None] = mapped_column(String(80), index=True, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    contact = relationship("Contact")
+    company = relationship("Company")
+
+class Tag(Base):
+    __tablename__ = "tags"; __table_args__ = (UniqueConstraint("business_id", "name", name="uq_tag_business_name"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), index=True)
+    name: Mapped[str] = mapped_column(String(120)); color: Mapped[str] = mapped_column(String(7), default="#00B14F")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+class ContactList(Base):
+    __tablename__ = "contact_lists"; __table_args__ = (UniqueConstraint("business_id", "name", name="uq_list_business_name"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), index=True)
+    name: Mapped[str] = mapped_column(String(160)); description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+class ContactTag(Base):
+    __tablename__ = "contact_tags"; __table_args__ = (UniqueConstraint("contact_business_id", "tag_id"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(String(36), index=True)
+    contact_business_id: Mapped[str] = mapped_column(ForeignKey("contact_businesses.id", ondelete="CASCADE"), index=True)
+    tag_id: Mapped[str] = mapped_column(ForeignKey("tags.id", ondelete="CASCADE"), index=True)
+
+class ContactListMember(Base):
+    __tablename__ = "contact_list_members"; __table_args__ = (UniqueConstraint("contact_business_id", "list_id"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(String(36), index=True)
+    contact_business_id: Mapped[str] = mapped_column(ForeignKey("contact_businesses.id", ondelete="CASCADE"), index=True)
+    list_id: Mapped[str] = mapped_column(ForeignKey("contact_lists.id", ondelete="CASCADE"), index=True)
+
+class CustomField(Base):
+    __tablename__ = "custom_fields"; __table_args__ = (UniqueConstraint("business_id", "key", name="uq_cf_business_key"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), index=True)
+    key: Mapped[str] = mapped_column(String(80)); label: Mapped[str] = mapped_column(String(160))
+    field_type: Mapped[str] = mapped_column(String(30))  # text|number|date|dropdown|multi_select|checkbox|url|currency
+    options: Mapped[str | None] = mapped_column(Text, nullable=True)  # JSON list
+    required: Mapped[bool] = mapped_column(Boolean, default=False)
+    sort_order: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+class CustomFieldValue(Base):
+    __tablename__ = "custom_field_values"; __table_args__ = (UniqueConstraint("contact_business_id", "custom_field_id"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(String(36), index=True)
+    contact_business_id: Mapped[str] = mapped_column(ForeignKey("contact_businesses.id", ondelete="CASCADE"), index=True)
+    custom_field_id: Mapped[str] = mapped_column(ForeignKey("custom_fields.id", ondelete="CASCADE"), index=True)
+    value: Mapped[str | None] = mapped_column(Text, nullable=True)  # JSON-encoded value
+
+class Segment(Base):
+    __tablename__ = "segments"; __table_args__ = (UniqueConstraint("business_id", "name", name="uq_segment_business_name"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), index=True)
+    name: Mapped[str] = mapped_column(String(160)); rules: Mapped[str] = mapped_column(Text)  # JSON
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
+
+class TimelineEvent(Base):
+    __tablename__ = "timeline_events"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(String(36), index=True)
+    contact_business_id: Mapped[str | None] = mapped_column(ForeignKey("contact_businesses.id", ondelete="CASCADE"), index=True, nullable=True)
+    company_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
+    actor_user_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    event_type: Mapped[str] = mapped_column(String(60), index=True)
+    title: Mapped[str] = mapped_column(String(300)); details: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, index=True)
+
+class Note(Base):
+    __tablename__ = "notes"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(String(36), index=True)
+    contact_business_id: Mapped[str] = mapped_column(ForeignKey("contact_businesses.id", ondelete="CASCADE"), index=True)
+    author_user_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    body: Mapped[str] = mapped_column(Text); pinned: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
+
+class LeadForm(Base):
+    __tablename__ = "lead_forms"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), index=True)
+    name: Mapped[str] = mapped_column(String(160))
+    slug: Mapped[str] = mapped_column(String(120), unique=True, index=True)
+    fields: Mapped[str] = mapped_column(Text, default="[]")  # JSON list of field keys
+    tag_ids: Mapped[str] = mapped_column(Text, default="[]"); list_ids: Mapped[str] = mapped_column(Text, default="[]")
+    double_opt_in: Mapped[bool] = mapped_column(Boolean, default=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+class FormSubmission(Base):
+    __tablename__ = "form_submissions"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(String(36), index=True)
+    form_id: Mapped[str] = mapped_column(ForeignKey("lead_forms.id", ondelete="CASCADE"), index=True)
+    contact_business_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    payload: Mapped[str] = mapped_column(Text); utm: Mapped[str | None] = mapped_column(Text, nullable=True)
+    status: Mapped[str] = mapped_column(String(30), default="accepted")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, index=True)
+
+# ---- Phase 4: products, pipelines, deals ----
+class Product(Base):
+    __tablename__ = "products"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), index=True)
+    name: Mapped[str] = mapped_column(String(200), index=True)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    product_type: Mapped[str] = mapped_column(String(30), default="saas_plan")  # saas_plan|service|one_time|retainer|hourly|add_on
+    pricing_model: Mapped[str] = mapped_column(String(20), default="monthly")  # one_time|monthly|yearly|hourly|usage
+    price_minor: Mapped[int] = mapped_column(Integer, default=0)
+    currency: Mapped[str] = mapped_column(String(3), default="EUR")
+    setup_fee_minor: Mapped[int] = mapped_column(Integer, default=0)
+    trial_days: Mapped[int] = mapped_column(Integer, default=0)
+    vat_rate_bps: Mapped[int] = mapped_column(Integer, default=0)  # basis points, e.g. 2700 = 27%
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
+    external_price_id: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    sort_order: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+class Pipeline(Base):
+    __tablename__ = "pipelines"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), index=True)
+    name: Mapped[str] = mapped_column(String(200))
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    is_default: Mapped[bool] = mapped_column(Boolean, default=False)
+    status: Mapped[str] = mapped_column(String(20), default="active", index=True)  # active|archived
+    sort_order: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    stages = relationship("PipelineStage", back_populates="pipeline", cascade="all, delete-orphan", order_by="PipelineStage.sort_order")
+
+class PipelineStage(Base):
+    __tablename__ = "pipeline_stages"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(String(36), index=True)
+    pipeline_id: Mapped[str] = mapped_column(ForeignKey("pipelines.id", ondelete="CASCADE"), index=True)
+    name: Mapped[str] = mapped_column(String(160))
+    color: Mapped[str] = mapped_column(String(7), default="#9CA3AF")
+    sort_order: Mapped[int] = mapped_column(Integer, default=0)
+    probability: Mapped[int] = mapped_column(Integer, default=10)
+    is_won: Mapped[bool] = mapped_column(Boolean, default=False)
+    is_lost: Mapped[bool] = mapped_column(Boolean, default=False)
+    stale_after_days: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    pipeline = relationship("Pipeline", back_populates="stages")
+
+class ExitReason(Base):
+    __tablename__ = "exit_reasons"
+    __table_args__ = (UniqueConstraint("business_id", "name", name="uq_exit_reason_business_name"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), index=True)
+    name: Mapped[str] = mapped_column(String(160))
+    category: Mapped[str] = mapped_column(String(40), default="other", index=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    sort_order: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+class Deal(Base):
+    __tablename__ = "deals"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), index=True)
+    pipeline_id: Mapped[str] = mapped_column(ForeignKey("pipelines.id", ondelete="RESTRICT"), index=True)
+    stage_id: Mapped[str] = mapped_column(ForeignKey("pipeline_stages.id", ondelete="RESTRICT"), index=True)
+    contact_business_id: Mapped[str | None] = mapped_column(ForeignKey("contact_businesses.id", ondelete="SET NULL"), index=True, nullable=True)
+    company_id: Mapped[str | None] = mapped_column(ForeignKey("companies.id", ondelete="SET NULL"), index=True, nullable=True)
+    owner_user_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
+    title: Mapped[str] = mapped_column(String(300))
+    status: Mapped[str] = mapped_column(String(20), default="open", index=True)  # open|won|lost|disqualified|archived
+    currency: Mapped[str] = mapped_column(String(3), default="EUR")
+    probability: Mapped[int] = mapped_column(Integer, default=10)
+    expected_close_date: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    source: Mapped[str | None] = mapped_column(String(120), index=True, nullable=True)
+    next_action: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    next_action_date: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    stage_entered_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    won_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    won_reason: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    # Phase 5/10 hooks set when won; no finance/project records are faked here.
+    subscription_status: Mapped[str | None] = mapped_column(String(30), nullable=True)
+    project_status: Mapped[str | None] = mapped_column(String(30), nullable=True)
+    exit_reason_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    exit_category: Mapped[str | None] = mapped_column(String(40), index=True, nullable=True)
+    exit_note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    line_items = relationship("DealLineItem", back_populates="deal", cascade="all, delete-orphan")
+
+class DealLineItem(Base):
+    __tablename__ = "deal_line_items"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(String(36), index=True)
+    deal_id: Mapped[str] = mapped_column(ForeignKey("deals.id", ondelete="CASCADE"), index=True)
+    product_id: Mapped[str | None] = mapped_column(ForeignKey("products.id", ondelete="SET NULL"), index=True, nullable=True)
+    name: Mapped[str] = mapped_column(String(240))  # snapshot
+    quantity: Mapped[int] = mapped_column(Integer, default=1)
+    unit_price_minor: Mapped[int] = mapped_column(Integer, default=0)  # snapshot
+    currency: Mapped[str] = mapped_column(String(3), default="EUR")
+    interval: Mapped[str] = mapped_column(String(20), default="monthly")  # one_time|monthly|yearly|hourly|usage
+    discount_percent: Mapped[int] = mapped_column(Integer, default=0)
+    setup_fee_minor: Mapped[int] = mapped_column(Integer, default=0)
+    trial_days: Mapped[int] = mapped_column(Integer, default=0)
+    sort_order: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    deal = relationship("Deal", back_populates="line_items")
+
+class DealStageHistory(Base):
+    """Immutable: rows are only inserted, never updated/deleted by app code."""
+    __tablename__ = "deal_stage_history"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(String(36), index=True)
+    deal_id: Mapped[str] = mapped_column(ForeignKey("deals.id", ondelete="CASCADE"), index=True)
+    pipeline_id: Mapped[str] = mapped_column(String(36), index=True)
+    from_stage_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    to_stage_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    from_stage_name: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    to_stage_name: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    actor_user_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    duration_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)  # time in previous stage
+    note: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, index=True)
+
+class DealExit(Base):
+    """One row per exit (lost/disqualified/archived/deleted); feeds funnel + AI summary."""
+    __tablename__ = "deal_exits"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(String(36), index=True)
+    deal_id: Mapped[str] = mapped_column(ForeignKey("deals.id", ondelete="CASCADE"), index=True)
+    exit_type: Mapped[str] = mapped_column(String(20), index=True)  # lost|disqualified|archived|deleted
+    exit_stage_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    exit_stage_name: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    reason_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    reason_name: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    category: Mapped[str] = mapped_column(String(40), index=True)
+    note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    competitor: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    follow_up_date: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    actor_user_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, index=True)
+
+class DealTag(Base):
+    __tablename__ = "deal_tags"; __table_args__ = (UniqueConstraint("deal_id", "tag_id"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(String(36), index=True)
+    deal_id: Mapped[str] = mapped_column(ForeignKey("deals.id", ondelete="CASCADE"), index=True)
+    tag_id: Mapped[str] = mapped_column(ForeignKey("tags.id", ondelete="CASCADE"), index=True)
+
+class DealNote(Base):
+    __tablename__ = "deal_notes"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(String(36), index=True)
+    deal_id: Mapped[str] = mapped_column(ForeignKey("deals.id", ondelete="CASCADE"), index=True)
+    author_user_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    body: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+class DealActivity(Base):
+    __tablename__ = "deal_activities"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(String(36), index=True)
+    deal_id: Mapped[str] = mapped_column(ForeignKey("deals.id", ondelete="CASCADE"), index=True)
+    activity_type: Mapped[str] = mapped_column(String(30), default="follow_up")  # call|email|meeting|follow_up|task|other
+    title: Mapped[str] = mapped_column(String(300))
+    due_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    owner_user_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+# ---- Phase 5: subscriptions, invoices, payments, expenses ----
+class Subscription(Base):
+    """Recurring billing agreement; price fields are snapshots (catalog changes
+    never rewrite an existing subscription). Money = minor units + currency."""
+    __tablename__ = "subscriptions"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), index=True)
+    contact_business_id: Mapped[str | None] = mapped_column(ForeignKey("contact_businesses.id", ondelete="SET NULL"), index=True, nullable=True)
+    company_id: Mapped[str | None] = mapped_column(ForeignKey("companies.id", ondelete="SET NULL"), index=True, nullable=True)
+    product_id: Mapped[str | None] = mapped_column(ForeignKey("products.id", ondelete="SET NULL"), index=True, nullable=True)
+    deal_id: Mapped[str | None] = mapped_column(ForeignKey("deals.id", ondelete="SET NULL"), index=True, nullable=True)
+    owner_user_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)  # salesperson
+    name: Mapped[str] = mapped_column(String(240))  # plan name snapshot
+    status: Mapped[str] = mapped_column(String(20), default="active", index=True)  # trial|active|past_due|paused|cancelled
+    interval: Mapped[str] = mapped_column(String(20), default="monthly")  # monthly|yearly
+    unit_price_minor: Mapped[int] = mapped_column(Integer, default=0)
+    quantity: Mapped[int] = mapped_column(Integer, default=1)
+    discount_percent: Mapped[int] = mapped_column(Integer, default=0)
+    currency: Mapped[str] = mapped_column(String(3), default="EUR")
+    vat_rate_bps: Mapped[int] = mapped_column(Integer, default=0)
+    start_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    trial_end_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    current_period_start: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    current_period_end: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    next_billing_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True, nullable=True)
+    cancel_at_period_end: Mapped[bool] = mapped_column(Boolean, default=False)
+    cancelled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    cancel_reason: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    external_subscription_id: Mapped[str | None] = mapped_column(String(160), index=True, nullable=True)  # Stripe later
+    source: Mapped[str | None] = mapped_column(String(60), index=True, nullable=True)  # manual|won_deal|sample_seed
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+class SubscriptionEvent(Base):
+    """History + dunning records for a subscription (append-only)."""
+    __tablename__ = "subscription_events"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(String(36), index=True)
+    subscription_id: Mapped[str] = mapped_column(ForeignKey("subscriptions.id", ondelete="CASCADE"), index=True)
+    event_type: Mapped[str] = mapped_column(String(40), index=True)  # created|paused|resumed|cancelled|plan_changed|payment_failed|dunning|renewed|trial_ended
+    details: Mapped[str | None] = mapped_column(Text, nullable=True)  # JSON
+    actor_user_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, index=True)
+
+class InvoiceSequence(Base):
+    """Per-business invoice numbering counter (locked row on allocation)."""
+    __tablename__ = "invoice_sequences"
+    business_id: Mapped[str] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), primary_key=True)
+    next_number: Mapped[int] = mapped_column(Integer, default=1)
+
+class Invoice(Base):
+    __tablename__ = "invoices"
+    __table_args__ = (UniqueConstraint("business_id", "number", name="uq_invoice_business_number"),
+                      UniqueConstraint("business_id", "subscription_id", "period_start",
+                                       name="uq_invoice_renewal_period"))
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), index=True)
+    contact_business_id: Mapped[str | None] = mapped_column(ForeignKey("contact_businesses.id", ondelete="SET NULL"), index=True, nullable=True)
+    company_id: Mapped[str | None] = mapped_column(ForeignKey("companies.id", ondelete="SET NULL"), index=True, nullable=True)
+    subscription_id: Mapped[str | None] = mapped_column(ForeignKey("subscriptions.id", ondelete="SET NULL"), index=True, nullable=True)
+    deal_id: Mapped[str | None] = mapped_column(ForeignKey("deals.id", ondelete="SET NULL"), index=True, nullable=True)
+    owner_user_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
+    number: Mapped[str] = mapped_column(String(40), index=True)
+    status: Mapped[str] = mapped_column(String(20), default="draft", index=True)  # draft|sent|partially_paid|paid|overdue|void|refunded
+    currency: Mapped[str] = mapped_column(String(3), default="EUR")
+    issue_date: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    due_date: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    paid_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    period_start: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)  # renewal idempotency
+    subtotal_minor: Mapped[int] = mapped_column(Integer, default=0)
+    vat_minor: Mapped[int] = mapped_column(Integer, default=0)
+    total_minor: Mapped[int] = mapped_column(Integer, default=0)
+    amount_paid_minor: Mapped[int] = mapped_column(Integer, default=0)  # cached from payments (net of refunds)
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    source: Mapped[str | None] = mapped_column(String(60), index=True, nullable=True)  # manual|won_deal|renewal|sample_seed
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    line_items = relationship("InvoiceLineItem", back_populates="invoice", cascade="all, delete-orphan")
+
+class InvoiceLineItem(Base):
+    __tablename__ = "invoice_line_items"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(String(36), index=True)
+    invoice_id: Mapped[str] = mapped_column(ForeignKey("invoices.id", ondelete="CASCADE"), index=True)
+    product_id: Mapped[str | None] = mapped_column(ForeignKey("products.id", ondelete="SET NULL"), index=True, nullable=True)
+    subscription_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
+    name: Mapped[str] = mapped_column(String(300))  # snapshot
+    quantity: Mapped[int] = mapped_column(Integer, default=1)
+    unit_price_minor: Mapped[int] = mapped_column(Integer, default=0)  # snapshot, net of VAT
+    discount_percent: Mapped[int] = mapped_column(Integer, default=0)
+    vat_rate_bps: Mapped[int] = mapped_column(Integer, default=0)
+    line_subtotal_minor: Mapped[int] = mapped_column(Integer, default=0)
+    line_vat_minor: Mapped[int] = mapped_column(Integer, default=0)
+    line_total_minor: Mapped[int] = mapped_column(Integer, default=0)
+    sort_order: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    invoice = relationship("Invoice", back_populates="line_items")
+
+class Payment(Base):
+    """Source of truth for collected revenue. Refunds are separate rows with
+    status='refunded' and refund_of_payment_id set; collected = succeeded - refunded."""
+    __tablename__ = "payments"
+    __table_args__ = (UniqueConstraint("business_id", "external_id", name="uq_payment_business_external"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), index=True)
+    invoice_id: Mapped[str | None] = mapped_column(ForeignKey("invoices.id", ondelete="SET NULL"), index=True, nullable=True)
+    subscription_id: Mapped[str | None] = mapped_column(ForeignKey("subscriptions.id", ondelete="SET NULL"), index=True, nullable=True)
+    contact_business_id: Mapped[str | None] = mapped_column(ForeignKey("contact_businesses.id", ondelete="SET NULL"), index=True, nullable=True)
+    company_id: Mapped[str | None] = mapped_column(ForeignKey("companies.id", ondelete="SET NULL"), index=True, nullable=True)
+    owner_user_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)  # salesperson attribution
+    amount_minor: Mapped[int] = mapped_column(Integer)
+    currency: Mapped[str] = mapped_column(String(3), default="EUR")
+    method: Mapped[str] = mapped_column(String(30), default="manual")  # card|bank_transfer|cash|stripe|manual
+    status: Mapped[str] = mapped_column(String(20), default="succeeded", index=True)  # succeeded|failed|pending|refunded
+    paid_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, index=True)
+    external_id: Mapped[str | None] = mapped_column(String(160), index=True, nullable=True)
+    refund_of_payment_id: Mapped[str | None] = mapped_column(ForeignKey("payments.id", ondelete="SET NULL"), index=True, nullable=True)
+    description: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    source: Mapped[str | None] = mapped_column(String(60), index=True, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+class Expense(Base):
+    __tablename__ = "expenses"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), index=True)
+    category: Mapped[str] = mapped_column(String(120), index=True)
+    vendor: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    amount_minor: Mapped[int] = mapped_column(Integer)
+    currency: Mapped[str] = mapped_column(String(3), default="EUR")
+    expense_date: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, index=True)
+    recurring_interval: Mapped[str] = mapped_column(String(20), default="none")  # none|monthly|yearly
+    project_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)  # Phase 10 profitability link
+    receipt_note: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    source: Mapped[str | None] = mapped_column(String(60), index=True, nullable=True)
+    created_by_user_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+# ---- Phase 7: email sending (accounts, campaigns, cold sequences) ----
+class SendingAccount(Base):
+    """SMTP sending account per business. Password stored Fernet-encrypted,
+    never returned by the API (only has_password)."""
+    __tablename__ = "sending_accounts"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), index=True)
+    name: Mapped[str] = mapped_column(String(160))
+    provider: Mapped[str] = mapped_column(String(30), default="smtp")  # smtp (SES/Resend adapters later)
+    host: Mapped[str] = mapped_column(String(240), default="localhost")
+    port: Mapped[int] = mapped_column(Integer, default=1025)
+    username: Mapped[str | None] = mapped_column(String(240), nullable=True)
+    password_encrypted: Mapped[str | None] = mapped_column(Text, nullable=True)
+    use_tls: Mapped[bool] = mapped_column(Boolean, default=False)
+    use_ssl: Mapped[bool] = mapped_column(Boolean, default=False)
+    from_name: Mapped[str] = mapped_column(String(160), default="")
+    from_email: Mapped[str] = mapped_column(String(320))
+    reply_to: Mapped[str | None] = mapped_column(String(320), nullable=True)
+    daily_limit: Mapped[int] = mapped_column(Integer, default=50)
+    warmup_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    warmup_start_cap: Mapped[int] = mapped_column(Integer, default=10)
+    warmup_daily_increment: Mapped[int] = mapped_column(Integer, default=5)
+    warmup_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    health_status: Mapped[str] = mapped_column(String(20), default="unknown", index=True)  # unknown|ok|error|disabled
+    health_message: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    last_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
+    source: Mapped[str | None] = mapped_column(String(60), index=True, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+class SendingDomain(Base):
+    __tablename__ = "sending_domains"
+    __table_args__ = (UniqueConstraint("business_id", "domain", name="uq_domain_business"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), index=True)
+    domain: Mapped[str] = mapped_column(String(240))
+    dkim_selector: Mapped[str] = mapped_column(String(80), default="default")
+    spf_status: Mapped[str] = mapped_column(String(20), default="unknown")  # unknown|ok|missing|error
+    dkim_status: Mapped[str] = mapped_column(String(20), default="unknown")
+    dmarc_status: Mapped[str] = mapped_column(String(20), default="unknown")
+    spf_record: Mapped[str | None] = mapped_column(Text, nullable=True)
+    dkim_record: Mapped[str | None] = mapped_column(Text, nullable=True)
+    dmarc_record: Mapped[str | None] = mapped_column(Text, nullable=True)
+    last_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
+
+class EmailTemplate(Base):
+    __tablename__ = "email_templates"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), index=True)
+    name: Mapped[str] = mapped_column(String(200))
+    subject: Mapped[str] = mapped_column(String(500), default="")
+    body_html: Mapped[str] = mapped_column(Text, default="")
+    body_text: Mapped[str] = mapped_column(Text, default="")
+    category: Mapped[str] = mapped_column(String(60), default="general")
+    created_by_user_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    source: Mapped[str | None] = mapped_column(String(60), index=True, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+class Suppression(Base):
+    """Per-business do-not-email list; checked before EVERY send."""
+    __tablename__ = "email_suppressions"
+    __table_args__ = (UniqueConstraint("business_id", "email", name="uq_suppression_business_email"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), index=True)
+    email: Mapped[str] = mapped_column(String(320), index=True)
+    reason: Mapped[str] = mapped_column(String(30), index=True)  # unsubscribe|bounce|complaint|manual
+    details: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    contact_business_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+class EmailCampaign(Base):
+    __tablename__ = "email_campaigns"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), index=True)
+    name: Mapped[str] = mapped_column(String(200))
+    status: Mapped[str] = mapped_column(String(20), default="draft", index=True)  # draft|scheduled|sending|sent|paused|cancelled
+    sending_account_id: Mapped[str | None] = mapped_column(ForeignKey("sending_accounts.id", ondelete="SET NULL"), index=True, nullable=True)
+    template_id: Mapped[str | None] = mapped_column(ForeignKey("email_templates.id", ondelete="SET NULL"), nullable=True)
+    subject: Mapped[str] = mapped_column(String(500), default="")
+    subject_b: Mapped[str | None] = mapped_column(String(500), nullable=True)  # A/B subject test
+    ab_split_percent: Mapped[int] = mapped_column(Integer, default=50)  # % receiving variant B
+    body_html: Mapped[str] = mapped_column(Text, default="")
+    body_text: Mapped[str] = mapped_column(Text, default="")
+    audience_type: Mapped[str] = mapped_column(String(20), default="all_subscribed")  # all_subscribed|list|tag|segment
+    audience_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    exclude_tag_ids: Mapped[str] = mapped_column(Text, default="[]")  # JSON
+    exclude_list_ids: Mapped[str] = mapped_column(Text, default="[]")
+    track_opens: Mapped[bool] = mapped_column(Boolean, default=True)
+    track_clicks: Mapped[bool] = mapped_column(Boolean, default=True)
+    scheduled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_by_user_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    source: Mapped[str | None] = mapped_column(String(60), index=True, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+class EmailSequence(Base):
+    __tablename__ = "email_sequences"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), index=True)
+    name: Mapped[str] = mapped_column(String(200))
+    status: Mapped[str] = mapped_column(String(20), default="draft", index=True)  # draft|active|paused|archived
+    sending_account_ids: Mapped[str] = mapped_column(Text, default="[]")  # JSON, rotation pool
+    window_start_hour: Mapped[int] = mapped_column(Integer, default=9)
+    window_end_hour: Mapped[int] = mapped_column(Integer, default=17)
+    window_timezone: Mapped[str] = mapped_column(String(64), default="Europe/Budapest")
+    window_weekdays: Mapped[str] = mapped_column(Text, default="[0,1,2,3,4]")  # Mon=0
+    daily_cap: Mapped[int | None] = mapped_column(Integer, nullable=True)  # sequence-level cap
+    stop_on_reply: Mapped[bool] = mapped_column(Boolean, default=True)
+    stop_on_bounce: Mapped[bool] = mapped_column(Boolean, default=True)
+    stop_on_unsubscribe: Mapped[bool] = mapped_column(Boolean, default=True)
+    exclude_customers: Mapped[bool] = mapped_column(Boolean, default=True)
+    track_opens: Mapped[bool] = mapped_column(Boolean, default=True)
+    track_clicks: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_by_user_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    source: Mapped[str | None] = mapped_column(String(60), index=True, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    steps = relationship("SequenceStep", back_populates="sequence", cascade="all, delete-orphan",
+                         order_by="SequenceStep.sort_order")
+
+class SequenceStep(Base):
+    __tablename__ = "sequence_steps"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(String(36), index=True)
+    sequence_id: Mapped[str] = mapped_column(ForeignKey("email_sequences.id", ondelete="CASCADE"), index=True)
+    sort_order: Mapped[int] = mapped_column(Integer, default=0)
+    delay_days: Mapped[int] = mapped_column(Integer, default=0)
+    delay_hours: Mapped[int] = mapped_column(Integer, default=0)
+    subject: Mapped[str] = mapped_column(String(500), default="")
+    body_html: Mapped[str] = mapped_column(Text, default="")
+    body_text: Mapped[str] = mapped_column(Text, default="")
+    subject_b: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    body_html_b: Mapped[str | None] = mapped_column(Text, nullable=True)
+    body_text_b: Mapped[str | None] = mapped_column(Text, nullable=True)
+    ab_split_percent: Mapped[int] = mapped_column(Integer, default=50)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    sequence = relationship("EmailSequence", back_populates="steps")
+
+class SequenceEnrollment(Base):
+    __tablename__ = "sequence_enrollments"
+    __table_args__ = (UniqueConstraint("sequence_id", "contact_business_id", name="uq_enrollment_seq_contact"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(String(36), index=True)
+    sequence_id: Mapped[str] = mapped_column(ForeignKey("email_sequences.id", ondelete="CASCADE"), index=True)
+    contact_business_id: Mapped[str] = mapped_column(ForeignKey("contact_businesses.id", ondelete="CASCADE"), index=True)
+    status: Mapped[str] = mapped_column(String(20), default="active", index=True)
+    # active|replied|bounced|unsubscribed|completed|stopped
+    current_step_order: Mapped[int] = mapped_column(Integer, default=0)
+    next_send_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True, nullable=True)
+    stopped_reason: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    enrolled_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
+
+class EmailSend(Base):
+    """Per-recipient send record; dedupe_key makes queue retries idempotent."""
+    __tablename__ = "email_sends"
+    __table_args__ = (UniqueConstraint("dedupe_key", name="uq_email_send_dedupe"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(String(36), index=True)
+    campaign_id: Mapped[str | None] = mapped_column(ForeignKey("email_campaigns.id", ondelete="SET NULL"), index=True, nullable=True)
+    sequence_id: Mapped[str | None] = mapped_column(ForeignKey("email_sequences.id", ondelete="SET NULL"), index=True, nullable=True)
+    step_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
+    enrollment_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
+    sending_account_id: Mapped[str | None] = mapped_column(ForeignKey("sending_accounts.id", ondelete="SET NULL"), index=True, nullable=True)
+    contact_business_id: Mapped[str | None] = mapped_column(ForeignKey("contact_businesses.id", ondelete="SET NULL"), index=True, nullable=True)
+    to_email: Mapped[str] = mapped_column(String(320), index=True)
+    subject: Mapped[str] = mapped_column(String(500), default="")
+    variant: Mapped[str] = mapped_column(String(1), default="A")  # A|B
+    status: Mapped[str] = mapped_column(String(30), default="queued", index=True)
+    # queued|sent|delivered|bounced|complained|failed|skipped_suppressed|skipped_status
+    dedupe_key: Mapped[str] = mapped_column(String(200))
+    message_id: Mapped[str | None] = mapped_column(String(300), index=True, nullable=True)
+    error: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    opened_count: Mapped[int] = mapped_column(Integer, default=0)
+    clicked_count: Mapped[int] = mapped_column(Integer, default=0)
+    first_opened_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    first_clicked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    replied_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True, nullable=True)
+    reply_count: Mapped[int] = mapped_column(Integer, default=0)
+    queued_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+class EmailJob(Base):
+    """DB-backed job queue (worker polls; Redis/ARQ can replace transport later)."""
+    __tablename__ = "email_jobs"
+    __table_args__ = (UniqueConstraint("dedupe_key", name="uq_email_job_dedupe"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(String(36), index=True)
+    job_type: Mapped[str] = mapped_column(String(40), index=True)  # campaign_send|sequence_step
+    payload: Mapped[str] = mapped_column(Text, default="{}")  # JSON ids
+    dedupe_key: Mapped[str] = mapped_column(String(200))
+    status: Mapped[str] = mapped_column(String(20), default="pending", index=True)  # pending|running|done|failed
+    run_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, index=True)
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    last_error: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
+
+# ---- Phase 8: unified inbox + reply sync ----
+class Mailbox(Base):
+    """IMAP mailbox per business; password Fernet-encrypted, never returned."""
+    __tablename__ = "mailboxes"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), index=True)
+    name: Mapped[str] = mapped_column(String(160))
+    email_address: Mapped[str] = mapped_column(String(320), index=True)
+    imap_host: Mapped[str] = mapped_column(String(240), default="localhost")
+    imap_port: Mapped[int] = mapped_column(Integer, default=993)
+    imap_username: Mapped[str | None] = mapped_column(String(240), nullable=True)
+    password_encrypted: Mapped[str | None] = mapped_column(Text, nullable=True)
+    use_ssl: Mapped[bool] = mapped_column(Boolean, default=True)
+    folder: Mapped[str] = mapped_column(String(120), default="INBOX")
+    sending_account_id: Mapped[str | None] = mapped_column(ForeignKey("sending_accounts.id", ondelete="SET NULL"), index=True, nullable=True)
+    create_contacts: Mapped[bool] = mapped_column(Boolean, default=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
+    sync_status: Mapped[str] = mapped_column(String(20), default="unknown", index=True)  # unknown|ok|error|disabled
+    sync_message: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    last_synced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_uid: Mapped[int] = mapped_column(Integer, default=0)
+    uid_validity: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    source: Mapped[str | None] = mapped_column(String(60), index=True, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+class Conversation(Base):
+    __tablename__ = "conversations"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), index=True)
+    mailbox_id: Mapped[str | None] = mapped_column(ForeignKey("mailboxes.id", ondelete="SET NULL"), index=True, nullable=True)
+    contact_business_id: Mapped[str | None] = mapped_column(ForeignKey("contact_businesses.id", ondelete="SET NULL"), index=True, nullable=True)
+    deal_id: Mapped[str | None] = mapped_column(ForeignKey("deals.id", ondelete="SET NULL"), index=True, nullable=True)
+    campaign_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
+    sequence_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
+    enrollment_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
+    email_send_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
+    subject: Mapped[str] = mapped_column(String(500), default="")
+    normalized_subject: Mapped[str] = mapped_column(String(500), default="", index=True)
+    participant_email: Mapped[str | None] = mapped_column(String(320), index=True, nullable=True)
+    participant_name: Mapped[str | None] = mapped_column(String(240), nullable=True)
+    status: Mapped[str] = mapped_column(String(20), default="open", index=True)  # open|archived|snoozed
+    classification: Mapped[str] = mapped_column(String(30), default="needs_review", index=True)
+    # interested|question|not_interested|auto_reply|other|needs_review
+    classification_source: Mapped[str] = mapped_column(String(20), default="heuristic")  # heuristic|manual|ai
+    ai_classification: Mapped[str | None] = mapped_column(String(30), nullable=True)  # Phase 11
+    ai_confidence: Mapped[int | None] = mapped_column(Integer, nullable=True)  # 0-100, Phase 11
+    suggested_reply: Mapped[str | None] = mapped_column(Text, nullable=True)  # Phase 11
+    ai_extracted: Mapped[str | None] = mapped_column(Text, nullable=True)  # JSON: meeting/objection/etc
+    ai_classified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    assigned_user_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
+    labels: Mapped[str] = mapped_column(Text, default="[]")  # JSON list of strings
+    unread_count: Mapped[int] = mapped_column(Integer, default=0)
+    needs_reply: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+    is_starred: Mapped[bool] = mapped_column(Boolean, default=False)
+    snoozed_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_message_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, index=True)
+    last_inbound_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    source: Mapped[str | None] = mapped_column(String(60), index=True, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+class InboxMessage(Base):
+    __tablename__ = "inbox_messages"
+    __table_args__ = (UniqueConstraint("business_id", "message_id", name="uq_inbox_message_business_mid"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(String(36), index=True)
+    conversation_id: Mapped[str] = mapped_column(ForeignKey("conversations.id", ondelete="CASCADE"), index=True)
+    mailbox_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
+    direction: Mapped[str] = mapped_column(String(20), index=True)  # inbound|outbound|internal
+    from_email: Mapped[str] = mapped_column(String(320), default="")
+    from_name: Mapped[str | None] = mapped_column(String(240), nullable=True)
+    to_emails: Mapped[str] = mapped_column(Text, default="[]")  # JSON
+    cc_emails: Mapped[str] = mapped_column(Text, default="[]")  # JSON
+    subject: Mapped[str] = mapped_column(String(500), default="")
+    body_text: Mapped[str] = mapped_column(Text, default="")
+    body_html: Mapped[str] = mapped_column(Text, default="")  # allowlist-sanitized only
+    snippet: Mapped[str] = mapped_column(String(300), default="")
+    message_id: Mapped[str | None] = mapped_column(String(300), index=True, nullable=True)
+    in_reply_to: Mapped[str | None] = mapped_column(String(300), index=True, nullable=True)
+    references: Mapped[str] = mapped_column(Text, default="[]")  # JSON message-ids
+    headers: Mapped[str] = mapped_column(Text, default="{}")  # JSON subset, untrusted
+    attachments: Mapped[str] = mapped_column(Text, default="[]")  # JSON metadata only
+    classification: Mapped[str | None] = mapped_column(String(30), nullable=True)
+    is_auto_reply: Mapped[bool] = mapped_column(Boolean, default=False)
+    status: Mapped[str] = mapped_column(String(20), default="received", index=True)
+    # received|sent|scheduled|failed|note
+    email_send_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
+    sending_account_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    author_user_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    scheduled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True, nullable=True)
+    sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    received_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+class Notification(Base):
+    __tablename__ = "notifications"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(String(36), index=True)
+    user_id: Mapped[str] = mapped_column(String(36), index=True)
+    notification_type: Mapped[str] = mapped_column(String(40), index=True)  # new_reply|...
+    title: Mapped[str] = mapped_column(String(300))
+    body: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    entity_type: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    entity_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
+    link_url: Mapped[str | None] = mapped_column(String(500), nullable=True)  # Phase 13 deep link
+    dedupe_key: Mapped[str | None] = mapped_column(String(240), unique=True, index=True, nullable=True)
+    is_read: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, index=True)
+
+# ---- Phase 9: automations ----
+class Automation(Base):
+    __tablename__ = "automations"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), index=True)
+    name: Mapped[str] = mapped_column(String(200), index=True)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    status: Mapped[str] = mapped_column(String(20), default="draft", index=True)  # draft|active|paused
+    trigger_type: Mapped[str] = mapped_column(String(60), index=True)
+    trigger_config: Mapped[str] = mapped_column(Text, default="{}")  # JSON
+    conditions: Mapped[str] = mapped_column(Text, default="{}")  # JSON {match, conditions[]}
+    steps: Mapped[str] = mapped_column(Text, default="[]")  # JSON ordered steps (branch nests)
+    reentry_policy: Mapped[str] = mapped_column(String(20), default="always")  # once|always|cooldown
+    cooldown_days: Mapped[int] = mapped_column(Integer, default=30)
+    webhook_secret_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    is_template: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+    template_key: Mapped[str | None] = mapped_column(String(80), index=True, nullable=True)
+    source: Mapped[str | None] = mapped_column(String(60), index=True, nullable=True)
+    created_by_user_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+class AutomationEnrollment(Base):
+    __tablename__ = "automation_enrollments"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(String(36), index=True)
+    automation_id: Mapped[str] = mapped_column(ForeignKey("automations.id", ondelete="CASCADE"), index=True)
+    contact_business_id: Mapped[str | None] = mapped_column(ForeignKey("contact_businesses.id", ondelete="SET NULL"), index=True, nullable=True)
+    deal_id: Mapped[str | None] = mapped_column(ForeignKey("deals.id", ondelete="SET NULL"), index=True, nullable=True)
+    status: Mapped[str] = mapped_column(String(20), default="active", index=True)  # active|waiting|completed|failed|stopped
+    current_step_index: Mapped[int] = mapped_column(Integer, default=0)
+    due_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True, nullable=True)
+    context: Mapped[str] = mapped_column(Text, default="{}")  # JSON ids/payload/queue
+    enrolled_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, index=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
+
+class AutomationRun(Base):
+    __tablename__ = "automation_runs"
+    __table_args__ = (UniqueConstraint("automation_id", "event_key", name="uq_automation_run_event"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(String(36), index=True)
+    automation_id: Mapped[str] = mapped_column(ForeignKey("automations.id", ondelete="CASCADE"), index=True)
+    enrollment_id: Mapped[str | None] = mapped_column(ForeignKey("automation_enrollments.id", ondelete="SET NULL"), index=True, nullable=True)
+    contact_business_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
+    deal_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
+    trigger_type: Mapped[str] = mapped_column(String(60), index=True)
+    event_key: Mapped[str] = mapped_column(String(240), index=True)
+    status: Mapped[str] = mapped_column(String(20), default="running", index=True)
+    # running|waiting|completed|failed|skipped|dry_run
+    dry_run: Mapped[bool] = mapped_column(Boolean, default=False)
+    context: Mapped[str] = mapped_column(Text, default="{}")
+    error: Mapped[str | None] = mapped_column(String(1000), nullable=True)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, index=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+class AutomationStepLog(Base):
+    __tablename__ = "automation_step_logs"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(String(36), index=True)
+    run_id: Mapped[str] = mapped_column(ForeignKey("automation_runs.id", ondelete="CASCADE"), index=True)
+    automation_id: Mapped[str] = mapped_column(String(36), index=True)
+    step_index: Mapped[int] = mapped_column(Integer, default=0)
+    step_type: Mapped[str] = mapped_column(String(60), index=True)
+    status: Mapped[str] = mapped_column(String(20), index=True)  # completed|failed|skipped|waiting|would_do
+    attempts: Mapped[int] = mapped_column(Integer, default=1)
+    detail: Mapped[str | None] = mapped_column(Text, nullable=True)  # JSON
+    error: Mapped[str | None] = mapped_column(String(1000), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, index=True)
+
+# ---- Phase 10: projects & tasks ----
+class ProjectTemplate(Base):
+    __tablename__ = "project_templates"
+    __table_args__ = (UniqueConstraint("business_id", "template_key", name="uq_project_template_key"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), index=True)
+    template_key: Mapped[str] = mapped_column(String(80), index=True)
+    name: Mapped[str] = mapped_column(String(200))
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    stages: Mapped[str] = mapped_column(Text, default="[]")  # JSON [{name,color,is_done}]
+    tasks: Mapped[str] = mapped_column(Text, default="[]")  # JSON task templates w/ offsets
+    source: Mapped[str | None] = mapped_column(String(60), index=True, nullable=True)
+    created_by_user_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+class Project(Base):
+    __tablename__ = "projects"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), index=True)
+    contact_business_id: Mapped[str | None] = mapped_column(ForeignKey("contact_businesses.id", ondelete="SET NULL"), index=True, nullable=True)
+    company_id: Mapped[str | None] = mapped_column(ForeignKey("companies.id", ondelete="SET NULL"), index=True, nullable=True)
+    deal_id: Mapped[str | None] = mapped_column(ForeignKey("deals.id", ondelete="SET NULL"), index=True, nullable=True)
+    subscription_id: Mapped[str | None] = mapped_column(ForeignKey("subscriptions.id", ondelete="SET NULL"), index=True, nullable=True)
+    template_id: Mapped[str | None] = mapped_column(ForeignKey("project_templates.id", ondelete="SET NULL"), index=True, nullable=True)
+    owner_user_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
+    name: Mapped[str] = mapped_column(String(240), index=True)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    status: Mapped[str] = mapped_column(String(20), default="planned", index=True)  # planned|active|on_hold|done|archived
+    color: Mapped[str] = mapped_column(String(7), default="#00B14F")
+    start_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    due_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True, nullable=True)
+    budget_minutes: Mapped[int] = mapped_column(Integer, default=0)
+    budget_amount_minor: Mapped[int] = mapped_column(Integer, default=0)
+    hourly_rate_minor: Mapped[int] = mapped_column(Integer, default=0)  # billable
+    cost_rate_minor: Mapped[int] = mapped_column(Integer, default=0)  # internal cost
+    currency: Mapped[str] = mapped_column(String(3), default="EUR")
+    source: Mapped[str | None] = mapped_column(String(60), index=True, nullable=True)
+    created_by_user_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+class ProjectMember(Base):
+    __tablename__ = "project_members"
+    __table_args__ = (UniqueConstraint("project_id", "user_id"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(String(36), index=True)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
+    user_id: Mapped[str] = mapped_column(String(36), index=True)
+    role: Mapped[str] = mapped_column(String(30), default="member")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+class ProjectStage(Base):
+    __tablename__ = "project_stages"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(String(36), index=True)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
+    name: Mapped[str] = mapped_column(String(160))
+    color: Mapped[str] = mapped_column(String(7), default="#9CA3AF")
+    sort_order: Mapped[int] = mapped_column(Integer, default=0)
+    is_done: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+class Task(Base):
+    __tablename__ = "tasks"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), index=True)
+    project_id: Mapped[str | None] = mapped_column(ForeignKey("projects.id", ondelete="SET NULL"), index=True, nullable=True)
+    stage_id: Mapped[str | None] = mapped_column(ForeignKey("project_stages.id", ondelete="SET NULL"), index=True, nullable=True)
+    parent_task_id: Mapped[str | None] = mapped_column(ForeignKey("tasks.id", ondelete="CASCADE"), index=True, nullable=True)
+    contact_business_id: Mapped[str | None] = mapped_column(ForeignKey("contact_businesses.id", ondelete="SET NULL"), index=True, nullable=True)
+    company_id: Mapped[str | None] = mapped_column(ForeignKey("companies.id", ondelete="SET NULL"), index=True, nullable=True)
+    deal_id: Mapped[str | None] = mapped_column(ForeignKey("deals.id", ondelete="SET NULL"), index=True, nullable=True)
+    conversation_id: Mapped[str | None] = mapped_column(ForeignKey("conversations.id", ondelete="SET NULL"), index=True, nullable=True)
+    title: Mapped[str] = mapped_column(String(300), index=True)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    status: Mapped[str] = mapped_column(String(20), default="open", index=True)  # open|in_progress|done|cancelled
+    priority: Mapped[str] = mapped_column(String(20), default="normal", index=True)  # low|normal|high|urgent
+    start_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    due_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True, nullable=True)
+    estimate_minutes: Mapped[int] = mapped_column(Integer, default=0)
+    labels: Mapped[str] = mapped_column(Text, default="[]")  # JSON list[str]
+    custom_fields: Mapped[str] = mapped_column(Text, default="{}")  # JSON object, validated
+    recurring_rule: Mapped[str | None] = mapped_column(Text, nullable=True)  # JSON {freq,interval}
+    recurrence_parent_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
+    sort_order: Mapped[int] = mapped_column(Integer, default=0)
+    source: Mapped[str | None] = mapped_column(String(60), index=True, nullable=True)
+    created_by_user_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    completed_by_user_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    overdue_notified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+class TaskAssignee(Base):
+    __tablename__ = "task_assignees"
+    __table_args__ = (UniqueConstraint("task_id", "user_id"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(String(36), index=True)
+    task_id: Mapped[str] = mapped_column(ForeignKey("tasks.id", ondelete="CASCADE"), index=True)
+    user_id: Mapped[str] = mapped_column(String(36), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+class TaskDependency(Base):
+    """task_id is blocked by blocked_by_task_id."""
+    __tablename__ = "task_dependencies"
+    __table_args__ = (UniqueConstraint("task_id", "blocked_by_task_id"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(String(36), index=True)
+    task_id: Mapped[str] = mapped_column(ForeignKey("tasks.id", ondelete="CASCADE"), index=True)
+    blocked_by_task_id: Mapped[str] = mapped_column(ForeignKey("tasks.id", ondelete="CASCADE"), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+class TaskChecklistItem(Base):
+    __tablename__ = "task_checklist_items"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(String(36), index=True)
+    task_id: Mapped[str] = mapped_column(ForeignKey("tasks.id", ondelete="CASCADE"), index=True)
+    title: Mapped[str] = mapped_column(String(300))
+    is_done: Mapped[bool] = mapped_column(Boolean, default=False)
+    sort_order: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+class TaskComment(Base):
+    __tablename__ = "task_comments"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(String(36), index=True)
+    task_id: Mapped[str] = mapped_column(ForeignKey("tasks.id", ondelete="CASCADE"), index=True)
+    author_user_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    body: Mapped[str] = mapped_column(Text)
+    mentioned_user_ids: Mapped[str] = mapped_column(Text, default="[]")  # JSON
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+class TaskAttachment(Base):
+    __tablename__ = "task_attachments"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(String(36), index=True)
+    task_id: Mapped[str] = mapped_column(ForeignKey("tasks.id", ondelete="CASCADE"), index=True)
+    filename: Mapped[str] = mapped_column(String(300))
+    content_type: Mapped[str] = mapped_column(String(160), default="application/octet-stream")
+    size_bytes: Mapped[int] = mapped_column(Integer, default=0)
+    storage_key: Mapped[str] = mapped_column(String(300), unique=True)  # generated, never user path
+    uploaded_by_user_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+class TimeEntry(Base):
+    __tablename__ = "time_entries"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), index=True)
+    task_id: Mapped[str | None] = mapped_column(ForeignKey("tasks.id", ondelete="SET NULL"), index=True, nullable=True)
+    project_id: Mapped[str | None] = mapped_column(ForeignKey("projects.id", ondelete="SET NULL"), index=True, nullable=True)
+    user_id: Mapped[str] = mapped_column(String(36), index=True)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, index=True)
+    ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)  # null = running timer
+    duration_seconds: Mapped[int] = mapped_column(Integer, default=0)
+    billable: Mapped[bool] = mapped_column(Boolean, default=True)
+    hourly_rate_minor: Mapped[int] = mapped_column(Integer, default=0)  # billable snapshot
+    cost_rate_minor: Mapped[int] = mapped_column(Integer, default=0)  # internal cost snapshot
+    currency: Mapped[str] = mapped_column(String(3), default="EUR")
+    notes: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    source: Mapped[str | None] = mapped_column(String(60), index=True, nullable=True)  # timer|manual
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+# ---- Phase 11: AI via OpenRouter ----
+class AiBusinessSettings(Base):
+    __tablename__ = "ai_business_settings"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), unique=True, index=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    monthly_budget_microusd: Mapped[int] = mapped_column(Integer, default=20000000)  # $20.00
+    auto_classify: Mapped[bool] = mapped_column(Boolean, default=True)
+    suggested_replies: Mapped[bool] = mapped_column(Boolean, default=True)
+    model_overrides: Mapped[str] = mapped_column(Text, default="{}")  # JSON task->model (non-secret)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
+
+class AiUsageLog(Base):
+    """Usage/cost only - never prompt content or secrets."""
+    __tablename__ = "ai_usage_logs"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(String(36), index=True)
+    user_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
+    task: Mapped[str] = mapped_column(String(40), index=True)
+    model: Mapped[str] = mapped_column(String(160))
+    prompt_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    completion_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    total_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    cost_microusd: Mapped[int] = mapped_column(Integer, default=0)
+    status: Mapped[str] = mapped_column(String(20), default="ok", index=True)  # ok|error|invalid_output|blocked
+    latency_ms: Mapped[int] = mapped_column(Integer, default=0)
+    error: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, index=True)
+
+class AiCache(Base):
+    __tablename__ = "ai_cache"
+    __table_args__ = (UniqueConstraint("business_id", "cache_key", name="uq_ai_cache_business_key"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(String(36), index=True)
+    cache_key: Mapped[str] = mapped_column(String(200), index=True)
+    kind: Mapped[str] = mapped_column(String(40), index=True)
+    payload: Mapped[str] = mapped_column(Text, default="{}")  # JSON structured result + source numbers
+    created_by_user_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
+
+# ---- Phase 12: per-business API keys, idempotency, outgoing webhooks ----
+class ApiKey(Base):
+    """Per-business API key. Only SHA-256 hash + display prefix stored; the
+    full key is shown once at create/rotate. Key determines business scope."""
+    __tablename__ = "api_keys"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), index=True)
+    name: Mapped[str] = mapped_column(String(160))
+    prefix: Mapped[str] = mapped_column(String(40), index=True)  # e.g. crm_live_ab12cd34
+    key_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    scopes: Mapped[str] = mapped_column(Text, default="[]")  # JSON list
+    ip_allowlist: Mapped[str] = mapped_column(Text, default="[]")  # JSON list of IP/CIDR
+    rate_limit_per_minute: Mapped[int] = mapped_column(Integer, default=300)
+    usage_count: Mapped[int] = mapped_column(Integer, default=0)
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_used_ip: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_by_user_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
+
+class ApiIdempotencyRecord(Base):
+    """Stored response for Idempotency-Key replays on public API writes."""
+    __tablename__ = "api_idempotency_records"
+    __table_args__ = (UniqueConstraint("business_id", "api_key_id", "idempotency_key",
+                                       "method", "path", name="uq_api_idempotency"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(String(36), index=True)
+    api_key_id: Mapped[str] = mapped_column(ForeignKey("api_keys.id", ondelete="CASCADE"), index=True)
+    idempotency_key: Mapped[str] = mapped_column(String(200), index=True)
+    method: Mapped[str] = mapped_column(String(10))
+    path: Mapped[str] = mapped_column(String(500))
+    request_hash: Mapped[str] = mapped_column(String(64))
+    response_status: Mapped[int] = mapped_column(Integer)
+    response_body: Mapped[str] = mapped_column(Text, default="{}")  # JSON
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, index=True)
+
+class WebhookSubscription(Base):
+    """Outgoing webhook endpoint per business. Secret Fernet-encrypted (needed
+    to sign deliveries), shown once at create/rotate, never returned again."""
+    __tablename__ = "webhook_subscriptions"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), index=True)
+    name: Mapped[str] = mapped_column(String(160))
+    url: Mapped[str] = mapped_column(String(1000))
+    events: Mapped[str] = mapped_column(Text, default="[]")  # JSON list, ["*"] = all
+    secret_encrypted: Mapped[str] = mapped_column(Text)
+    secret_prefix: Mapped[str] = mapped_column(String(40), default="")
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
+    consecutive_failures: Mapped[int] = mapped_column(Integer, default=0)
+    disabled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    disabled_reason: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    last_delivered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_by_user_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+class WebhookDelivery(Base):
+    """One delivery attempt series per (subscription, event); worker retries
+    with backoff. Payload is the exact signed envelope JSON."""
+    __tablename__ = "webhook_deliveries"
+    __table_args__ = (UniqueConstraint("subscription_id", "event_id", name="uq_webhook_delivery_event"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(String(36), index=True)
+    subscription_id: Mapped[str] = mapped_column(ForeignKey("webhook_subscriptions.id", ondelete="CASCADE"), index=True)
+    event_type: Mapped[str] = mapped_column(String(80), index=True)
+    event_id: Mapped[str] = mapped_column(String(300), index=True)
+    payload: Mapped[str] = mapped_column(Text)  # JSON envelope
+    status: Mapped[str] = mapped_column(String(20), default="pending", index=True)  # pending|succeeded|failed|dead
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    next_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True, nullable=True)
+    last_status_code: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    last_error: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    delivered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, index=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
+
+
+# ---- Phase 13: PWA push, preferences, calendar booking ----
+class PushSubscription(Base):
+    """Web-push endpoint per user/device. Keys are the browser subscription
+    keys (not secrets we mint); endpoint is unique so re-subscribing upserts."""
+    __tablename__ = "push_subscriptions"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    endpoint: Mapped[str] = mapped_column(Text, unique=True, index=True)
+    p256dh: Mapped[str] = mapped_column(Text)
+    auth_key: Mapped[str] = mapped_column(Text)
+    user_agent: Mapped[str | None] = mapped_column(String(400), nullable=True)
+    failure_count: Mapped[int] = mapped_column(Integer, default=0)
+    last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
+
+class NotificationPreference(Base):
+    __tablename__ = "notification_preferences"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), unique=True, index=True)
+    push_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    replies: Mapped[bool] = mapped_column(Boolean, default=True)
+    tasks_due: Mapped[bool] = mapped_column(Boolean, default=True)
+    payment_failed: Mapped[bool] = mapped_column(Boolean, default=True)
+    trial_ending: Mapped[bool] = mapped_column(Boolean, default=True)
+    mentions: Mapped[bool] = mapped_column(Boolean, default=True)
+    email_digest: Mapped[str] = mapped_column(String(20), default="off")  # off|daily|weekly (stored; sender later)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
+
+class BookingPage(Base):
+    """Public booking link per business/owner. Availability JSON:
+    [{weekday:0=Mon..6, start:"09:00", end:"17:00"}] in page timezone."""
+    __tablename__ = "booking_pages"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), index=True)
+    owner_user_id: Mapped[str] = mapped_column(String(36), index=True)
+    slug: Mapped[str] = mapped_column(String(120), unique=True, index=True)
+    title: Mapped[str] = mapped_column(String(200))
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    duration_minutes: Mapped[int] = mapped_column(Integer, default=30)
+    buffer_minutes: Mapped[int] = mapped_column(Integer, default=0)
+    timezone: Mapped[str] = mapped_column(String(64), default="Europe/Budapest")
+    availability: Mapped[str] = mapped_column(Text, default="[]")  # JSON windows
+    pipeline_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    stage_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    create_deal: Mapped[bool] = mapped_column(Boolean, default=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+class Booking(Base):
+    __tablename__ = "bookings"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), index=True)
+    booking_page_id: Mapped[str] = mapped_column(ForeignKey("booking_pages.id", ondelete="CASCADE"), index=True)
+    owner_user_id: Mapped[str] = mapped_column(String(36), index=True)
+    contact_business_id: Mapped[str | None] = mapped_column(ForeignKey("contact_businesses.id", ondelete="SET NULL"), index=True, nullable=True)
+    deal_id: Mapped[str | None] = mapped_column(ForeignKey("deals.id", ondelete="SET NULL"), index=True, nullable=True)
+    task_id: Mapped[str | None] = mapped_column(ForeignKey("tasks.id", ondelete="SET NULL"), index=True, nullable=True)
+    invitee_name: Mapped[str] = mapped_column(String(200))
+    invitee_email: Mapped[str] = mapped_column(String(320), index=True)
+    starts_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    ends_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    timezone: Mapped[str] = mapped_column(String(64), default="Europe/Budapest")
+    status: Mapped[str] = mapped_column(String(20), default="booked", index=True)  # booked|cancelled
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    manage_token_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)  # cancel/reschedule link
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
