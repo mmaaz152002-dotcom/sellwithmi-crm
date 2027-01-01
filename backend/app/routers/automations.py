@@ -9,7 +9,8 @@ from sqlalchemy.orm import Session
 from ..audit import audit
 from ..automation_service import (ACTIONS, TRIGGERS, automation_templates,
                                   enroll, process_due_automations,
-                                  run_scheduled_scans, validate_automation)
+                                  run_scheduled_scans, validate_automation,
+                                  validate_automation_detailed)
 from ..db import get_db
 from ..deps import current_user, require_permission
 from ..models import (Automation, AutomationEnrollment, AutomationRun,
@@ -44,15 +45,34 @@ class AutomationPatch(BaseModel):
     cooldown_days: int | None = Field(default=None, ge=0, le=3650)
 
 
+class ValidateIn(BaseModel):
+    trigger_type: str
+    trigger_config: dict = {}
+    conditions: dict = {}
+    steps: list[dict] = []
+
+
 class EnrollIn(BaseModel):
     contact_business_id: str | None = None
     deal_id: str | None = None
     dry_run: bool = False
 
 
-def _validate(data):
-    errors = validate_automation(data["trigger_type"], data.get("trigger_config") or {},
-                                 data.get("conditions") or {}, data.get("steps") or [])
+def _validate(data, db=None, business_id=None):
+    # Drafts/paused: structural validation only, so the canvas can autosave
+    # work-in-progress. Publishing (status=active) additionally requires
+    # every referenced tag/template/pipeline/stage/sequence to exist in
+    # this business (validate_automation_detailed).
+    if data.get("status") == "active" and db is not None:
+        errors = [e["message"] for e in validate_automation_detailed(
+            db, business_id, data["trigger_type"],
+            data.get("trigger_config") or {}, data.get("conditions") or {},
+            data.get("steps") or [])]
+    else:
+        errors = validate_automation(data["trigger_type"],
+                                     data.get("trigger_config") or {},
+                                     data.get("conditions") or {},
+                                     data.get("steps") or [])
     if data.get("status") not in ("draft", "active", "paused"):
         errors.append("status must be draft|active|paused")
     if data.get("reentry_policy") not in ("once", "always", "cooldown"):
@@ -122,6 +142,19 @@ def automation_meta(business_id: str,
             "templates": automation_templates()}
 
 
+@router.post("/api/v1/businesses/{business_id}/automations/validate")
+def validate_draft(business_id: str, body: ValidateIn,
+                   m: Membership = Depends(require_permission("automations.view")),
+                   db: Session = Depends(get_db)):
+    """Dry-run publish validation for the visual builder: structural checks
+    plus business-scoped reference existence. Errors carry path/step_path
+    so the canvas can pin them to nodes. Never writes."""
+    errors = validate_automation_detailed(
+        db, business_id, body.trigger_type, body.trigger_config,
+        body.conditions, body.steps)
+    return {"valid": not errors, "errors": errors}
+
+
 @router.get("/api/v1/businesses/{business_id}/automations")
 def list_automations(business_id: str, status: str | None = None,
                      m: Membership = Depends(require_permission("automations.view")),
@@ -138,7 +171,7 @@ def create_automation(business_id: str, body: AutomationIn,
                       m: Membership = Depends(require_permission("automations.edit")),
                       db: Session = Depends(get_db)):
     data = body.model_dump()
-    _validate(data)
+    _validate(data, db, business_id)
     secret = None
     a = Automation(
         business_id=business_id, name=data["name"], description=data["description"],
@@ -179,7 +212,7 @@ def patch_automation(business_id: str, automation_id: str, body: AutomationPatch
               "steps": data.get("steps", json.loads(a.steps or "[]")),
               "status": data.get("status", a.status),
               "reentry_policy": data.get("reentry_policy", a.reentry_policy)}
-    _validate(merged)
+    _validate(merged, db, business_id)
     secret = None
     for key, value in data.items():
         if key in ("trigger_config", "conditions", "steps"):

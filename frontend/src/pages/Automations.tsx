@@ -1,8 +1,9 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowDown, ArrowUp, Copy, Pause, Play, Plus, Trash2, X, Zap } from "lucide-react";
+import { Copy, Pause, Play, Plus, Trash2, X, Zap } from "lucide-react";
 import { api } from "../lib/api";
 import { useAuth } from "../lib/auth";
+import AutomationCanvas from "../components/AutomationCanvas";
 
 type Step = { type: string; config: Record<string, any> };
 type Automation = { id: string; name: string; description?: string; status: string;
@@ -44,6 +45,7 @@ function Modal({ title, onClose, children }: { title: string; onClose: () => voi
 export default function AutomationsPage() {
   const { businessId } = useAuth();
   const [tab, setTab] = useState<"list" | "templates" | "runs">("list");
+  const [editing, setEditing] = useState<Automation | null | "new">(null);
   if (!businessId || businessId === "all")
     return <div className="card p-8 text-center">
       <Zap className="mx-auto text-[#00B14F]" size={32} />
@@ -64,9 +66,13 @@ export default function AutomationsPage() {
           {t === "list" ? "Automations" : t === "templates" ? "Template gallery" : "Run history"}
         </button>)}
     </div>
-    {tab === "list" && <AutomationList businessId={businessId} />}
-    {tab === "templates" && <Templates businessId={businessId} />}
+    {tab === "list" && <AutomationList businessId={businessId} onEdit={setEditing} />}
+    {tab === "templates" && <Templates businessId={businessId}
+      onCloned={(a) => { setTab("list"); setEditing(a); }} />}
     {tab === "runs" && <Runs businessId={businessId} />}
+    {editing && <AutomationCanvas businessId={businessId}
+      automation={editing === "new" ? null : editing}
+      onClose={() => setEditing(null)} />}
   </div>;
 }
 
@@ -91,16 +97,19 @@ const useAuto = <T,>(businessId: string, key: string, path: string) =>
   useQuery({ queryKey: ["automations", key, businessId],
     queryFn: () => api.get<T>(`/api/v1/businesses/${businessId}/${path}`) });
 
-function AutomationList({ businessId }: { businessId: string }) {
+function AutomationList({ businessId, onEdit }: { businessId: string;
+  onEdit: (a: Automation | "new") => void }) {
   const qc = useQueryClient();
   const list = useAuto<Automation[]>(businessId, "list", "automations");
-  const [editing, setEditing] = useState<Automation | null | "new">(null);
   const [testFor, setTestFor] = useState<Automation | null>(null);
   const invalidate = () => qc.invalidateQueries({ queryKey: ["automations"] });
+  const [toggleErr, setToggleErr] = useState("");
   const toggle = useMutation({
     mutationFn: (a: Automation) => api.patch(`/api/v1/businesses/${businessId}/automations/${a.id}`,
       { status: a.status === "active" ? "paused" : "active" }),
-    onSuccess: invalidate });
+    onSuccess: () => { setToggleErr(""); invalidate(); },
+    onError: (e) => setToggleErr(e instanceof Error
+      ? `Cannot publish yet: ${e.message} — open the builder to fix it.` : "Failed") });
   const clone = useMutation({
     mutationFn: (a: Automation) => api.post(`/api/v1/businesses/${businessId}/automations/${a.id}/clone`),
     onSuccess: invalidate });
@@ -110,8 +119,9 @@ function AutomationList({ businessId }: { businessId: string }) {
   if (list.isLoading) return <p className="mt-6 text-sm">Loading automations…</p>;
   if (list.error) return <p className="mt-6 text-sm text-[#B91C1C]">{String(list.error)}</p>;
   return <div className="mt-5">
-    <button className="btn-primary flex items-center gap-1" onClick={() => setEditing("new")}>
+    <button className="btn-primary flex items-center gap-1" onClick={() => onEdit("new")}>
       <Plus size={16} /> New automation</button>
+    {toggleErr && <p className="text-sm text-[#B91C1C] mt-3">{toggleErr}</p>}
     {!list.data?.length && <div className="card p-8 text-center mt-4">
       <p className="font-semibold">No automations yet</p>
       <p className="text-sm text-[#555]">Clone a template or build your first automation.</p></div>}
@@ -132,7 +142,7 @@ function AutomationList({ businessId }: { businessId: string }) {
           <button className="btn-ghost" onClick={() => toggle.mutate(a)}>
             {a.status === "active" ? <><Pause size={14} /> Pause</> : <><Play size={14} /> Activate</>}
           </button>
-          <button className="btn-ghost" onClick={() => setEditing(a)}>Edit builder</button>
+          <button className="btn-ghost" onClick={() => onEdit(a)}>Open builder</button>
           <button className="btn-ghost" onClick={() => setTestFor(a)}>Test / enroll</button>
           <button className="btn-ghost" onClick={() => clone.mutate(a)}><Copy size={14} /> Clone</button>
           <button className="btn-ghost text-[#B91C1C]" aria-label={`Delete ${a.name}`}
@@ -141,32 +151,29 @@ function AutomationList({ businessId }: { businessId: string }) {
         </div>
       </div>)}
     </div>
-    {editing && <Builder businessId={businessId}
-      automation={editing === "new" ? null : editing}
-      onClose={() => setEditing(null)} onSaved={() => { setEditing(null); invalidate(); }} />}
     {testFor && <TestEnroll businessId={businessId} automation={testFor}
       onClose={() => setTestFor(null)} />}
   </div>;
 }
 
-function Templates({ businessId }: { businessId: string }) {
+function Templates({ businessId, onCloned }: { businessId: string;
+  onCloned: (a: Automation) => void }) {
   const qc = useQueryClient();
   const meta = useAuto<{ templates: Template[] }>(businessId, "meta", "automations/meta");
   const clone = useMutation({
     mutationFn: (key: string) =>
-      api.post(`/api/v1/businesses/${businessId}/automations/templates/${key}/clone`),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["automations"] }) });
+      api.post<Automation>(`/api/v1/businesses/${businessId}/automations/templates/${key}/clone`),
+    onSuccess: (a) => { qc.invalidateQueries({ queryKey: ["automations"] }); onCloned(a); } });
   if (meta.isLoading) return <p className="mt-6 text-sm">Loading templates…</p>;
   return <div className="grid gap-4 mt-5 md:grid-cols-2">
     {meta.data?.templates.map(t => <div key={t.key} className="card p-5">
       <p className="font-semibold">{t.name}</p>
       <p className="text-sm text-[#555] mt-1">{t.description}</p>
       <p className="text-xs text-[#777] mt-2">Trigger: {t.trigger_type.replaceAll("_", " ")} ·
-        clones as draft, never auto-active</p>
+        clones as draft and opens in the visual builder, never auto-active</p>
       <button className="btn-primary mt-4" disabled={clone.isPending}
         onClick={() => clone.mutate(t.key)}>Clone template</button>
     </div>)}
-    {clone.isSuccess && <p className="text-sm text-[#007A38]">Template cloned as draft — see Automations tab.</p>}
   </div>;
 }
 
@@ -239,175 +246,5 @@ function TestEnroll({ businessId, automation, onClose }: { businessId: string;
         {s.error && <p className="text-xs text-[#B91C1C]">{s.error}</p>}
       </div>)}
     </div>}
-  </Modal>;
-}
-
-const STEP_FIELDS: Record<string, [string, string][]> = {
-  add_tag: [["tag_name", "Tag name"]], remove_tag: [["tag_name", "Tag name"]],
-  add_list: [["list_name", "List name"]], remove_list: [["list_name", "List name"]],
-  update_lifecycle: [["lifecycle_stage", "Lifecycle (lead/mql/sql/opportunity/customer)"]],
-  update_score: [["delta", "Score delta (or set score below)"], ["score", "Set score"]],
-  assign_owner: [["user_id", "Owner user ID"]],
-  update_custom_field: [["key", "Custom field key"], ["value", "Value"]],
-  create_deal: [["title", "Deal title"], ["pipeline_name", "Pipeline name"], ["stage_name", "Stage name"]],
-  move_deal: [["stage_name", "Stage name"]],
-  create_next_action: [["title", "Task title"], ["due_in_days", "Due in days"]],
-  send_email: [["template_name", "Template name"]],
-  enroll_sequence: [["sequence_name", "Sequence name"]],
-  stop_sequence: [["sequence_name", "Sequence name (blank = all)"]],
-  notify: [["title", "Title"], ["body", "Body"], ["target", "Target: owner/managers"]],
-  wait: [["days", "Days"], ["hours", "Hours"]],
-  webhook: [["url", "Webhook URL"], ["secret", "Signing secret"]],
-  ai: [["task", "AI task (Phase 11)"]],
-  branch: [],
-};
-
-function Builder({ businessId, automation, onClose, onSaved }: { businessId: string;
-  automation: Automation | null; onClose: () => void; onSaved: () => void }) {
-  const meta = useAuto<{ triggers: string[]; actions: string[] }>(
-    businessId, "meta", "automations/meta");
-  const [name, setName] = useState(automation?.name || "");
-  const [description, setDescription] = useState(automation?.description || "");
-  const [status, setStatus] = useState(automation?.status || "draft");
-  const [trigger, setTrigger] = useState(automation?.trigger_type || "manual");
-  const [triggerCfg, setTriggerCfg] = useState(JSON.stringify(automation?.trigger_config || {}, null, 1));
-  const [match, setMatch] = useState(automation?.conditions.match || "all");
-  const [conds, setConds] = useState<any[]>(automation?.conditions.conditions || []);
-  const [steps, setSteps] = useState<Step[]>(automation?.steps || [{ type: "notify", config: { target: "owner", title: "" } }]);
-  const [reentry, setReentry] = useState(automation?.reentry_policy || "always");
-  const [cooldown, setCooldown] = useState(automation?.cooldown_days ?? 30);
-  const [err, setErr] = useState("");
-  const [secret, setSecret] = useState("");
-  const save = useMutation({
-    mutationFn: () => {
-      let cfg: any;
-      try { cfg = JSON.parse(triggerCfg || "{}"); }
-      catch { throw new Error("Trigger config must be valid JSON"); }
-      const body = { name, description, status, trigger_type: trigger, trigger_config: cfg,
-        conditions: { match, conditions: conds }, steps, reentry_policy: reentry,
-        cooldown_days: Number(cooldown) };
-      return automation
-        ? api.patch<any>(`/api/v1/businesses/${businessId}/automations/${automation.id}`, body)
-        : api.post<any>(`/api/v1/businesses/${businessId}/automations`, body);
-    },
-    onSuccess: (r) => {
-      if (r.webhook_secret) { setSecret(r.webhook_secret); setErr(""); }
-      else onSaved();
-    },
-    onError: (e) => setErr(e instanceof Error ? e.message : "Save failed") });
-  const move = (i: number, dir: number) => {
-    const next = [...steps]; const j = i + dir;
-    if (j < 0 || j >= next.length) return;
-    [next[i], next[j]] = [next[j], next[i]]; setSteps(next);
-  };
-  return <Modal title={automation ? "Edit automation" : "New automation"} onClose={onClose}>
-    <div className="space-y-4">
-      <div className="grid md:grid-cols-2 gap-4">
-        <Field label="Name"><input className="input" value={name}
-          onChange={e => setName(e.target.value)} /></Field>
-        <Field label="Status"><select className="input" value={status}
-          onChange={e => setStatus(e.target.value)}>
-          <option value="draft">Draft</option><option value="active">Active</option>
-          <option value="paused">Paused</option></select></Field>
-      </div>
-      <Field label="Description"><input className="input" value={description}
-        onChange={e => setDescription(e.target.value)} /></Field>
-      <div className="grid md:grid-cols-2 gap-4">
-        <Field label="Trigger"><select className="input" value={trigger}
-          onChange={e => setTrigger(e.target.value)}>
-          {(meta.data?.triggers || [trigger]).map(t =>
-            <option key={t} value={t}>{t.replaceAll("_", " ")}</option>)}</select></Field>
-        <Field label="Trigger config (JSON, e.g. {&quot;classification&quot;:&quot;interested&quot;})">
-          <input className="input font-mono text-xs" value={triggerCfg}
-            onChange={e => setTriggerCfg(e.target.value)} /></Field>
-      </div>
-      <div>
-        <div className="flex items-center gap-2">
-          <span className="text-sm font-semibold text-[#555]">Conditions</span>
-          <select className="input !w-32" value={match} onChange={e => setMatch(e.target.value)}>
-            <option value="all">Match all</option><option value="any">Match any</option></select>
-          <button className="btn-ghost" onClick={() =>
-            setConds([...conds, { field: "lead_score", op: "gte", value: 50 }])}>
-            <Plus size={14} /> Condition</button>
-        </div>
-        {conds.map((c, i) => <div key={i} className="grid grid-cols-[1fr_110px_1fr_36px] gap-2 mt-2">
-          <input className="input" value={c.field} placeholder="field (lifecycle_stage, lead_score, tag, stage_name, classification…)"
-            onChange={e => setConds(conds.map((x, j) => j === i ? { ...x, field: e.target.value } : x))} />
-          <select className="input" value={c.op}
-            onChange={e => setConds(conds.map((x, j) => j === i ? { ...x, op: e.target.value } : x))}>
-            {["eq", "ne", "gt", "gte", "lt", "lte", "contains", "in", "exists"].map(op =>
-              <option key={op}>{op}</option>)}</select>
-          <input className="input" value={String(c.value ?? "")} placeholder="value"
-            onChange={e => setConds(conds.map((x, j) => j === i
-              ? { ...x, value: isNaN(Number(e.target.value)) || e.target.value === "" ? e.target.value : Number(e.target.value) } : x))} />
-          <button aria-label="Remove condition" onClick={() => setConds(conds.filter((_, j) => j !== i))}>
-            <Trash2 size={16} /></button>
-        </div>)}
-      </div>
-      <div>
-        <div className="flex items-center gap-2">
-          <span className="text-sm font-semibold text-[#555]">Steps</span>
-          <select className="input !w-52" defaultValue="" onChange={e => {
-            if (e.target.value) setSteps([...steps, { type: e.target.value, config: {} }]);
-            e.target.value = ""; }}>
-            <option value="">+ Add step…</option>
-            {(meta.data?.actions || []).map(a =>
-              <option key={a} value={a}>{a.replaceAll("_", " ")}</option>)}
-          </select>
-        </div>
-        {steps.map((step, i) => <div key={i} className="border border-[#E5E7EB] rounded-2xl p-3 mt-2">
-          <div className="flex items-center gap-2">
-            <span className="text-xs font-bold bg-[#E3FAF5] text-[#007A38] rounded-full px-2 py-1">
-              {i + 1}. {step.type.replaceAll("_", " ")}</span>
-            <span className="flex-1" />
-            <button aria-label="Move step up" onClick={() => move(i, -1)}><ArrowUp size={16} /></button>
-            <button aria-label="Move step down" onClick={() => move(i, 1)}><ArrowDown size={16} /></button>
-            <button aria-label="Remove step" onClick={() => setSteps(steps.filter((_, j) => j !== i))}>
-              <Trash2 size={16} /></button>
-          </div>
-          {step.type === "branch"
-            ? <Field label="Branch config JSON {conditions, then_steps, else_steps}">
-                <textarea className="input !h-28 font-mono text-xs"
-                  value={JSON.stringify(step.config, null, 1)}
-                  onChange={e => {
-                    try { const cfg = JSON.parse(e.target.value);
-                      setSteps(steps.map((x, j) => j === i ? { ...x, config: cfg } : x)); }
-                    catch { /* keep typing; save validates */ }
-                  }} /></Field>
-            : <div className="grid md:grid-cols-2 gap-3 mt-2">
-                {(STEP_FIELDS[step.type] || []).map(([key, label]) =>
-                  <Field key={key} label={label}>
-                    <input className="input" value={String(step.config[key] ?? "")}
-                      onChange={e => setSteps(steps.map((x, j) => j === i
-                        ? { ...x, config: { ...x.config, [key]:
-                            ["days", "hours", "due_in_days", "delta", "score"].includes(key)
-                              ? Number(e.target.value) : e.target.value } } : x))} />
-                  </Field>)}
-                {step.type === "ai" && <p className="text-xs text-[#777]">
-                  Reserved for Phase 11 OpenRouter — logged as no-op until then.</p>}
-              </div>}
-        </div>)}
-      </div>
-      <div className="grid md:grid-cols-2 gap-4">
-        <Field label="Re-entry policy"><select className="input" value={reentry}
-          onChange={e => setReentry(e.target.value)}>
-          <option value="always">Always</option><option value="once">Once per contact</option>
-          <option value="cooldown">Cooldown</option></select></Field>
-        <Field label="Cooldown days"><input className="input" type="number" value={cooldown}
-          onChange={e => setCooldown(Number(e.target.value))} /></Field>
-      </div>
-      {secret && <div className="bg-[#FEF3C7] rounded-2xl p-4 text-sm">
-        <strong>Webhook secret (shown once):</strong>
-        <code className="block break-all mt-1">{secret}</code>
-        <span className="text-xs">POST to the automation webhook path with header
-          X-Automation-Secret.</span>
-        <button className="btn-primary mt-3" onClick={onSaved}>Done</button></div>}
-      {err && <p className="text-sm text-[#B91C1C]">{err}</p>}
-      <div className="flex gap-2">
-        <button className="btn-primary" disabled={save.isPending || !name}
-          onClick={() => save.mutate()}>Save automation</button>
-        <button className="btn-ghost" onClick={onClose}>Cancel</button>
-      </div>
-    </div>
   </Modal>;
 }

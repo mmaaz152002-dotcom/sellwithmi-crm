@@ -120,6 +120,26 @@ Contact/Company → Deal (sales Kanban, product line items with prices)
 
 ## Current status
 
+- Visual automation builder Phase A (2027-01-01): React Flow canvas
+  (@xyflow/react 13.1.0 pinned exact + lockfile) replaces the form builder;
+  steps JSON remains storage/execution format, lib/automationGraph.ts
+  converts steps<->graph losslessly (trigger/gate/steps, branch Yes/No
+  columns merging back, "+" insert on every connector, unknown keys kept;
+  node --test round-trip suite `npm run test:graph`, also in `npm test`).
+  Node cards icon/title/summary/color by type; click-node config drawer with
+  real fields (tag/list inline-create, template picker+preview, pipeline/
+  stage, wait, condition rows, all other actions; no raw JSON); drag reorder
+  within column, delete/duplicate, undo/redo, debounced autosave draft with
+  indicator (never auto-publishes; pause-first so invalid edits cannot trap
+  a live automation), publish/pause with validation errors pinned to nodes.
+  Existing automations and all 7 template clones open in canvas; list/
+  templates/runs/enroll/test-run preserved. Backend: POST
+  /businesses/{id}/automations/validate structured errors + publish blocked
+  on missing business-scoped refs (draft autosave structural-only).
+  Phase B/C/D not started. Verify: open Automations, clone a template,
+  insert a branch via "+", break a template reference, Publish shows the
+  pinned error; fix it, Publish activates.
+
 - Context/permission-aware navigation + Reports removal (frontend,
   2027-01-01): pure `lib/navigation.ts` is the single nav metadata
   source (group Overview/Sales/Marketing/Operations/Money/System,

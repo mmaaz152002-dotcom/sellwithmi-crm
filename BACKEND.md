@@ -314,6 +314,17 @@ queues an automation_email job; suppression/caps rechecked at send. Move-deal
 to Lost is refused (exit reason required via normal exit flow). AI step is a
 real in Phase 11 (classify/summarize/draft, never auto-send). Permissions automations.view/edit; all records
 business-scoped; template automations seed as draft, never active.
+Visual builder Phase A validation: POST /businesses/{id}/automations/validate
+{trigger_type,trigger_config,conditions,steps} -> {valid,errors:[{path,
+step_index,step_path,field,message}]} (automations.view, never writes).
+validate_automation_detailed reuses the structural step validation plus
+required fields and business-scoped reference existence (tag/list/template
+(shared only)/pipeline/stage/sequence/member/custom-field; add_tag/add_list
+by name auto-create at runtime so only missing name/id errors, remove_*
+must exist, stop_sequence blank = all, empty branch conditions and
+zero wait are publish errors). Draft/paused saves keep structural-only
+validation so the canvas can autosave work-in-progress; create/PATCH with
+status=active (publish, incl. list toggle) is blocked 422 until valid.
 
 Projects & tasks (Phase 10): project_service.py + routers/projects.py,
 migration 0008. Projects business-scoped (projects.view/edit), linked

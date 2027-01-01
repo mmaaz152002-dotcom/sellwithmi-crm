@@ -224,18 +224,33 @@ key chart data.
   native HTML is insufficient, keyboard support for dialogs/menus/Kanban
   alternative, reduced-motion respected.
 
-Automations (Phase 9): /automations is single-business only (business
-switcher prompt in All view). Tabs: Automations list (trigger/steps/stats,
-status badge, activate/pause, clone, delete with confirm), Template gallery
-(clone as draft), Run history (expandable step logs with detail JSON).
-Builder modal: name/status, trigger picker + JSON trigger config, condition
-rows (field/op/value, match all/any), step list add/reorder/remove with
-per-action fields (tag/list names, stage name, template/sequence name, wait
-days/hours, notify, webhook URL/secret), branch step edited as JSON config,
-re-entry policy + cooldown; webhook secret shown once after save. Test/enroll
-panel: contact picker, dry-run (would-do steps, no side effects) vs real
-enroll, inline step results. Process-due / run-scans buttons show raw result.
-Contact profile overview has enroll/dry-run card. AI step classify/summarize/draft (Phase 11).
+Automations (Phase 9 + visual builder Phase A): /automations is
+single-business only (business switcher prompt in All view). Tabs:
+Automations list (trigger/steps/stats, status badge, publish/pause, clone,
+delete with confirm), Template gallery (7 templates; clone opens the canvas
+as draft, never auto-active), Run history (expandable step logs). Builder is
+a full-screen React Flow canvas (@xyflow/react pinned exact in
+package.json/lockfile; components/AutomationCanvas.tsx over pure
+lib/automationGraph.ts steps<->graph conversion — steps JSON stays the
+storage/execution format, round-trip lossless incl. unknown config keys,
+covered by scripts/automation-graph.test.mjs via `npm run test:graph`):
+dotted background, pan/zoom, minimap, fit-view, top-down auto-layout,
+trigger node, entry-condition gate, color-coded step cards (icon/title/
+summary), branch Yes-green/No-red columns merging back, "+" insert palette
+on every connector. Click a node for the config drawer with real form
+fields per type (tag/list picker with inline create, shared-template picker
++ preview or custom email, pipeline/stage, sequence, owner/assignee,
+custom field, wait presets+duration, condition rows match all/any, webhook,
+AI) — no raw JSON anywhere; trigger drawer holds trigger config pickers,
+entry conditions, re-entry/cooldown, webhook secret (shown once/regenerate).
+Drag reorders within a column (move up/down buttons too), duplicate/delete,
+undo/redo (Ctrl+Z/Y), debounced autosave draft with status indicator
+(autosave never changes publish status; pause always allowed first),
+Publish runs server validation and pins errors to nodes. Old form builder
+removed. Test/enroll panel: contact picker, dry-run (would-do steps, no
+side effects) vs real enroll, inline step results. Process-due / run-scans
+buttons show raw result. Contact profile overview has enroll/dry-run card.
+AI step classify/summarize/draft (Phase 11).
 
 Projects (Phase 10): /projects tabs Projects / My Tasks / Calendar /
 Templates. All-Businesses shows project cards + My Tasks + calendar

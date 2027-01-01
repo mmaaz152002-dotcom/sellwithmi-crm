@@ -8,10 +8,13 @@
     "build": "tsc -b && vite build",
     "typecheck": "tsc -b",
     "test:nav": "node --test scripts/navigation.test.mjs",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test:graph": "node --test scripts/automation-graph.test.mjs",
+    "test": "node --test scripts/navigation.test.mjs scripts/automation-graph.test.mjs"
   },
   "dependencies": {
     "@tanstack/react-query": "^5.62.0",
+    "@xyflow/react": "13.1.0",
     "lucide-react": "^0.468.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",

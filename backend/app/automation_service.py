@@ -66,65 +66,281 @@ def _json(value, default):
 
 
 # ---------------------------------------------------------------- validation
+# Structured errors: {path, step_index, step_path, field, message}. `path` is a
+# JSON-ish locator ("steps[1].config.then_steps[0].config.template_name"),
+# `step_path` the canvas node address ([1, "then", 0]); both None-ish for
+# trigger/condition errors so the builder can pin errors to nodes.
+def _err(path, field, message, step_path=None):
+    return {"path": path, "step_index": step_path[0] if step_path else None,
+            "step_path": step_path, "field": field, "message": message}
+
+
+def _step_path_str(step_path):
+    out = "steps"
+    for part in step_path:
+        out += f"[{part}]" if isinstance(part, int) else f".config.{part}_steps"
+    return out
+
+
 def validate_automation(trigger_type, trigger_config, conditions, steps):
+    """Structural validation (message list) gating every save, drafts included."""
+    return [e["message"] for e in
+            _validate_structural(trigger_type, trigger_config, conditions, steps)]
+
+
+def _validate_structural(trigger_type, trigger_config, conditions, steps):
     errors = []
     if trigger_type not in TRIGGERS:
-        errors.append(f"Unknown trigger_type: {trigger_type}")
+        errors.append(_err("trigger_type", "trigger_type",
+                           f"Unknown trigger_type: {trigger_type}"))
     if not isinstance(trigger_config, dict):
-        errors.append("trigger_config must be an object")
-    errors += _validate_conditions(conditions)
-    errors += _validate_steps(steps, depth=0)
+        errors.append(_err("trigger_config", "trigger_config",
+                           "trigger_config must be an object"))
+    errors += _validate_conditions_detailed(conditions, "conditions", None)
+    errors += _validate_steps_detailed(steps, depth=0, step_path=[])
     return errors
 
 
 def _validate_conditions(conditions):
+    return [e["message"] for e in
+            _validate_conditions_detailed(conditions, "conditions", None)]
+
+
+def _validate_conditions_detailed(conditions, path, step_path):
     if conditions in (None, {}):
         return []
     if not isinstance(conditions, dict):
-        return ["conditions must be an object"]
+        return [_err(path, "conditions", "conditions must be an object", step_path)]
     errors = []
     if conditions.get("match", "all") not in ("all", "any"):
-        errors.append("conditions.match must be all|any")
-    for c in conditions.get("conditions") or []:
+        errors.append(_err(f"{path}.match", "match",
+                           "conditions.match must be all|any", step_path))
+    rows = conditions.get("conditions") or []
+    if not isinstance(rows, list):
+        return errors + [_err(f"{path}.conditions", "conditions",
+                              "conditions.conditions must be a list", step_path)]
+    for i, c in enumerate(rows):
         if not isinstance(c, dict) or not c.get("field"):
-            errors.append("Each condition needs a field")
+            errors.append(_err(f"{path}.conditions[{i}].field", "field",
+                               "Each condition needs a field", step_path))
         elif c.get("op", "eq") not in ("eq", "ne", "gt", "gte", "lt", "lte",
                                        "contains", "in", "exists", "not_exists"):
-            errors.append(f"Unknown condition op: {c.get('op')}")
+            errors.append(_err(f"{path}.conditions[{i}].op", "op",
+                               f"Unknown condition op: {c.get('op')}", step_path))
     return errors
 
 
 def _validate_steps(steps, depth):
+    return [e["message"] for e in _validate_steps_detailed(steps, depth, [])]
+
+
+def _validate_steps_detailed(steps, depth, step_path):
     if not isinstance(steps, list):
-        return ["steps must be a list"]
+        return [_err(_step_path_str(step_path) if step_path else "steps",
+                     "steps", "steps must be a list", step_path or None)]
     if len(steps) > MAX_STEPS:
-        return [f"Too many steps (max {MAX_STEPS})"]
+        return [_err("steps", "steps", f"Too many steps (max {MAX_STEPS})")]
     errors = []
-    for step in steps:
+    for i, step in enumerate(steps):
+        here = step_path + [i]
+        base = _step_path_str(here)
         if not isinstance(step, dict) or step.get("type") not in ACTIONS:
-            errors.append(f"Unknown step type: {(step or {}).get('type')}")
+            errors.append(_err(f"{base}.type", "type",
+                               f"Unknown step type: {(step or {}).get('type')}", here))
             continue
         cfg = step.get("config") or {}
         if not isinstance(cfg, dict):
-            errors.append(f"Step {step['type']} config must be an object")
+            errors.append(_err(f"{base}.config", "config",
+                               f"Step {step['type']} config must be an object", here))
+            cfg = {}
         if step["type"] == "branch":
             if depth >= 3:
-                errors.append("Branch nesting too deep (max 3)")
-            errors += _validate_conditions(cfg.get("conditions") or {})
-            errors += _validate_steps(cfg.get("then_steps") or [], depth + 1)
-            errors += _validate_steps(cfg.get("else_steps") or [], depth + 1)
+                errors.append(_err(base, "type",
+                                   "Branch nesting too deep (max 3)", here))
+            errors += _validate_conditions_detailed(
+                cfg.get("conditions") or {}, f"{base}.config.conditions", here)
+            errors += _validate_steps_detailed(
+                cfg.get("then_steps") or [], depth + 1, here + ["then"])
+            errors += _validate_steps_detailed(
+                cfg.get("else_steps") or [], depth + 1, here + ["else"])
         if step["type"] == "wait":
             hours = cfg.get("hours") or 0
             days = cfg.get("days") or 0
             if not (isinstance(hours, (int, float)) and isinstance(days, (int, float))):
-                errors.append("wait hours/days must be numbers")
+                errors.append(_err(f"{base}.config.days", "days",
+                                   "wait hours/days must be numbers", here))
             elif hours < 0 or days < 0 or hours + days * 24 > 24 * 365:
-                errors.append("wait must be between 0 and 365 days")
+                errors.append(_err(f"{base}.config.days", "days",
+                                   "wait must be between 0 and 365 days", here))
         if step["type"] == "webhook" and cfg.get("url"):
             parsed = urlparse(str(cfg["url"]))
             if parsed.scheme not in ("http", "https") or not parsed.hostname:
-                errors.append("webhook url must be http(s) with a host")
+                errors.append(_err(f"{base}.config.url", "url",
+                                   "webhook url must be http(s) with a host", here))
     return errors
+
+
+def validate_automation_detailed(db, business_id, trigger_type, trigger_config,
+                                 conditions, steps):
+    """Publish-grade validation: structural checks + required fields + every
+    referenced tag/list/template/pipeline/stage/sequence/user/custom-field
+    must exist in this business. Drafts may be saved without passing this;
+    publishing (status=active) may not. Runtime fallbacks are honoured:
+    add_tag/add_list by name auto-create, so only a missing name/id is an
+    error there, while remove_* must reference an existing row."""
+    errors = _validate_structural(trigger_type, trigger_config, conditions, steps)
+    if isinstance(steps, list):
+        _validate_step_refs(db, business_id, steps, [], errors)
+    return errors
+
+
+def _exists(db, model, business_id, row_id=None, name=None, **extra):
+    q = db.query(model).filter_by(business_id=business_id, **extra)
+    if row_id:
+        return q.filter_by(id=row_id).first() is not None
+    if name:
+        return q.filter_by(name=name).first() is not None
+    return q.first() is not None
+
+
+def _validate_step_refs(db, business_id, steps, step_path, errors):
+    for i, step in enumerate(steps):
+        if not isinstance(step, dict) or step.get("type") not in ACTIONS:
+            continue
+        here = step_path + [i]
+        base = _step_path_str(here) + ".config"
+        cfg = step.get("config") if isinstance(step.get("config"), dict) else {}
+        kind = step["type"]
+
+        def bad(field, message):
+            errors.append(_err(f"{base}.{field}", field, message, here))
+
+        if kind in ("add_tag", "remove_tag"):
+            if not (cfg.get("tag_id") or cfg.get("tag_name")):
+                bad("tag_name", "Choose a tag")
+            elif cfg.get("tag_id") and not _exists(db, Tag, business_id, cfg["tag_id"]):
+                bad("tag_id", "Tag not found in this business")
+            elif kind == "remove_tag" and not cfg.get("tag_id") and not _exists(
+                    db, Tag, business_id, name=cfg["tag_name"]):
+                bad("tag_name", f"Tag “{cfg['tag_name']}” not found in this business")
+        elif kind in ("add_list", "remove_list"):
+            if not (cfg.get("list_id") or cfg.get("list_name")):
+                bad("list_name", "Choose a list")
+            elif cfg.get("list_id") and not _exists(
+                    db, ContactList, business_id, cfg["list_id"]):
+                bad("list_id", "List not found in this business")
+            elif kind == "remove_list" and not cfg.get("list_id") and not _exists(
+                    db, ContactList, business_id, name=cfg["list_name"]):
+                bad("list_name", f"List “{cfg['list_name']}” not found in this business")
+        elif kind == "update_lifecycle":
+            if not (cfg.get("lifecycle_stage") or cfg.get("value")):
+                bad("lifecycle_stage", "Choose a lifecycle stage")
+        elif kind == "update_score":
+            if cfg.get("score") is None and not cfg.get("delta"):
+                bad("delta", "Set a score change (delta) or an absolute score")
+        elif kind == "assign_owner":
+            user_id = cfg.get("user_id") or cfg.get("owner_user_id")
+            if not user_id:
+                bad("user_id", "Choose an owner")
+            elif not _exists(db, Membership, business_id, user_id=user_id):
+                bad("user_id", "Owner is not a member of this business")
+        elif kind == "update_custom_field":
+            if not (cfg.get("custom_field_id") or cfg.get("key")):
+                bad("key", "Choose a custom field")
+            elif cfg.get("custom_field_id") and not _exists(
+                    db, CustomField, business_id, cfg["custom_field_id"]):
+                bad("key", "Custom field not found in this business")
+            elif not cfg.get("custom_field_id") and not db.query(
+                    CustomField).filter_by(
+                    business_id=business_id, key=cfg["key"]).first():
+                bad("key", "Custom field not found in this business")
+        elif kind == "create_deal":
+            pipeline = None
+            if cfg.get("pipeline_id") or cfg.get("pipeline_name"):
+                q = db.query(Pipeline).filter_by(business_id=business_id)
+                pipeline = (q.filter_by(id=cfg["pipeline_id"]).first()
+                            if cfg.get("pipeline_id")
+                            else q.filter_by(name=cfg["pipeline_name"]).first())
+                if not pipeline:
+                    bad("pipeline_name", "Pipeline not found in this business")
+            if (cfg.get("stage_id") or cfg.get("stage_name")) and pipeline is not None:
+                q = db.query(PipelineStage).filter_by(
+                    business_id=business_id, pipeline_id=pipeline.id)
+                stage = (q.filter_by(id=cfg["stage_id"]).first()
+                         if cfg.get("stage_id")
+                         else q.filter_by(name=cfg["stage_name"]).first())
+                if not stage:
+                    bad("stage_name", "Stage not found in the chosen pipeline")
+            elif cfg.get("stage_id") and not _exists(
+                    db, PipelineStage, business_id, cfg["stage_id"]):
+                bad("stage_id", "Stage not found in this business")
+        elif kind == "move_deal":
+            if not (cfg.get("stage_id") or cfg.get("stage_name")):
+                bad("stage_name", "Choose the stage to move the deal to")
+            else:
+                q = db.query(PipelineStage).filter_by(business_id=business_id)
+                if cfg.get("pipeline_id"):
+                    q = q.filter_by(pipeline_id=cfg["pipeline_id"])
+                stage = (q.filter_by(id=cfg["stage_id"]).first()
+                         if cfg.get("stage_id")
+                         else q.filter_by(name=cfg["stage_name"]).first())
+                if not stage:
+                    bad("stage_name", "Stage not found in this business")
+                elif stage.is_lost:
+                    bad("stage_name",
+                        "Automation cannot move a deal to Lost without an exit reason")
+        elif kind == "create_next_action":
+            if cfg.get("user_id") and not _exists(
+                    db, Membership, business_id, user_id=cfg["user_id"]):
+                bad("user_id", "Assignee is not a member of this business")
+        elif kind == "send_email":
+            has_custom = bool(cfg.get("subject") or cfg.get("body_html")
+                              or cfg.get("body_text"))
+            if cfg.get("template_id") or cfg.get("template_name"):
+                q = db.query(EmailTemplate).filter_by(
+                    business_id=business_id, visibility="shared").filter(
+                    EmailTemplate.deleted_at.is_(None))
+                template = (q.filter_by(id=cfg["template_id"]).first()
+                            if cfg.get("template_id")
+                            else q.filter_by(name=cfg["template_name"]).first())
+                if not template:
+                    bad("template_name",
+                        "Shared email template not found in this business")
+            elif not has_custom:
+                bad("template_name", "Choose an email template or write a custom email")
+        elif kind in ("enroll_sequence", "stop_sequence"):
+            if cfg.get("sequence_id") or cfg.get("sequence_name"):
+                q = db.query(EmailSequence).filter_by(business_id=business_id).filter(
+                    EmailSequence.deleted_at.is_(None))
+                seq = (q.filter_by(id=cfg["sequence_id"]).first()
+                       if cfg.get("sequence_id")
+                       else q.filter_by(name=cfg["sequence_name"]).first())
+                if not seq:
+                    bad("sequence_name", "Sequence not found in this business")
+            elif kind == "enroll_sequence":
+                bad("sequence_name", "Choose a sequence")
+            # stop_sequence with no sequence = stop all (valid).
+        elif kind == "notify":
+            if cfg.get("user_id") and not _exists(
+                    db, Membership, business_id, user_id=cfg["user_id"]):
+                bad("user_id", "Notification target is not a member of this business")
+        elif kind == "wait":
+            days, hours = cfg.get("days") or 0, cfg.get("hours") or 0
+            if isinstance(days, (int, float)) and isinstance(hours, (int, float)) \
+                    and days * 24 + hours <= 0:
+                bad("days", "Wait must be longer than zero")
+        elif kind == "webhook":
+            if not cfg.get("url"):
+                bad("url", "Enter the webhook URL")
+        elif kind == "branch":
+            rows = (cfg.get("conditions") or {}).get("conditions") \
+                if isinstance(cfg.get("conditions"), dict) else None
+            if not rows:
+                bad("conditions", "Add at least one condition to this split")
+            _validate_step_refs(db, business_id, cfg.get("then_steps") or [],
+                                here + ["then"], errors)
+            _validate_step_refs(db, business_id, cfg.get("else_steps") or [],
+                                here + ["else"], errors)
 
 
 # ---------------------------------------------------------------- context
