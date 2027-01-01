@@ -1,6 +1,7 @@
-/* Visual automation builder (Phase A): React Flow canvas over steps JSON.
- * Trigger -> optional condition gate -> step cards; branch splits into
- * Yes/No columns that merge back; "+" on every connector inserts a step.
+/* Visual automation builder (Phase A+B): React Flow canvas over steps JSON.
+ * Trigger (any-of multi-trigger) -> optional condition gate -> step cards;
+ * branch splits Yes/No and wait-for-event splits Event/Timeout, both merge
+ * back; "+" on every connector opens the grouped action palette.
  * Click a node for its config drawer (real form fields, no raw JSON).
  * Edits autosave as draft (debounced PATCH, status never auto-changed);
  * Publish validates first and pins errors to nodes. */
@@ -15,25 +16,32 @@ import {
 import "@xyflow/react/dist/style.css";
 import {
   AlertCircle, ArrowDown, ArrowLeft, ArrowUp, Bell, Briefcase, Check,
-  CheckSquare, CircleDot, Clock, Copy, Filter, GitBranch, ListPlus, Mail,
-  Pause, Play, Plus, Redo2, Repeat, SlidersHorizontal, Sparkles, Tag,
-  Trash2, TrendingUp, Undo2, UserCheck, Webhook, X, Zap,
+  CheckSquare, CircleDot, Clock, Copy, Filter, Flag, GitBranch, ListPlus,
+  Mail, OctagonX, Pause, Play, Plus, Redo2, Repeat, SlidersHorizontal,
+  Sparkles, Tag, Trash2, TrendingUp, Trophy, Undo2, UserCheck, Webhook, X,
+  Zap,
 } from "lucide-react";
 import { api } from "../lib/api";
+import { EmailBlockEditor } from "./EmailBlockEditor";
 import {
-  ACTION_TYPES, STEP_META, clone, defaultStep, deleteStep, duplicateStep,
+  ACTION_GROUPS, ACTION_TYPES, STEP_META, clone, defaultStep, deleteStep,
+  duplicateStep,
   insertStep, moveStep, pathKey, stepAt, stepsToGraph, updateStep,
   type Conditions, type GraphNode, type InsertTarget, type Step, type StepPath,
 } from "../lib/automationGraph";
 
+export type TriggerItem = { trigger_type: string;
+  trigger_config: Record<string, unknown> };
 export type AutomationDoc = {
   id: string; name: string; description?: string; status: string;
   trigger_type: string; trigger_config: Record<string, unknown>;
+  triggers?: TriggerItem[];
   conditions: Conditions; steps: Step[]; reentry_policy: string;
   cooldown_days: number; webhook_path?: string;
 };
 type Doc = { name: string; description: string; trigger_type: string;
-  trigger_config: Record<string, unknown>; conditions: Conditions;
+  trigger_config: Record<string, unknown>; triggers: TriggerItem[];
+  conditions: Conditions;
   steps: Step[]; reentry_policy: string; cooldown_days: number };
 type ValidationError = { path: string; step_index: number | null;
   step_path: StepPath | null; field: string; message: string };
@@ -48,7 +56,9 @@ const ICONS: Record<string, typeof Zap> = {
   add_tag: Tag, remove_tag: Tag, add_list: ListPlus, remove_list: ListPlus,
   update_lifecycle: CircleDot, update_score: TrendingUp, assign_owner: UserCheck,
   update_custom_field: SlidersHorizontal, create_deal: Briefcase,
-  move_deal: Briefcase, create_next_action: CheckSquare, notify: Bell,
+  move_deal: Briefcase, mark_deal_won: Trophy, mark_deal_lost: OctagonX,
+  create_next_action: CheckSquare, notify: Bell,
+  send_custom_email: Mail, goal: Flag, "step:end": OctagonX,
   webhook: Webhook, ai: Sparkles,
 };
 
@@ -56,9 +66,13 @@ type NodeData = GraphNode["data"] & { errors?: string[] };
 type FlowNode = Node<NodeData, "automation">;
 
 function AutomationNode({ data, selected }: NodeProps<FlowNode>) {
-  const Icon = ICONS[data.kind === "step" ? data.step!.type : data.kind] || Zap;
+  const Icon = ICONS[data.kind === "step"
+    ? (data.step!.type === "end" ? "step:end" : data.step!.type)
+    : data.kind] || Zap;
   const isTrigger = data.kind === "trigger";
-  const isBranch = data.step?.type === "branch";
+  const splitHandles = data.step?.type === "branch" ? ["then", "else"]
+    : data.step?.type === "wait" && data.step.config?.mode === "event"
+      ? ["event", "timeout"] : null;
   return <div className={`w-[264px] h-[76px] rounded-2xl border-2 shadow-sm px-3 py-2.5
       flex items-center gap-3 cursor-pointer bg-white
       ${selected ? "ring-2 ring-[#00B14F] ring-offset-1" : ""}
@@ -78,10 +92,10 @@ function AutomationNode({ data, selected }: NodeProps<FlowNode>) {
       {data.errors?.length ? <span className="flex items-center gap-1 text-[11px] font-semibold text-[#B91C1C] truncate">
         <AlertCircle size={12} /> {data.errors[0]}</span> : null}
     </span>
-    {isBranch ? <>
-      <Handle type="source" id="then" position={Position.Bottom}
+    {splitHandles ? <>
+      <Handle type="source" id={splitHandles[0]} position={Position.Bottom}
         className="!w-2.5 !h-2.5 !bg-[#00B14F]" style={{ left: "30%" }} />
-      <Handle type="source" id="else" position={Position.Bottom}
+      <Handle type="source" id={splitHandles[1]} position={Position.Bottom}
         className="!w-2.5 !h-2.5 !bg-[#DC2626]" style={{ left: "70%" }} />
     </> : data.kind !== "end" &&
       <Handle type="source" position={Position.Bottom} className="!w-2.5 !h-2.5 !bg-[#9CA3AF]" />}
@@ -139,6 +153,9 @@ function CanvasInner({ businessId, automation, onClose }: { businessId: string;
     description: automation?.description || "",
     trigger_type: automation?.trigger_type || "manual",
     trigger_config: clone(automation?.trigger_config || {}),
+    triggers: clone(automation?.triggers?.length ? automation.triggers
+      : [{ trigger_type: automation?.trigger_type || "manual",
+           trigger_config: automation?.trigger_config || {} }]),
     conditions: clone(automation?.conditions || { match: "all", conditions: [] }),
     steps: clone(automation?.steps || []),
     reentry_policy: automation?.reentry_policy || "always",
@@ -220,6 +237,7 @@ function CanvasInner({ businessId, automation, onClose }: { businessId: string;
         `/api/v1/businesses/${businessId}/automations/validate`, {
           trigger_type: docRef.current.trigger_type,
           trigger_config: docRef.current.trigger_config,
+          triggers: docRef.current.triggers,
           conditions: docRef.current.conditions, steps: docRef.current.steps });
       setErrors(r.errors);
       return r.errors;
@@ -281,16 +299,21 @@ function CanvasInner({ businessId, automation, onClose }: { businessId: string;
     return map;
   }, [errors]);
   const triggerSummary = useMemo(() => {
-    const c = doc.trigger_config;
-    const bits = [doc.trigger_type.replaceAll("_", " "),
-      c.classification ? String(c.classification) : "",
-      c.tag_name ? `tag “${String(c.tag_name)}”` : "",
-      c.stage_name ? `stage “${String(c.stage_name)}”` : "",
-      c.event_name ? String(c.event_name) : "",
-      c.days_before ? `${String(c.days_before)} days before` : "",
-      c.days ? `after ${String(c.days)} days` : ""].filter(Boolean);
-    return bits.join(" · ");
-  }, [doc.trigger_type, doc.trigger_config]);
+    const describe = (t: TriggerItem) => {
+      const c = t.trigger_config;
+      return [t.trigger_type.replaceAll("_", " "),
+        c.classification ? String(c.classification) : "",
+        c.tag_name ? `tag “${String(c.tag_name)}”` : "",
+        c.form_name ? `form “${String(c.form_name)}”` : "",
+        c.stage_name ? `stage “${String(c.stage_name)}”` : "",
+        c.event_name ? String(c.event_name) : "",
+        c.days_before ? `${String(c.days_before)} days before` : "",
+        c.days ? `after ${String(c.days)} days` : ""].filter(Boolean).join(" · ");
+    };
+    const items = doc.triggers.length ? doc.triggers
+      : [{ trigger_type: doc.trigger_type, trigger_config: doc.trigger_config }];
+    return items.map(describe).join("  OR  ");
+  }, [doc.triggers, doc.trigger_type, doc.trigger_config]);
   const graph = useMemo(
     () => stepsToGraph(doc.trigger_type, triggerSummary, doc.conditions, doc.steps),
     [doc.trigger_type, triggerSummary, doc.conditions, doc.steps]);
@@ -302,12 +325,16 @@ function CanvasInner({ businessId, automation, onClose }: { businessId: string;
       selected: selection?.kind === "step" && n.data.path
         ? pathKey(n.data.path) === pathKey(selection.path)
         : selection?.kind === n.data.kind,
-      data: { ...n.data, errors: n.data.path ? errorsByPath.get(pathKey(n.data.path)) : undefined },
+      data: { ...n.data, errors: n.data.path
+        ? errorsByPath.get(pathKey(n.data.path))
+        : n.data.kind === "trigger"
+          ? errors.filter((e) => !e.step_path).map((e) => e.message)
+          : undefined },
     })) as FlowNode[]);
     setRfEdges(graph.edges.map((e) => ({
       ...e, data: { ...e.data, onInsert: (t: InsertTarget) => setInsertTarget(t) },
     })) as Edge<InsertEdgeData, "insert">[]);
-  }, [graph, selection, errorsByPath, setRfNodes, setRfEdges]);
+  }, [graph, selection, errorsByPath, errors, setRfNodes, setRfEdges]);
   useEffect(() => { // fit once on open
     const t = setTimeout(() => flow.fitView({ padding: 0.18, maxZoom: 1 }), 60);
     return () => clearTimeout(t);
@@ -431,7 +458,8 @@ function CanvasInner({ businessId, automation, onClose }: { businessId: string;
         {selection.kind === "step" && selectedStep ? <>
           {errorsByPath.get(pathKey(selection.path))?.map((m) =>
             <p key={m} className="text-sm text-[#B91C1C] bg-[#FEE2E2] rounded-xl px-3 py-2 mb-2">{m}</p>)}
-          <StepForm businessId={businessId} step={selectedStep}
+          <StepForm key={`${pathKey(selection.path)}:${selectedStep.type}`}
+            businessId={businessId} step={selectedStep}
             onChange={(step) => patchDoc(
               { steps: updateStep(docRef.current.steps, selection.path, step) },
               `step:${pathKey(selection.path)}`)} />
@@ -466,14 +494,7 @@ function CanvasInner({ businessId, automation, onClose }: { businessId: string;
   </div>;
 }
 
-const PALETTE: [string, string[]][] = [
-  ["Email", ["send_email", "enroll_sequence", "stop_sequence"]],
-  ["Contact", ["add_tag", "remove_tag", "add_list", "remove_list",
-    "update_lifecycle", "update_score", "assign_owner", "update_custom_field"]],
-  ["Deal & task", ["create_deal", "move_deal", "create_next_action", "notify"]],
-  ["Flow", ["wait", "branch"]],
-  ["Integrations", ["webhook", "ai"]],
-];
+const PALETTE = ACTION_GROUPS;
 function InsertPalette({ onPick, onClose }: { onPick: (t: string) => void; onClose: () => void }) {
   return <div className="absolute left-4 top-4 z-10 w-72 max-h-[calc(100%-2rem)] overflow-y-auto
       bg-white rounded-2xl border border-[#E5E7EB] shadow-xl p-3" role="menu" aria-label="Add step">
@@ -488,7 +509,9 @@ function InsertPalette({ onPick, onClose }: { onPick: (t: string) => void; onClo
           className="w-full flex items-center gap-2.5 px-2 py-2 rounded-xl hover:bg-[#F0F7F2] text-left text-sm">
           <span className="w-8 h-8 rounded-lg grid place-items-center shrink-0"
             style={{ background: STEP_META[t].bg, color: STEP_META[t].color }}>
-            <Icon size={16} /></span>{STEP_META[t].title}</button>;
+            <Icon size={16} /></span>
+          {group === "Deal" && t === "create_next_action"
+            ? "Deal next action" : STEP_META[t].title}</button>;
       })}
     </div>)}
   </div>;
@@ -517,9 +540,17 @@ function usePickers(businessId: string) {
   const customFields = useQuery({ queryKey: ["custom-fields", businessId], ...opts,
     queryFn: () => api.get<{ id: string; key: string; label: string; field_type: string }[]>(
       `${base}/custom-fields`) });
+  const forms = useQuery({ queryKey: ["forms", businessId], ...opts,
+    queryFn: () => api.get<Named[]>(`${base}/forms`) });
+  const products = useQuery({ queryKey: ["products", businessId], ...opts,
+    queryFn: () => api.get<Named[]>(`${base}/products?include_inactive=true`) });
+  const exitReasons = useQuery({ queryKey: ["exit-reasons", businessId], ...opts,
+    queryFn: () => api.get<(Named & { category: string })[]>(
+      `${base}/exit-reasons`) });
   const meta = useQuery({ queryKey: ["automations", "meta", businessId], ...opts,
     queryFn: () => api.get<{ triggers: string[]; actions: string[] }>(`${base}/automations/meta`) });
-  return { tags, lists, templates, pipelines, sequences, members, customFields, meta };
+  return { tags, lists, templates, pipelines, sequences, members,
+           customFields, forms, products, exitReasons, meta };
 }
 type Pickers = ReturnType<typeof usePickers>;
 
@@ -595,41 +626,94 @@ function PipelineStagePicker({ pipelines, cfg, set, requirePipeline }: {
 }
 
 const CONDITION_FIELDS: [string, string][] = [
-  ["lead_score", "Lead score"], ["lifecycle_stage", "Lifecycle stage"],
-  ["tag", "Has tag"], ["list", "In list"], ["email_status", "Email status"],
-  ["consent_status", "Consent status"], ["source", "Source"],
-  ["classification", "Reply classification"], ["stage_name", "Deal stage"],
-  ["deal_status", "Deal status"], ["country", "Country"], ["language", "Language"],
+  ["tag", "Has tag"], ["list", "In list"],
+  ["lifecycle_stage", "Lifecycle stage"], ["lead_score", "Lead score"],
+  ["deal_stage", "Deal stage"], ["deal_value_minor", "Deal value (minor units)"],
+  ["deal_status", "Deal status"],
+  ["subscription_status", "Subscription status"],
+  ["email_activity", "Email activity"],
+  ["email_opened_count", "Email opens"], ["email_clicked_count", "Email clicks"],
+  ["email_reply_count", "Email replies"],
+  ["reply_classification", "Reply classification"],
+  ["product_owned", "Product owned"],
+  ["email_status", "Email status"], ["consent_status", "Consent status"],
+  ["source", "Source"], ["country", "Country"], ["language", "Language"],
 ];
 const OPS: [string, string][] = [["eq", "is"], ["ne", "is not"], ["gt", "greater than"],
   ["gte", "at least"], ["lt", "less than"], ["lte", "at most"],
   ["contains", "contains"], ["in", "is one of"], ["exists", "exists"],
   ["not_exists", "does not exist"]];
+const SUBSCRIPTION_STATUSES = ["trial", "active", "past_due", "paused",
+  "cancelled", "expired"];
+const EMAIL_ACTIVITY = ["sent", "opened", "clicked", "replied", "bounced"];
+const NUMERIC_FIELDS = new Set(["lead_score", "deal_value_minor", "mrr_minor",
+  "email_sent_count", "email_opened_count", "email_clicked_count",
+  "email_reply_count", "probability"]);
 
-function ConditionRows({ value, onChange, customFields }: { value: Conditions;
-  onChange: (c: Conditions) => void;
-  customFields?: { key: string; label: string }[] }) {
+/** Condition builder with AND/OR groups (Phase B). Value pickers for
+ * tag/list/stage/product/classification/subscription/email-activity when
+ * the picker data loaded; free text otherwise (server validates refs). */
+function ConditionRows({ value, onChange, pickers, depth = 0 }: {
+  value: Conditions; onChange: (c: Conditions) => void;
+  pickers: Pickers; depth?: number }) {
   const rows = value.conditions || [];
+  const groups = value.groups || [];
+  const customFields = pickers.customFields.data;
   const setRows = (next: typeof rows) => onChange({ ...value, conditions: next });
   const coerce = (field: string, op: string, raw: string): unknown => {
-    if (op === "in") return raw.split(",").map((v) => v.trim()).filter(Boolean);
-    if (field === "lead_score" && raw !== "" && !Number.isNaN(Number(raw))) return Number(raw);
+    if (op === "in") return raw.split(",").map((v) => v.trim()).filter(Boolean)
+      .map((v) => NUMERIC_FIELDS.has(field) && !Number.isNaN(Number(v))
+        ? Number(v) : v);
+    if (NUMERIC_FIELDS.has(field) && raw !== "" && !Number.isNaN(Number(raw))) {
+      return Number(raw);
+    }
     return raw;
   };
-  return <div className="space-y-2">
-    <div className="flex items-center gap-2">
+  const valueOptions = (field: string): string[] | null => {
+    switch (field) {
+      case "tag": case "tags":
+        return pickers.tags.data?.map((t) => t.name) ?? null;
+      case "list": case "lists":
+        return pickers.lists.data?.map((t) => t.name) ?? null;
+      case "lifecycle_stage": case "lifecycle": return LIFECYCLES;
+      case "deal_stage": case "stage_name":
+        return pickers.pipelines.data
+          ? [...new Set(pickers.pipelines.data.flatMap(
+              (pl) => pl.stages.map((st) => st.name)))] : null;
+      case "product_owned": case "product":
+        return pickers.products.data?.map((t) => t.name) ?? null;
+      case "reply_classification": case "classification":
+        return CLASSIFICATIONS;
+      case "subscription_status": return SUBSCRIPTION_STATUSES;
+      case "email_activity": return EMAIL_ACTIVITY;
+      case "deal_status": return ["open", "won", "lost", "disqualified",
+        "archived"];
+      default: return null;
+    }
+  };
+  return <div className={`space-y-2 ${depth ? "border-l-2 border-[#E3FAF5] pl-3" : ""}`}>
+    <div className="flex flex-wrap items-center gap-2">
       <select className="input !w-36" value={value.match || "all"} aria-label="Match"
         onChange={(e) => onChange({ ...value, match: e.target.value })}>
-        <option value="all">Match all</option><option value="any">Match any</option>
+        <option value="all">Match all (AND)</option>
+        <option value="any">Match any (OR)</option>
       </select>
       <button className="btn-ghost" onClick={() =>
         setRows([...rows, { field: "lead_score", op: "gte", value: 50 }])}>
         <Plus size={14} /> Condition</button>
+      {depth < 2 && <button className="btn-ghost" onClick={() =>
+        onChange({ ...value, groups: [...groups,
+          { match: "any", conditions: [{ field: "tag", op: "eq", value: "" }] }] })}>
+        <Plus size={14} /> Group</button>}
     </div>
-    {rows.map((row, i) => <div key={i} className="border border-[#E5E7EB] rounded-xl p-2 space-y-2">
+    {rows.map((row, i) => {
+      const options = valueOptions(row.field);
+      const setRow = (patch: Partial<typeof row>) =>
+        setRows(rows.map((r, j) => j === i ? { ...r, ...patch } : r));
+      return <div key={i} className="border border-[#E5E7EB] rounded-xl p-2 space-y-2">
       <div className="flex gap-2">
         <select className="input" value={row.field} aria-label="Condition field"
-          onChange={(e) => setRows(rows.map((r, j) => j === i ? { ...r, field: e.target.value } : r))}>
+          onChange={(e) => setRow({ field: e.target.value, value: "" })}>
           {CONDITION_FIELDS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
           {customFields?.map((f) =>
             <option key={f.key} value={`custom.${f.key}`}>{f.label}</option>)}
@@ -642,18 +726,42 @@ function ConditionRows({ value, onChange, customFields }: { value: Conditions;
       </div>
       <div className="flex gap-2">
         <select className="input !w-36" value={row.op} aria-label="Condition operator"
-          onChange={(e) => setRows(rows.map((r, j) => j === i ? { ...r, op: e.target.value } : r))}>
+          onChange={(e) => setRow({ op: e.target.value })}>
           {OPS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
         </select>
-        {!["exists", "not_exists"].includes(row.op) &&
-          <input className="input" aria-label="Condition value"
-            value={Array.isArray(row.value) ? row.value.join(", ") : String(row.value ?? "")}
-            placeholder={row.op === "in" ? "comma, separated, values" : "value"}
-            onChange={(e) => setRows(rows.map((r, j) => j === i
-              ? { ...r, value: coerce(r.field, r.op, e.target.value) } : r))} />}
+        {!["exists", "not_exists"].includes(row.op) && (options && row.op !== "in"
+          ? <select className="input" aria-label="Condition value"
+              value={String(row.value ?? "")}
+              onChange={(e) => setRow({ value: e.target.value })}>
+              <option value="">Choose…</option>
+              {options.map((o) => <option key={o} value={o}>{o}</option>)}
+              {row.value != null && String(row.value) !== ""
+                && !options.includes(String(row.value))
+                && <option value={String(row.value)}>{String(row.value)} (not found)</option>}
+            </select>
+          : <input className="input" aria-label="Condition value"
+              value={Array.isArray(row.value) ? row.value.join(", ") : String(row.value ?? "")}
+              placeholder={row.op === "in" ? "comma, separated, values" : "value"}
+              onChange={(e) => setRow({
+                value: coerce(row.field, row.op, e.target.value) })} />)}
       </div>
+    </div>;
+    })}
+    {groups.map((group, gi) => <div key={gi}
+        className="border border-[#E5E7EB] rounded-xl p-2">
+      <div className="flex items-center justify-between">
+        <p className="text-xs font-bold uppercase tracking-wide text-[#777]">
+          Group {gi + 1}</p>
+        <button aria-label="Remove group" onClick={() =>
+          onChange({ ...value, groups: groups.filter((_, j) => j !== gi) })}>
+          <Trash2 size={15} /></button>
+      </div>
+      <ConditionRows value={group} pickers={pickers} depth={depth + 1}
+        onChange={(next) => onChange({ ...value,
+          groups: groups.map((g, j) => j === gi ? next : g) })} />
     </div>)}
-    {!rows.length && <p className="text-xs text-[#777]">No conditions — always matches.</p>}
+    {!rows.length && !groups.length &&
+      <p className="text-xs text-[#777]">No conditions — always matches.</p>}
   </div>;
 }
 
@@ -753,6 +861,44 @@ function StepForm({ businessId, step, onChange }: { businessId: string;
       </div>;
     case "move_deal":
       return <PipelineStagePicker pipelines={pickers.pipelines.data} cfg={cfg} set={set} />;
+    case "mark_deal_won":
+      return <div className="space-y-3">
+        <p className="text-sm text-[#555]">Moves the deal to its pipeline's
+          Won stage (or the stage chosen below).</p>
+        <PipelineStagePicker pipelines={pickers.pipelines.data} cfg={cfg} set={set} />
+        {text("won_reason", "Won reason (optional)")}
+      </div>;
+    case "mark_deal_lost": {
+      const reasons = pickers.exitReasons.data || [];
+      const current = reasons.find((r) => r.id === cfg.exit_reason_id)
+        || reasons.find((r) => r.name === cfg.exit_reason_name);
+      return <div className="space-y-3">
+        <p className="text-sm text-[#555]">Marks the deal lost. An exit
+          reason is required and recorded on the deal.</p>
+        <Field label="Exit reason">
+          {reasons.length
+            ? <select className="input" value={current?.id || ""}
+                onChange={(e) => { const r = reasons.find((x) => x.id === e.target.value);
+                  set({ exit_reason_id: r?.id, exit_reason_name: r?.name,
+                        exit_category: r?.category }); }}>
+                <option value="">Choose a reason…</option>
+                {reasons.map((r) =>
+                  <option key={r.id} value={r.id}>{r.name}</option>)}
+              </select>
+            : <select className="input" value={String(cfg.exit_category || "")}
+                onChange={(e) => set({ exit_category: e.target.value,
+                  exit_reason_id: undefined, exit_reason_name: undefined })}>
+                <option value="">Choose a category…</option>
+                {["price", "timing", "no_reply", "competitor",
+                  "not_interested", "no_budget", "wrong_fit",
+                  "chose_alternative", "no_need", "missing_feature",
+                  "trust_concern", "other"].map((c) =>
+                  <option key={c} value={c}>{c.replaceAll("_", " ")}</option>)}
+              </select>}
+        </Field>
+        {text("exit_note", "Note (optional)")}
+      </div>;
+    }
     case "create_next_action":
       return <div className="space-y-3">
         {text("title", "Task title", "Follow up")}
@@ -763,6 +909,21 @@ function StepForm({ businessId, step, onChange }: { businessId: string;
           {["low", "normal", "high", "urgent"].map((p) => <option key={p} value={p}>{p}</option>)}
         </select></Field>
         {memberSelect("Assignee", "Deal/contact owner")}
+      </div>;
+    case "send_custom_email":
+      return <div className="space-y-3">
+        <EmailBlockEditor businessId={businessId}
+          initialDesignJson={typeof cfg.design_json === "string" ? cfg.design_json : null}
+          initialHtml={String(cfg.body_html ?? "")}
+          subject={String(cfg.subject ?? "")}
+          onSubjectChange={(subject) => set({ subject })}
+          onChange={(value) => set({ design_json: value.designJson,
+            body_html: value.bodyHtml, body_text: value.bodyText,
+            preheader: value.preheader || undefined })}
+          purpose="campaign" />
+        <p className="text-xs text-[#777]">Variables like {"{{first_name}}"}
+          are filled per contact. Suppression and sending caps are
+          rechecked at send time.</p>
       </div>;
     case "send_email": {
       const shared = (pickers.templates.data || []).filter((t) => t.visibility !== "private");
@@ -791,10 +952,15 @@ function StepForm({ businessId, step, onChange }: { businessId: string;
           <p className="text-sm text-[#555] mt-1 whitespace-pre-wrap line-clamp-6">{preview}</p>
         </div>}
         {!template && <>
-          {text("subject", "Subject")}
-          <Field label="Body"><textarea className="input !h-32 py-2"
-            value={String(cfg.body_text ?? "")}
-            onChange={(e) => set({ body_text: e.target.value })} /></Field>
+          <EmailBlockEditor businessId={businessId}
+            initialDesignJson={typeof cfg.design_json === "string" ? cfg.design_json : null}
+            initialHtml={String(cfg.body_html ?? "")}
+            subject={String(cfg.subject ?? "")}
+            onSubjectChange={(subject) => set({ subject })}
+            onChange={(value) => set({ design_json: value.designJson,
+              body_html: value.bodyHtml, body_text: value.bodyText,
+              preheader: value.preheader || undefined })}
+            purpose="campaign" />
           <p className="text-xs text-[#777]">Custom email — or pick a shared template above.</p>
         </>}
       </div>;
@@ -836,23 +1002,97 @@ function StepForm({ businessId, step, onChange }: { businessId: string;
           value={String(cfg.body ?? "")}
           onChange={(e) => set({ body: e.target.value })} /></Field>
       </div>;
-    case "wait":
+    case "wait": {
+      const mode = String(cfg.mode || "delay");
       return <div className="space-y-3">
-        <div className="flex flex-wrap gap-2">
-          {([["1 hour", 0, 1], ["1 day", 1, 0], ["3 days", 3, 0], ["7 days", 7, 0]] as const)
-            .map(([label, d, h]) => <button key={label} className="btn-ghost !px-3"
-              onClick={() => set({ days: d || undefined, hours: h || undefined })}>{label}</button>)}
-        </div>
-        <div className="grid grid-cols-2 gap-3">{num("days", "Days")}{num("hours", "Hours")}</div>
-        <p className="text-xs text-[#777]">The contact waits here, then continues below.</p>
+        <Field label="Wait type"><select className="input" value={mode}
+          onChange={(e) => {
+            const next = e.target.value;
+            if (next === "event") set({ mode: next, event: cfg.event || "reply",
+              timeout_days: cfg.timeout_days ?? 3,
+              event_steps: cfg.event_steps || [],
+              timeout_steps: cfg.timeout_steps || [] });
+            else set({ mode: next });
+          }}>
+          <option value="delay">Fixed delay</option>
+          <option value="until">Until date/time</option>
+          <option value="event">Wait for event (with timeout)</option>
+        </select></Field>
+        {mode === "delay" && <>
+          <div className="flex flex-wrap gap-2">
+            {([["1 hour", 0, 1], ["1 day", 1, 0], ["3 days", 3, 0], ["7 days", 7, 0]] as const)
+              .map(([label, d, h]) => <button key={label} className="btn-ghost !px-3"
+                onClick={() => set({ days: d || undefined, hours: h || undefined })}>{label}</button>)}
+          </div>
+          <div className="grid grid-cols-2 gap-3">{num("days", "Days")}{num("hours", "Hours")}</div>
+          <p className="text-xs text-[#777]">The contact waits here, then continues below.</p>
+        </>}
+        {mode === "until" && <>
+          <Field label="Continue at"><input className="input" type="datetime-local"
+            value={String(cfg.until || "").slice(0, 16)}
+            onChange={(e) => set({ until: e.target.value
+              ? new Date(e.target.value).toISOString() : undefined })} /></Field>
+          <p className="text-xs text-[#777]">Shown in your timezone, stored
+            as UTC. Contacts already past this time continue immediately.</p>
+        </>}
+        {mode === "event" && <>
+          <Field label="Event"><select className="input"
+            value={String(cfg.event || "reply")}
+            onChange={(e) => set({ event: e.target.value })}>
+            <option value="reply">Contact replies</option>
+            <option value="open">Email opened</option>
+            <option value="click">Email clicked</option>
+            <option value="tag">Tag added</option>
+          </select></Field>
+          {cfg.event === "tag" &&
+            <Field label="Only this tag"><NamePicker businessId={businessId}
+              kind="tags" items={pickers.tags.data}
+              failed={pickers.tags.isError}
+              idValue={cfg.tag_id} nameValue={cfg.tag_name}
+              onPick={(id, name) => set({ tag_id: id || undefined,
+                tag_name: name || undefined })} /></Field>}
+          {cfg.event === "reply" &&
+            <Field label="Only when classification is"><select className="input"
+              value={String(cfg.classification || "")}
+              onChange={(e) => set({ classification: e.target.value || undefined })}>
+              <option value="">Any reply</option>
+              {CLASSIFICATIONS.map((c) =>
+                <option key={c} value={c}>{c.replaceAll("_", " ")}</option>)}
+            </select></Field>}
+          <div className="grid grid-cols-2 gap-3">
+            {num("timeout_days", "Timeout days")}
+            {num("timeout_hours", "Timeout hours")}
+          </div>
+          <p className="text-xs text-[#777]">If the event happens, contacts
+            take the <strong className="text-[#007A38]">Event</strong> column;
+            after the timeout they take the
+            <strong className="text-[#B91C1C]"> Timeout</strong> column.
+            Both merge back below. Use “+” on each column to add steps.</p>
+        </>}
       </div>;
+    }
+    case "goal":
+      return <div className="space-y-3">
+        <p className="text-sm text-[#555]">Exit condition, checked
+          <strong> before every step</strong>: as soon as these conditions
+          hold, the contact leaves the automation as
+          <strong> goal met</strong> — wherever this node sits.</p>
+        <ConditionRows
+          value={(cfg.conditions as Conditions) || { match: "all", conditions: [] }}
+          pickers={pickers}
+          onChange={(conditions) => set({ conditions })} />
+      </div>;
+    case "end":
+      return <p className="text-sm text-[#555]">Stops the automation here
+        for this contact. Steps below End in the same column are
+        unreachable and block publishing.</p>;
     case "branch":
       return <div className="space-y-3">
         <p className="text-sm text-[#555]">Contacts matching go down the
           <strong className="text-[#007A38]"> Yes</strong> column, everyone else down
           <strong className="text-[#B91C1C]"> No</strong>. Both merge back below.</p>
         <ConditionRows value={(cfg.conditions as Conditions) || { match: "all", conditions: [] }}
-          customFields={pickers.customFields.data}
+          pickers={pickers}
           onChange={(conditions) => set({ conditions })} />
       </div>;
     case "webhook":
@@ -887,84 +1127,149 @@ function StepForm({ businessId, step, onChange }: { businessId: string;
 }
 
 /* ---------------------------------------------------------- trigger form */
+/** Any-of multi-trigger start (Phase B): each trigger has its own config
+ * pickers; the first is the primary (legacy trigger_type/config mirror). */
 function TriggerForm({ businessId, doc, automationId, webhookPath, onChange, onSecret }: {
   businessId: string; doc: Doc; automationId: string | null;
   webhookPath?: string; onChange: (patch: Partial<Doc>, key?: string) => void;
   onSecret: (s: string) => void }) {
   const pickers = usePickers(businessId);
-  const cfg = doc.trigger_config;
-  const setCfg = (patch: Record<string, unknown>) => {
-    const next = { ...cfg };
+  const triggers = doc.triggers.length ? doc.triggers
+    : [{ trigger_type: doc.trigger_type, trigger_config: doc.trigger_config }];
+  const setTriggers = (next: TriggerItem[]) => {
+    const items = next.length ? next
+      : [{ trigger_type: "manual", trigger_config: {} }];
+    onChange({ triggers: items, trigger_type: items[0].trigger_type,
+               trigger_config: items[0].trigger_config }, "triggers");
+  };
+  const setItem = (i: number, patch: Partial<TriggerItem>) =>
+    setTriggers(triggers.map((t, j) => j === i ? { ...t, ...patch } : t));
+  const setCfg = (i: number, patch: Record<string, unknown>) => {
+    const next = { ...triggers[i].trigger_config };
     for (const [k, v] of Object.entries(patch)) {
       if (v === undefined || v === "") delete next[k]; else next[k] = v;
     }
-    onChange({ trigger_config: next }, "trigger_config");
+    setItem(i, { trigger_config: next });
   };
   const regen = useMutation({
     mutationFn: () => api.post<{ webhook_secret: string }>(
       `/api/v1/businesses/${businessId}/automations/${automationId}/webhook-secret`),
     onSuccess: (r) => onSecret(r.webhook_secret) });
+  const hasWebhook = triggers.some((t) => t.trigger_type === "webhook");
   return <div className="space-y-4">
     <Field label="Description"><input className="input" value={doc.description}
       onChange={(e) => onChange({ description: e.target.value }, "description")} /></Field>
-    <Field label="Trigger"><select className="input" value={doc.trigger_type}
-      onChange={(e) => onChange({ trigger_type: e.target.value })}>
-      {(pickers.meta.data?.triggers || [doc.trigger_type]).map((t) =>
-        <option key={t} value={t}>{t.replaceAll("_", " ")}</option>)}
-    </select></Field>
-    {doc.trigger_type === "reply_received" &&
-      <Field label="Only when classification is"><select className="input"
-        value={String(cfg.classification || "")}
-        onChange={(e) => setCfg({ classification: e.target.value })}>
-        <option value="">Any reply</option>
-        {CLASSIFICATIONS.map((c) => <option key={c} value={c}>{c.replaceAll("_", " ")}</option>)}
-      </select></Field>}
-    {doc.trigger_type === "tag_added" &&
-      <Field label="Only this tag"><NamePicker businessId={businessId} kind="tags"
-        items={pickers.tags.data} failed={pickers.tags.isError}
-        idValue={cfg.tag_id} nameValue={cfg.tag_name}
-        onPick={(id, name) => setCfg({ tag_id: id || undefined, tag_name: name || undefined })} /></Field>}
-    {doc.trigger_type === "list_added" &&
-      <Field label="Only this list"><NamePicker businessId={businessId} kind="lists"
-        items={pickers.lists.data} failed={pickers.lists.isError}
-        idValue={cfg.list_id} nameValue={cfg.list_name}
-        onPick={(id, name) => setCfg({ list_id: id || undefined, list_name: name || undefined })} /></Field>}
-    {["deal_stage_changed", "deal_created", "deal_won", "deal_lost"].includes(doc.trigger_type) &&
-      <PipelineStagePicker pipelines={pickers.pipelines.data} cfg={cfg} set={setCfg} />}
-    {doc.trigger_type === "custom_event" &&
-      <Field label="Event name"><input className="input" value={String(cfg.event_name || "")}
-        placeholder="booking_created"
-        onChange={(e) => setCfg({ event_name: e.target.value })} /></Field>}
-    {["trial_ending", "renewal_due"].includes(doc.trigger_type) &&
-      <Field label="Days before"><input className="input" type="number"
-        value={String(cfg.days_before ?? "")}
-        onChange={(e) => setCfg({ days_before: e.target.value === "" ? undefined : Number(e.target.value) })} /></Field>}
-    {doc.trigger_type === "no_reply" &&
-      <Field label="Days without reply"><input className="input" type="number"
-        value={String(cfg.days ?? "")}
-        onChange={(e) => setCfg({ days: e.target.value === "" ? undefined : Number(e.target.value) })} /></Field>}
-    {doc.trigger_type === "lifecycle_changed" &&
-      <Field label="Only when lifecycle becomes"><select className="input"
-        value={String(cfg.lifecycle_stage || "")}
-        onChange={(e) => setCfg({ lifecycle_stage: e.target.value })}>
-        <option value="">Any stage</option>
-        {LIFECYCLES.map((l) => <option key={l} value={l}>{l}</option>)}
-      </select></Field>}
-    {doc.trigger_type === "webhook" && <div className="bg-[#F7FAF8] rounded-2xl p-3 text-sm">
+    <div>
+      <p className="text-sm font-semibold text-[#555]">Triggers (any of)</p>
+      <p className="text-xs text-[#777] mt-0.5">The automation starts when
+        <strong> any</strong> of these happens.</p>
+    </div>
+    {triggers.map((item, i) => {
+      const cfg = item.trigger_config;
+      const type = item.trigger_type;
+      return <div key={i} className="border border-[#E5E7EB] rounded-2xl p-3 space-y-3">
+        <div className="flex items-center gap-2">
+          <span className="text-xs font-bold uppercase tracking-wide text-[#777]">
+            {i === 0 ? "Starts when" : "Or when"}</span>
+          <span className="flex-1" />
+          {triggers.length > 1 && <button aria-label="Remove trigger"
+            onClick={() => setTriggers(triggers.filter((_, j) => j !== i))}>
+            <Trash2 size={15} /></button>}
+        </div>
+        <Field label="Trigger"><select className="input" value={type}
+          onChange={(e) => setItem(i, { trigger_type: e.target.value,
+                                        trigger_config: {} })}>
+          {(pickers.meta.data?.triggers || [type]).map((t) =>
+            <option key={t} value={t}>{t.replaceAll("_", " ")}</option>)}
+          {pickers.meta.data && !pickers.meta.data.triggers.includes(type)
+            && <option value={type}>{type.replaceAll("_", " ")}</option>}
+        </select></Field>
+        {type === "reply_received" &&
+          <Field label="Only when classification is"><select className="input"
+            value={String(cfg.classification || "")}
+            onChange={(e) => setCfg(i, { classification: e.target.value })}>
+            <option value="">Any reply</option>
+            {CLASSIFICATIONS.map((c) =>
+              <option key={c} value={c}>{c.replaceAll("_", " ")}</option>)}
+          </select></Field>}
+        {type === "tag_added" &&
+          <Field label="Only this tag"><NamePicker businessId={businessId}
+            kind="tags" items={pickers.tags.data}
+            failed={pickers.tags.isError}
+            idValue={cfg.tag_id} nameValue={cfg.tag_name}
+            onPick={(id, name) => setCfg(i, { tag_id: id || undefined,
+              tag_name: name || undefined })} /></Field>}
+        {type === "list_added" &&
+          <Field label="Only this list"><NamePicker businessId={businessId}
+            kind="lists" items={pickers.lists.data}
+            failed={pickers.lists.isError}
+            idValue={cfg.list_id} nameValue={cfg.list_name}
+            onPick={(id, name) => setCfg(i, { list_id: id || undefined,
+              list_name: name || undefined })} /></Field>}
+        {type === "form_submitted" &&
+          <Field label="Only this form">
+            {pickers.forms.data?.length
+              ? <select className="input" value={String(cfg.form_id || "")}
+                  onChange={(e) => { const f = pickers.forms.data
+                      ?.find((x) => x.id === e.target.value);
+                    setCfg(i, { form_id: f?.id, form_name: f?.name }); }}>
+                  <option value="">Any form</option>
+                  {pickers.forms.data.map((f) =>
+                    <option key={f.id} value={f.id}>{f.name}</option>)}
+                </select>
+              : <input className="input" value={String(cfg.form_name || "")}
+                  placeholder="Form name"
+                  onChange={(e) => setCfg(i, { form_name: e.target.value,
+                    form_id: undefined })} />}
+          </Field>}
+        {["deal_stage_changed", "deal_created", "deal_won", "deal_lost"]
+            .includes(type) &&
+          <PipelineStagePicker pipelines={pickers.pipelines.data} cfg={cfg}
+            set={(patch) => setCfg(i, patch)} />}
+        {type === "custom_event" &&
+          <Field label="Event name"><input className="input"
+            value={String(cfg.event_name || "")} placeholder="booking_created"
+            onChange={(e) => setCfg(i, { event_name: e.target.value })} /></Field>}
+        {["trial_ending", "renewal_due"].includes(type) &&
+          <Field label="Days before"><input className="input" type="number"
+            value={String(cfg.days_before ?? "")}
+            onChange={(e) => setCfg(i, { days_before: e.target.value === ""
+              ? undefined : Number(e.target.value) })} /></Field>}
+        {type === "no_reply" &&
+          <Field label="Days without reply"><input className="input"
+            type="number" value={String(cfg.days ?? "")}
+            onChange={(e) => setCfg(i, { days: e.target.value === ""
+              ? undefined : Number(e.target.value) })} /></Field>}
+        {type === "lifecycle_changed" &&
+          <Field label="Only when lifecycle becomes"><select className="input"
+            value={String(cfg.lifecycle_stage || "")}
+            onChange={(e) => setCfg(i, { lifecycle_stage: e.target.value })}>
+            <option value="">Any stage</option>
+            {LIFECYCLES.map((l) => <option key={l} value={l}>{l}</option>)}
+          </select></Field>}
+      </div>;
+    })}
+    <button className="btn-ghost" onClick={() =>
+      setTriggers([...triggers, { trigger_type: "tag_added",
+                                  trigger_config: {} }])}>
+      <Plus size={14} /> Add trigger (any of)</button>
+    {hasWebhook && <div className="bg-[#F7FAF8] rounded-2xl p-3 text-sm">
       <p className="font-semibold">Webhook trigger</p>
       <p className="text-xs text-[#555] mt-1 break-all">POST {webhookPath
         || (automationId ? `/api/v1/public/automations/${automationId}/webhook`
           : "— save the draft first to get the URL —")}
         {" "}with header X-Automation-Secret.</p>
-      {automationId && <button className="btn-ghost mt-2" disabled={regen.isPending}
+      {automationId && <button className="btn-ghost mt-2"
+        disabled={regen.isPending}
         onClick={() => regen.mutate()}>Regenerate secret</button>}
     </div>}
     <div>
       <p className="text-sm font-semibold text-[#555] mb-2">Entry conditions</p>
-      <ConditionRows value={doc.conditions} customFields={pickers.customFields.data}
+      <ConditionRows value={doc.conditions} pickers={pickers}
         onChange={(conditions) => onChange({ conditions }, "conditions")} />
     </div>
-    <Field label="Re-entry policy"><select className="input" value={doc.reentry_policy}
+    <Field label="Re-entry policy"><select className="input"
+      value={doc.reentry_policy}
       onChange={(e) => onChange({ reentry_policy: e.target.value })}>
       <option value="always">Always</option>
       <option value="once">Once per contact</option>
@@ -973,6 +1278,7 @@ function TriggerForm({ businessId, doc, automationId, webhookPath, onChange, onS
     {doc.reentry_policy === "cooldown" &&
       <Field label="Cooldown days"><input className="input" type="number"
         value={doc.cooldown_days}
-        onChange={(e) => onChange({ cooldown_days: Number(e.target.value) }, "cooldown")} /></Field>}
+        onChange={(e) => onChange(
+          { cooldown_days: Number(e.target.value) }, "cooldown")} /></Field>}
   </div>;
 }
