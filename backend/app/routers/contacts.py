@@ -1,31 +1,35 @@
-import csv, io, json, re, time
+import csv, io, json, os, re, time, uuid
 from collections import defaultdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
-from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi import (APIRouter, BackgroundTasks, Depends, File, Form, HTTPException,
+                     Query, Request, UploadFile)
+from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, EmailStr, Field, field_validator
-from sqlalchemy import func, or_
+from sqlalchemy import and_, exists, false, func, or_, true
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload, selectinload
 from ..audit import audit
-from ..db import get_db
+from ..contact_import import (CB_FIELDS, EMAIL_STATUSES, LIFECYCLES, MAX_IMPORT_BYTES,
+                              PERSON_FIELDS, fluentcrm_mapping, import_dir,
+                              process_import_job_by_id, serialize_import_job)
+from ..db import SessionLocal, get_db
 from ..deps import current_user, get_membership, require_permission
-from ..models import (Business, Company, Contact, ContactBusiness, ContactList, ContactListMember,
-                      ContactTag, CustomField, CustomFieldValue, FormSubmission, LeadForm,
-                      Membership, Note, Segment, Tag, TimelineEvent, User)
+from ..models import (Automation, AutomationEnrollment, Business, Company, Contact,
+                      ContactBusiness, ContactList, ContactListMember, ContactTag,
+                      CustomField, CustomFieldValue, Deal, DealStageHistory, EmailJob,
+                      EmailSequence, FormSubmission, ImportJob, LeadForm, Membership,
+                      Note, Pipeline, PipelineStage, Segment, SequenceEnrollment,
+                      Suppression, Tag, TimelineEvent, User)
+from ..pagination import envelope, page_params, paginate_query
 from ..permissions import has_permission
-from ..automation_service import emit_event
+from ..automation_service import automation_triggers, emit_event
+from ..automation_service import enroll as automation_enroll
+from ..email_service import BAD_EMAIL_STATUSES, stop_enrollments, suppress
 from ..api_service import queue_webhook_event
 
 router = APIRouter(tags=["contacts"])
-LIFECYCLES = {"lead","mql","sql","opportunity","customer","churned","partner"}
-EMAIL_STATUSES = {"subscribed","unsubscribed","bounced","complained","suppressed","pending"}
 FIELD_TYPES = {"text","number","date","dropdown","multi_select","checkbox","url","currency"}
-PERSON_FIELDS = ["first_name","last_name","email","phone","whatsapp","job_title","address","city",
-                 "country","language","timezone","website","linkedin","avatar_url"]
-CB_FIELDS = ["company_id","company_role","lifecycle_stage","lead_score","email_status","consent_status",
-             "consent_source","owner_user_id","source","external_id","external_source"]
 
 def now(): return datetime.now(timezone.utc)
 def event(db, business_id, cb_id, actor_id, event_type, title, details=None, company_id=None):
@@ -144,12 +148,63 @@ class SegmentIn(BaseModel):
 class NoteIn(BaseModel):
     body: str = Field(min_length=1, max_length=10000)
     pinned: bool = False
+class ContactFilterIn(BaseModel):
+    """Filter payload captured with a select-all-matching selection, so
+    the bulk action applies to exactly what the user saw filtered."""
+    search: str | None = Field(default=None, max_length=200)
+    tag_id: str | None = None
+    list_id: str | None = None
+    lifecycle: str | None = None
+    segment_id: str | None = None
+    business_ids: list[str] | None = Field(default=None, max_length=100)
+
+class BulkParams(BaseModel):
+    """Action parameters for bulk contacts ({filter, action, params})."""
+    tag_id: str | None = None
+    tag_name: str | None = Field(default=None, max_length=120)
+    list_id: str | None = None
+    list_name: str | None = Field(default=None, max_length=160)
+    owner_user_id: str | None = None
+    clear_owner: bool = False
+    lifecycle_stage: str | None = None
+    email_status: str | None = None
+    consent_status: str | None = None
+    consent_source: str | None = Field(default=None, max_length=160)
+    pipeline_id: str | None = None
+    stage_id: str | None = None
+    skip_existing_open: bool = True
+    deal_title: str | None = Field(default=None, max_length=300)
+    automation_id: str | None = None
+    sequence_id: str | None = None
+    confirm_count: int | None = Field(default=None, ge=0)
+
+class BulkSelectionIn(BaseModel):
+    id: str
+    business_id: str
+
+class BulkGroupIn(BaseModel):
+    business_id: str
+    ids: list[str] = Field(default_factory=list, max_length=5000)
+
 class BulkIn(BaseModel):
-    ids: list[str] = Field(min_length=1, max_length=500)
-    action: str  # add_tag | remove_tag | add_list | assign_owner | delete
+    ids: list[str] = Field(default_factory=list, max_length=5000)
+    # All-businesses selection: per-contact business, or pre-grouped.
+    selections: list[BulkSelectionIn] = Field(default_factory=list, max_length=5000)
+    groups: list[BulkGroupIn] = Field(default_factory=list, max_length=100)
+    # select_all_matching: act on every contact matching `filter`
+    # (server-resolved, chunked) instead of the explicit page ids.
+    select_all_matching: bool = False
+    filter: ContactFilterIn | None = None
+    action: str  # see BULK_ACTIONS (+ "export" on the export endpoints)
+    params: BulkParams | None = None
+    # Per-business overrides (owner/pipeline/automation/sequence targets
+    # are business-specific in an all-businesses selection).
+    params_by_business: dict[str, BulkParams] | None = None
+    # Legacy flat fields, still accepted (params wins over these).
     tag_id: str | None = None
     list_id: str | None = None
     owner_user_id: str | None = None
+    confirm_count: int | None = Field(default=None, ge=0)
 class MergeIn(BaseModel):
     source_id: str
     target_id: str
@@ -196,12 +251,44 @@ def custom_of(db, cb):
             for v in db.query(CustomFieldValue).filter_by(contact_business_id=cb.id).all()}
     return {f.key: vals.get(f.id) for f in fields}
 
-def serialize_cb(db, cb):
+def _cb_context(db, cbs):
+    """Batch-preload everything serialize_cb needs for a page of contacts
+    (business names, tags, lists, custom fields+values) in a constant
+    number of queries — no per-row N+1 at 20k contacts."""
+    ids = [cb.id for cb in cbs] or ["-"]
+    bids = list({cb.business_id for cb in cbs}) or ["-"]
+    biz_names = {b.id: b.name for b in db.query(Business).filter(Business.id.in_(bids)).all()}
+    tags: dict[str, list] = defaultdict(list)
+    for cb_id, t in (db.query(ContactTag.contact_business_id, Tag)
+                     .join(Tag, Tag.id == ContactTag.tag_id)
+                     .filter(ContactTag.contact_business_id.in_(ids)).all()):
+        tags[cb_id].append({"id": t.id, "name": t.name, "color": t.color})
+    lists: dict[str, list] = defaultdict(list)
+    for cb_id, l in (db.query(ContactListMember.contact_business_id, ContactList)
+                     .join(ContactList, ContactList.id == ContactListMember.list_id)
+                     .filter(ContactListMember.contact_business_id.in_(ids)).all()):
+        lists[cb_id].append({"id": l.id, "name": l.name})
+    fields_by_business: dict[str, list] = defaultdict(list)
+    for f in (db.query(CustomField).filter(CustomField.business_id.in_(bids))
+              .order_by(CustomField.sort_order).all()):
+        fields_by_business[f.business_id].append(f)
+    values: dict[str, dict] = defaultdict(dict)
+    if any(fields_by_business.values()):
+        for v in db.query(CustomFieldValue).filter(
+                CustomFieldValue.contact_business_id.in_(ids)).all():
+            values[v.contact_business_id][v.custom_field_id] = (
+                json.loads(v.value) if v.value is not None else None)
+    return {"biz_names": biz_names, "tags": tags, "lists": lists,
+            "fields": fields_by_business, "values": values}
+
+def serialize_cb(db, cb, ctx=None):
+    if ctx is None:
+        ctx = _cb_context(db, [cb])
     c, comp = cb.contact, cb.company
-    biz = db.get(Business, cb.business_id)
+    vals = ctx["values"].get(cb.id, {})
     return {
         "id": cb.id, "contact_id": c.id, "business_id": cb.business_id,
-        "business_name": biz.name if biz else None,
+        "business_name": ctx["biz_names"].get(cb.business_id),
         "first_name": c.first_name, "last_name": c.last_name,
         "name": f"{c.first_name} {c.last_name}".strip() or c.email or "(no name)",
         "email": c.email, "phone": c.phone, "whatsapp": c.whatsapp, "job_title": c.job_title,
@@ -213,23 +300,43 @@ def serialize_cb(db, cb):
         "consent_at": cb.consent_at.isoformat() if cb.consent_at else None,
         "owner_user_id": cb.owner_user_id, "source": cb.source,
         "external_id": cb.external_id, "external_source": cb.external_source,
-        "tags": [{"id": t.id, "name": t.name, "color": t.color} for t in tags_of(db, cb.id)],
-        "lists": [{"id": l.id, "name": l.name} for l in lists_of(db, cb.id)],
-        "custom_fields": custom_of(db, cb),
+        "tags": ctx["tags"].get(cb.id, []),
+        "lists": ctx["lists"].get(cb.id, []),
+        "custom_fields": {f.key: vals.get(f.id) for f in ctx["fields"].get(cb.business_id, [])},
         "deleted_at": cb.deleted_at.isoformat() if cb.deleted_at else None,
         "created_at": cb.created_at.isoformat(), "updated_at": cb.updated_at.isoformat(),
     }
 
-def serialize_company(db, comp):
-    count = db.query(func.count(ContactBusiness.id)).filter_by(company_id=comp.id, business_id=comp.business_id).filter(ContactBusiness.deleted_at.is_(None)).scalar()
-    biz = db.get(Business, comp.business_id)
-    return {"id": comp.id, "business_id": comp.business_id, "business_name": biz.name if biz else None,
+def serialize_cbs(db, cbs):
+    ctx = _cb_context(db, cbs)
+    return [serialize_cb(db, cb, ctx) for cb in cbs]
+
+def serialize_company(db, comp, ctx=None):
+    if ctx is None:
+        ctx = _company_context(db, [comp])
+    return {"id": comp.id, "business_id": comp.business_id,
+            "business_name": ctx["biz_names"].get(comp.business_id),
             "name": comp.name, "domain": comp.domain, "industry": comp.industry, "size": comp.size,
             "country": comp.country, "city": comp.city, "address": comp.address, "website": comp.website,
             "vat_id": comp.vat_id, "billing_name": comp.billing_name, "billing_email": comp.billing_email,
             "billing_address": comp.billing_address, "owner_user_id": comp.owner_user_id,
             "external_id": comp.external_id, "external_source": comp.external_source,
-            "contact_count": count, "created_at": comp.created_at.isoformat()}
+            "contact_count": ctx["counts"].get(comp.id, 0),
+            "created_at": comp.created_at.isoformat()}
+
+def _company_context(db, companies):
+    ids = [c.id for c in companies] or ["-"]
+    bids = list({c.business_id for c in companies}) or ["-"]
+    counts = dict(db.query(ContactBusiness.company_id, func.count(ContactBusiness.id))
+                  .filter(ContactBusiness.company_id.in_(ids),
+                          ContactBusiness.deleted_at.is_(None))
+                  .group_by(ContactBusiness.company_id).all())
+    biz_names = {b.id: b.name for b in db.query(Business).filter(Business.id.in_(bids)).all()}
+    return {"counts": counts, "biz_names": biz_names}
+
+def serialize_companies(db, companies):
+    ctx = _company_context(db, companies)
+    return [serialize_company(db, c, ctx) for c in companies]
 
 def set_tags_lists(db, business_id, cb, tag_ids=None, list_ids=None):
     if tag_ids is not None:
@@ -316,35 +423,72 @@ def create_cb(db, business_id, actor_id, data: dict, event_type="contact_created
     return cb
 
 # ---------- contacts ----------
-def contact_query(db, business_ids, search=None, tag_id=None, list_id=None, lifecycle=None, segment_id=None):
+def _like_pattern(search: str) -> str:
+    escaped = search.lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
+
+def contact_query(db, business_ids, search=None, tag_id=None, list_id=None,
+                  lifecycle=None, segment_id=None):
+    """Filtered ContactBusiness query (not executed): callers paginate,
+    count, stream-export or resolve ids from it. Search uses
+    lower(col) LIKE so the Postgres pg_trgm GIN indexes (0018) apply;
+    SQLite falls back to a LIKE scan over the business slice."""
     q = (db.query(ContactBusiness).join(Contact, Contact.id == ContactBusiness.contact_id)
-         .filter(ContactBusiness.business_id.in_(business_ids), ContactBusiness.deleted_at.is_(None)))
+         .options(joinedload(ContactBusiness.contact), joinedload(ContactBusiness.company))
+         .filter(ContactBusiness.business_id.in_(business_ids),
+                 ContactBusiness.deleted_at.is_(None)))
     if search:
-        like = f"%{search.lower()}%"
-        q = q.filter(or_(func.lower(Contact.first_name).like(like), func.lower(Contact.last_name).like(like),
-                         func.lower(Contact.email).like(like), Contact.phone.like(like)))
+        like = _like_pattern(search)
+        q = q.filter(or_(
+            func.lower(Contact.first_name + " " + Contact.last_name).like(like, escape="\\"),
+            func.lower(Contact.first_name).like(like, escape="\\"),
+            func.lower(Contact.last_name).like(like, escape="\\"),
+            func.lower(Contact.email).like(like, escape="\\"),
+            Contact.phone.like(f"%{search}%")))
     if lifecycle: q = q.filter(ContactBusiness.lifecycle_stage == lifecycle)
-    if tag_id: q = q.join(ContactTag, ContactTag.contact_business_id == ContactBusiness.id).filter(ContactTag.tag_id == tag_id)
-    if list_id: q = q.join(ContactListMember, ContactListMember.contact_business_id == ContactBusiness.id).filter(ContactListMember.list_id == list_id)
-    rows = q.order_by(ContactBusiness.created_at.desc()).all()
+    if tag_id:
+        q = q.filter(exists().where(and_(
+            ContactTag.contact_business_id == ContactBusiness.id,
+            ContactTag.tag_id == tag_id)))
+    if list_id:
+        q = q.filter(exists().where(and_(
+            ContactListMember.contact_business_id == ContactBusiness.id,
+            ContactListMember.list_id == list_id)))
     if segment_id:
         seg = db.get(Segment, segment_id)
-        if not seg or seg.business_id not in business_ids: raise HTTPException(404, "Segment not found")
-        rows = [cb for cb in rows if cb.business_id == seg.business_id and segment_match(db, cb, json.loads(seg.rules))]
-    return rows
+        if not seg or seg.business_id not in business_ids:
+            raise HTTPException(404, "Segment not found")
+        q = q.filter(ContactBusiness.business_id == seg.business_id,
+                     segment_condition(json.loads(seg.rules)))
+    return q.order_by(ContactBusiness.created_at.desc(), ContactBusiness.id)
+
+def _authorized_business_ids(db, user, permission):
+    return [m.business_id for m in db.query(Membership).filter_by(user_id=user.id).all()
+            if has_permission(m.role, permission)]
 
 @router.get("/api/v1/contacts")
 def list_contacts_all(search: str | None = None, lifecycle: str | None = None,
+                      page: int = Query(default=1, ge=1), page_size: int = Query(default=25),
                       user: User = Depends(current_user), db: Session = Depends(get_db)):
     """All-businesses aggregate: only businesses where user has contacts.view."""
-    bids = [m.business_id for m in db.query(Membership).filter_by(user_id=user.id).all() if has_permission(m.role, "contacts.view")]
-    return [serialize_cb(db, cb) for cb in contact_query(db, bids or ["-"], search, lifecycle=lifecycle)]
+    page, page_size = page_params(page, page_size)
+    bids = _authorized_business_ids(db, user, "contacts.view")
+    rows, total = paginate_query(
+        contact_query(db, bids or ["-"], search, lifecycle=lifecycle), page, page_size)
+    return envelope(serialize_cbs(db, rows), total, page, page_size)
 
 @router.get("/api/v1/businesses/{business_id}/contacts")
 def list_contacts(business_id: str, search: str | None = None, tag_id: str | None = None,
-                  list_id: str | None = None, lifecycle: str | None = None, segment_id: str | None = None,
-                  m: Membership = Depends(require_permission("contacts.view")), db: Session = Depends(get_db)):
-    return [serialize_cb(db, cb) for cb in contact_query(db, [business_id], search, tag_id, list_id, lifecycle, segment_id)]
+                  list_id: str | None = None, lifecycle: str | None = None,
+                  segment_id: str | None = None,
+                  page: int = Query(default=1, ge=1), page_size: int = Query(default=25),
+                  m: Membership = Depends(require_permission("contacts.view")),
+                  db: Session = Depends(get_db)):
+    page, page_size = page_params(page, page_size)
+    rows, total = paginate_query(
+        contact_query(db, [business_id], search, tag_id, list_id, lifecycle, segment_id),
+        page, page_size)
+    return envelope(serialize_cbs(db, rows), total, page, page_size)
 
 @router.post("/api/v1/businesses/{business_id}/contacts", status_code=201)
 def create_contact(business_id: str, body: ContactIn,
@@ -430,45 +574,672 @@ def restore_contact(business_id: str, cb_id: str,
     event(db, business_id, cb.id, m.user_id, "contact_restored", "Contact restored")
     db.commit(); return serialize_cb(db, cb)
 
+# ---------- bulk operations ----------
+# One core (_bulk_for_business) serves the per-business endpoint and the
+# all-businesses endpoint, which groups a cross-business selection by
+# business and applies the action per group with that business's
+# membership/permissions. Every call returns a partial report:
+# {requested, succeeded, skipped, failed, reasons{reason:count},
+#  errors[{id,reason}] (capped), groups[per-business reports]}.
+# `count` == succeeded (legacy field). Skipped = idempotent no-op or a
+# guardrail (already tagged, suppressed, already enrolled, ...);
+# failed = not found / no access / invalid target for that business.
+BULK_ACTIONS = {
+    "add_tag", "remove_tag", "add_list", "remove_list", "set_lifecycle",
+    "set_email_status", "set_consent", "assign_owner", "add_to_pipeline",
+    "enroll_automation", "enroll_sequence", "stop_sequence", "delete",
+}
+BULK_PERMISSIONS = {
+    "add_tag": "contacts.edit", "remove_tag": "contacts.edit",
+    "add_list": "contacts.edit", "remove_list": "contacts.edit",
+    "set_lifecycle": "contacts.edit", "assign_owner": "contacts.edit",
+    "set_email_status": "email.edit", "set_consent": "email.edit",
+    "add_to_pipeline": "deals.edit", "enroll_automation": "automations.edit",
+    "enroll_sequence": "email.send", "stop_sequence": "email.send",
+    "delete": "contacts.delete",
+}
+# Bulk may only move email status to these; bounced/complained are system
+# outcomes, and a bad status can never be bulk-resurrected to subscribed.
+BULK_EMAIL_STATUSES = {"subscribed", "unsubscribed", "suppressed", "pending"}
+BULK_CONSENT_STATUSES = {"granted", "withdrawn", "denied", "pending", "unknown"}
+BULK_DELETE_CONFIRM_THRESHOLD = 50
+_BULK_CHUNK = 500
+
+
+class BulkError(Exception):
+    def __init__(self, status, message, reason):
+        super().__init__(message)
+        self.status, self.message, self.reason = status, message, reason
+
+
+def _bulk_params(body: BulkIn, business_id: str) -> dict:
+    """Legacy flat fields < params < params_by_business[business_id]."""
+    flat = {k: getattr(body, k) for k in
+            ("tag_id", "list_id", "owner_user_id", "confirm_count")
+            if k in body.model_fields_set}
+    params = dict(flat)
+    if body.params:
+        params.update(body.params.model_dump(exclude_unset=True))
+    override = (body.params_by_business or {}).get(business_id)
+    if override:
+        params.update(override.model_dump(exclude_unset=True))
+    return params
+
+
+def _new_report(db, business_id, requested):
+    biz = db.get(Business, business_id)
+    return {"business_id": business_id,
+            "business_name": biz.name if biz else None,
+            "requested": requested, "succeeded": 0, "skipped": 0,
+            "failed": 0, "reasons": {}, "errors": [], "_succeeded_ids": []}
+
+
+def _tally(report, status, reason=None, cb_id=None):
+    report[status] += 1
+    if status == "succeeded" and cb_id:
+        report["_succeeded_ids"].append(cb_id)
+    if reason:
+        report["reasons"][reason] = report["reasons"].get(reason, 0) + 1
+        if status == "failed" and len(report["errors"]) < 50:
+            report["errors"].append({"id": cb_id, "reason": reason})
+
+
+def _bulk_event_needed(db, business_id, event_type):
+    """Automation events without flooding: only emit per-contact events
+    when an active automation actually triggers on them (or a waiting
+    enrollment could resume on tag_added). Checked once per bulk call,
+    not once per contact; emit_event itself re-checks conditions."""
+    for a in (db.query(Automation).filter_by(business_id=business_id,
+                                             status="active")
+              .filter(Automation.deleted_at.is_(None)).all()):
+        if any(t["trigger_type"] == event_type
+               for t in automation_triggers(a)):
+            return True
+    if event_type == "tag_added":
+        return bool(db.query(AutomationEnrollment.id).filter_by(
+            business_id=business_id, status="waiting").first())
+    return False
+
+
+def _resolve_tag(db, business_id, params, create):
+    if params.get("tag_id"):
+        tag = db.query(Tag).filter_by(id=params["tag_id"],
+                                      business_id=business_id).first()
+        if not tag:
+            raise BulkError(422, "Tag not found in this business",
+                            "tag_not_found")
+        return tag
+    name = (params.get("tag_name") or "").strip()
+    if not name:
+        raise BulkError(422, "tag_id or tag_name is required",
+                        "tag_required")
+    tag = find_by_name_ci(db, Tag, business_id, name)
+    if not tag and create:  # inline create from the bulk picker
+        tag = Tag(business_id=business_id, name=name[:120])
+        db.add(tag); db.flush()
+    return tag  # None on remove = nothing to remove anywhere
+
+
+def _resolve_list(db, business_id, params, create):
+    if params.get("list_id"):
+        lst = db.query(ContactList).filter_by(
+            id=params["list_id"], business_id=business_id).first()
+        if not lst:
+            raise BulkError(422, "List not found in this business",
+                            "list_not_found")
+        return lst
+    name = (params.get("list_name") or "").strip()
+    if not name:
+        raise BulkError(422, "list_id or list_name is required",
+                        "list_required")
+    lst = find_by_name_ci(db, ContactList, business_id, name)
+    if not lst and create:
+        lst = ContactList(business_id=business_id, name=name[:160])
+        db.add(lst); db.flush()
+    return lst
+
+
+def _bulk_prepare(db, business_id, action, params):
+    """Validate params + resolve target objects for one business.
+    Raises BulkError (whole-group failure) on an invalid target."""
+    ctx = {}
+    if action in ("add_tag", "remove_tag"):
+        ctx["tag"] = _resolve_tag(db, business_id, params,
+                                  create=action == "add_tag")
+    elif action in ("add_list", "remove_list"):
+        ctx["list"] = _resolve_list(db, business_id, params,
+                                    create=action == "add_list")
+    elif action == "assign_owner":
+        owner = None if params.get("clear_owner") else params.get("owner_user_id")
+        if owner and not db.query(Membership).filter_by(
+                business_id=business_id, user_id=owner).first():
+            raise BulkError(422, "Owner is not a member of this business",
+                            "owner_not_member")
+        ctx["owner_user_id"] = owner
+    elif action == "set_lifecycle":
+        if params.get("lifecycle_stage") not in LIFECYCLES:
+            raise BulkError(422, "Invalid lifecycle_stage", "invalid_lifecycle")
+        ctx["lifecycle_stage"] = params["lifecycle_stage"]
+    elif action == "set_email_status":
+        if params.get("email_status") not in BULK_EMAIL_STATUSES:
+            raise BulkError(
+                422, "Bulk email_status must be one of "
+                f"{sorted(BULK_EMAIL_STATUSES)}", "invalid_email_status")
+        ctx["email_status"] = params["email_status"]
+    elif action == "set_consent":
+        if params.get("consent_status") not in BULK_CONSENT_STATUSES:
+            raise BulkError(422, "Invalid consent_status", "invalid_consent")
+        if params["consent_status"] == "granted" and not (
+                params.get("consent_source") or "").strip():
+            raise BulkError(422, "consent_source is required when granting "
+                            "consent in bulk", "consent_source_required")
+        ctx["consent_status"] = params["consent_status"]
+        ctx["consent_source"] = (params.get("consent_source") or "").strip() or None
+    elif action == "add_to_pipeline":
+        pipe = db.query(Pipeline).filter_by(
+            id=params.get("pipeline_id") or "-", business_id=business_id
+        ).filter(Pipeline.deleted_at.is_(None)).first()
+        if not pipe:
+            raise BulkError(422, "Pipeline not found in this business",
+                            "pipeline_not_found")
+        stages = sorted(pipe.stages, key=lambda s: s.sort_order)
+        if params.get("stage_id"):
+            stage = next((s for s in stages if s.id == params["stage_id"]),
+                         None)
+            if not stage:
+                raise BulkError(422, "Stage not found in this pipeline",
+                                "stage_not_found")
+        else:
+            stage = next((s for s in stages if not s.is_won and not s.is_lost),
+                         None)
+        if not stage or stage.is_won or stage.is_lost:
+            raise BulkError(422, "Add deals to an open pipeline stage",
+                            "stage_not_open")
+        ctx.update(pipeline=pipe, stage=stage,
+                   skip_existing_open=params.get("skip_existing_open", True),
+                   deal_title=(params.get("deal_title") or "").strip() or None)
+    elif action == "enroll_automation":
+        auto = db.query(Automation).filter_by(
+            id=params.get("automation_id") or "-", business_id=business_id
+        ).filter(Automation.deleted_at.is_(None)).first()
+        if not auto:
+            raise BulkError(422, "Automation not found in this business",
+                            "automation_not_found")
+        if auto.status == "paused":
+            raise BulkError(422, "Automation is paused", "automation_paused")
+        ctx["automation"] = auto
+    elif action in ("enroll_sequence", "stop_sequence"):
+        seq = None
+        if params.get("sequence_id") or action == "enroll_sequence":
+            seq = db.query(EmailSequence).filter_by(
+                id=params.get("sequence_id") or "-", business_id=business_id
+            ).filter(EmailSequence.deleted_at.is_(None)).first()
+            if not seq:
+                raise BulkError(422, "Sequence not found in this business",
+                                "sequence_not_found")
+        if action == "enroll_sequence":
+            if seq.status != "active":
+                raise BulkError(409, "Activate the sequence before enrolling",
+                                "sequence_not_active")
+            steps = sorted(seq.steps, key=lambda s: s.sort_order)
+            if not steps:
+                raise BulkError(422, "Sequence has no steps",
+                                "sequence_no_steps")
+            ctx["first_step"] = steps[0]
+        ctx["sequence"] = seq
+    return ctx
+
+
+def _bulk_chunk(db, business_id, actor_id, action, ctx, chunk, report,
+                emit_needed):
+    cbs = {cb.id: cb for cb in db.query(ContactBusiness)
+           .options(joinedload(ContactBusiness.contact))
+           .filter(ContactBusiness.business_id == business_id,
+                   ContactBusiness.id.in_(chunk),
+                   ContactBusiness.deleted_at.is_(None)).all()}
+    # Preload per-chunk membership/state sets (no per-contact queries).
+    have_tag = have_list = open_deal_cbs = enrolled_auto = enrolled_seq = set()
+    suppressions, active_seq_enrollments = {}, {}
+    if action in ("add_tag", "remove_tag") and ctx.get("tag"):
+        have_tag = {r[0] for r in db.query(ContactTag.contact_business_id)
+                    .filter(ContactTag.tag_id == ctx["tag"].id,
+                            ContactTag.contact_business_id.in_(chunk)).all()}
+    if action in ("add_list", "remove_list") and ctx.get("list"):
+        have_list = {r[0] for r in db.query(
+            ContactListMember.contact_business_id).filter(
+            ContactListMember.list_id == ctx["list"].id,
+            ContactListMember.contact_business_id.in_(chunk)).all()}
+    if action == "add_to_pipeline" and ctx["skip_existing_open"]:
+        open_deal_cbs = {r[0] for r in db.query(Deal.contact_business_id)
+                         .filter(Deal.business_id == business_id,
+                                 Deal.pipeline_id == ctx["pipeline"].id,
+                                 Deal.status == "open",
+                                 Deal.deleted_at.is_(None),
+                                 Deal.contact_business_id.in_(chunk)).all()}
+    if action == "enroll_automation":
+        enrolled_auto = {r[0] for r in db.query(
+            AutomationEnrollment.contact_business_id).filter(
+            AutomationEnrollment.automation_id == ctx["automation"].id,
+            AutomationEnrollment.status.in_(("active", "waiting")),
+            AutomationEnrollment.contact_business_id.in_(chunk)).all()}
+    if action == "enroll_sequence":
+        enrolled_seq = {r[0] for r in db.query(
+            SequenceEnrollment.contact_business_id).filter(
+            SequenceEnrollment.sequence_id == ctx["sequence"].id,
+            SequenceEnrollment.contact_business_id.in_(chunk)).all()}
+    if action == "stop_sequence":
+        q = db.query(SequenceEnrollment).filter(
+            SequenceEnrollment.business_id == business_id,
+            SequenceEnrollment.status == "active",
+            SequenceEnrollment.contact_business_id.in_(chunk))
+        if ctx.get("sequence"):
+            q = q.filter(SequenceEnrollment.sequence_id == ctx["sequence"].id)
+        for enr in q.all():
+            active_seq_enrollments.setdefault(
+                enr.contact_business_id, []).append(enr)
+    if action in ("set_email_status", "set_consent", "enroll_sequence"):
+        emails = {(cb.contact.email or "").lower() for cb in cbs.values()}
+        emails.discard("")
+        if emails:
+            suppressions = {s.email: s.reason for s in db.query(Suppression)
+                            .filter(Suppression.business_id == business_id,
+                                    Suppression.email.in_(emails)).all()}
+
+    for cb_id in chunk:
+        cb = cbs.get(cb_id)
+        if cb is None:
+            _tally(report, "failed", "not_found", cb_id)
+            continue
+        email = (cb.contact.email or "").lower() or None
+        if action == "add_tag":
+            tag = ctx["tag"]
+            if cb_id in have_tag:
+                _tally(report, "skipped", "already_tagged", cb_id); continue
+            db.add(ContactTag(business_id=business_id,
+                              contact_business_id=cb_id, tag_id=tag.id))
+            event(db, business_id, cb_id, actor_id, "tag_added",
+                  f"Tag added: {tag.name}")
+            if emit_needed:
+                emit_event(db, business_id, "tag_added",
+                           {"contact_business_id": cb_id, "tag_id": tag.id,
+                            "tag_name": tag.name, "bulk": True},
+                           event_key=f"tag_added:{cb_id}:{tag.id}:{now().isoformat()}",
+                           actor_id=actor_id)
+        elif action == "remove_tag":
+            tag = ctx.get("tag")
+            if not tag or cb_id not in have_tag:
+                _tally(report, "skipped", "tag_not_present", cb_id); continue
+            db.query(ContactTag).filter(
+                ContactTag.tag_id == tag.id,
+                ContactTag.contact_business_id == cb_id).delete(
+                synchronize_session=False)
+            event(db, business_id, cb_id, actor_id, "tag_removed",
+                  f"Tag removed: {tag.name}")
+        elif action == "add_list":
+            lst = ctx["list"]
+            if cb_id in have_list:
+                _tally(report, "skipped", "already_in_list", cb_id); continue
+            db.add(ContactListMember(business_id=business_id,
+                                     contact_business_id=cb_id,
+                                     list_id=lst.id))
+            event(db, business_id, cb_id, actor_id, "list_added",
+                  f"Added to list: {lst.name}")
+            if emit_needed:
+                emit_event(db, business_id, "list_added",
+                           {"contact_business_id": cb_id, "list_id": lst.id,
+                            "bulk": True},
+                           event_key=f"list_added:{cb_id}:{lst.id}:{now().isoformat()}",
+                           actor_id=actor_id)
+        elif action == "remove_list":
+            lst = ctx.get("list")
+            if not lst or cb_id not in have_list:
+                _tally(report, "skipped", "list_not_present", cb_id); continue
+            db.query(ContactListMember).filter(
+                ContactListMember.list_id == lst.id,
+                ContactListMember.contact_business_id == cb_id).delete(
+                synchronize_session=False)
+            event(db, business_id, cb_id, actor_id, "list_removed",
+                  f"Removed from list: {lst.name}")
+        elif action == "set_lifecycle":
+            if cb.lifecycle_stage == ctx["lifecycle_stage"]:
+                _tally(report, "skipped", "already_in_stage", cb_id); continue
+            old = cb.lifecycle_stage
+            cb.lifecycle_stage = ctx["lifecycle_stage"]
+            event(db, business_id, cb_id, actor_id, "lifecycle_changed",
+                  f"Lifecycle: {old} → {cb.lifecycle_stage}")
+            if emit_needed:
+                emit_event(db, business_id, "lifecycle_changed",
+                           {"contact_business_id": cb_id,
+                            "lifecycle_stage": cb.lifecycle_stage,
+                            "bulk": True},
+                           event_key=f"lifecycle:{cb_id}:{old}->{cb.lifecycle_stage}:{now().isoformat()}",
+                           actor_id=actor_id)
+        elif action == "assign_owner":
+            if cb.owner_user_id == ctx["owner_user_id"]:
+                _tally(report, "skipped", "already_owner", cb_id); continue
+            cb.owner_user_id = ctx["owner_user_id"]
+            event(db, business_id, cb_id, actor_id, "owner_assigned",
+                  "Owner assigned (bulk)" if ctx["owner_user_id"]
+                  else "Owner cleared (bulk)")
+        elif action == "set_email_status":
+            target = ctx["email_status"]
+            if cb.email_status == target:
+                _tally(report, "skipped", "already_email_status", cb_id)
+                continue
+            if target == "subscribed" and (
+                    cb.email_status in BAD_EMAIL_STATUSES
+                    or (email and email in suppressions)):
+                _tally(report, "skipped", "cannot_resubscribe", cb_id)
+                continue
+            if target == "pending" and cb.email_status in BAD_EMAIL_STATUSES:
+                _tally(report, "skipped", "cannot_set_pending", cb_id)
+                continue
+            if target in ("unsubscribed", "suppressed"):
+                if not email:
+                    _tally(report, "skipped", "no_email", cb_id); continue
+                suppress(db, business_id, email,
+                         "unsubscribe" if target == "unsubscribed" else "manual",
+                         cb)
+                suppressions[email] = suppressions.get(email, "manual")
+            cb.email_status = target
+            event(db, business_id, cb_id, actor_id, "email_status_changed",
+                  f"Email status: {target} (bulk)")
+        elif action == "set_consent":
+            target = ctx["consent_status"]
+            if cb.consent_status == target and target != "granted":
+                _tally(report, "skipped", "already_consent_status", cb_id)
+                continue
+            if target == "granted" and (
+                    cb.email_status in BAD_EMAIL_STATUSES
+                    or (email and email in suppressions)):
+                _tally(report, "skipped", "cannot_grant_consent", cb_id)
+                continue
+            cb.consent_status = target
+            if target == "granted":
+                cb.consent_source = ctx["consent_source"]
+                cb.consent_at = now()
+            elif target in ("withdrawn", "denied"):
+                cb.consent_at = None
+                if email:
+                    suppress(db, business_id, email, "manual", cb)
+                    suppressions[email] = suppressions.get(email, "manual")
+                cb.email_status = "unsubscribed"
+            event(db, business_id, cb_id, actor_id, "consent_changed",
+                  f"Consent: {target} (bulk)")
+        elif action == "add_to_pipeline":
+            if cb_id in open_deal_cbs:
+                _tally(report, "skipped", "existing_open_deal", cb_id)
+                continue
+            pipe, stage = ctx["pipeline"], ctx["stage"]
+            name = (f"{cb.contact.first_name} {cb.contact.last_name}".strip()
+                    or cb.contact.email or "Contact")
+            deal = Deal(business_id=business_id, pipeline_id=pipe.id,
+                        stage_id=stage.id, contact_business_id=cb_id,
+                        company_id=cb.company_id,
+                        owner_user_id=cb.owner_user_id or actor_id,
+                        title=(ctx["deal_title"] or f"{name} — {pipe.name}")[:300],
+                        probability=stage.probability, source="bulk",
+                        stage_entered_at=now())
+            db.add(deal); db.flush()
+            db.add(DealStageHistory(
+                business_id=business_id, deal_id=deal.id, pipeline_id=pipe.id,
+                to_stage_id=stage.id, to_stage_name=stage.name,
+                actor_user_id=actor_id, note="Deal created (bulk)"))
+            event(db, business_id, cb_id, actor_id, "deal_created",
+                  f"Deal created: {deal.title} ({stage.name})")
+            open_deal_cbs.add(cb_id)
+            if emit_needed:
+                emit_event(db, business_id, "deal_created",
+                           {"contact_business_id": cb_id, "deal_id": deal.id,
+                            "pipeline_id": pipe.id, "stage_id": stage.id,
+                            "stage_name": stage.name, "bulk": True},
+                           event_key=f"deal_created:{deal.id}",
+                           actor_id=actor_id)
+        elif action == "enroll_automation":
+            if cb_id in enrolled_auto:
+                _tally(report, "skipped", "already_enrolled", cb_id); continue
+            run = automation_enroll(
+                db, ctx["automation"], {"contact_business_id": cb_id,
+                                        "bulk": True},
+                event_key=f"bulk:{uuid.uuid4()}:{cb_id}",
+                actor_id=actor_id, force=False)
+            if run.status == "skipped":
+                _tally(report, "skipped", "reentry_policy", cb_id); continue
+            if run.status == "failed":
+                _tally(report, "failed", "automation_failed", cb_id); continue
+            enrolled_auto.add(cb_id)
+        elif action == "enroll_sequence":
+            seq = ctx["sequence"]
+            if cb_id in enrolled_seq:
+                _tally(report, "skipped", "already_enrolled", cb_id); continue
+            if seq.exclude_customers and cb.lifecycle_stage == "customer":
+                _tally(report, "skipped", "customer_excluded", cb_id); continue
+            if not email:
+                _tally(report, "skipped", "no_email", cb_id); continue
+            if cb.email_status in BAD_EMAIL_STATUSES or email in suppressions:
+                _tally(report, "skipped", "email_not_sendable", cb_id)
+                continue
+            first = ctx["first_step"]
+            next_at = now() + timedelta(days=first.delay_days,
+                                        hours=first.delay_hours)
+            enr = SequenceEnrollment(business_id=business_id,
+                                     sequence_id=seq.id,
+                                     contact_business_id=cb_id,
+                                     next_send_at=next_at)
+            db.add(enr); db.flush()
+            db.add(EmailJob(business_id=business_id,
+                            job_type="sequence_step",
+                            payload=json.dumps({"enrollment_id": enr.id}),
+                            dedupe_key=f"job:seq:{seq.id}:enr:{enr.id}:step:0",
+                            run_at=next_at))
+            event(db, business_id, cb_id, actor_id, "email",
+                  f"Enrolled in sequence: {seq.name}")
+            enrolled_seq.add(cb_id)
+        elif action == "stop_sequence":
+            enrollments = active_seq_enrollments.get(cb_id) or []
+            if not enrollments:
+                _tally(report, "skipped", "not_enrolled", cb_id); continue
+            for enr in enrollments:
+                enr.status = "stopped"
+                enr.stopped_reason = "bulk_stop"
+                enr.next_send_at = None
+            event(db, business_id, cb_id, actor_id, "email",
+                  "Removed from sequence (bulk)")
+        elif action == "delete":
+            cb.deleted_at = now()
+            stop_enrollments(db, cb, "manual")
+            db.query(AutomationEnrollment).filter(
+                AutomationEnrollment.contact_business_id == cb_id,
+                AutomationEnrollment.status.in_(("active", "waiting"))
+            ).update({"status": "stopped", "due_at": None},
+                     synchronize_session=False)
+            event(db, business_id, cb_id, actor_id, "contact_deleted",
+                  "Contact deleted (soft, bulk)")
+            queue_webhook_event(
+                db, business_id, "contact.deleted",
+                {"contact_business_id": cb.id, "external_id": cb.external_id},
+                event_id=f"contact.deleted:{cb.id}:{cb.deleted_at.isoformat()}")
+        _tally(report, "succeeded", cb_id=cb_id)
+    db.flush()
+
+
+def _bulk_for_business(db, business_id, membership, ids, action, params,
+                       select_all_matching=False, total_requested=None,
+                       strict=False):
+    """Apply one bulk action inside one business. Caller commits.
+    strict=True (per-business endpoint) raises HTTPException for
+    permission/target/confirm errors; otherwise they become a failed
+    group in the partial report (all-businesses endpoint)."""
+    ids = list(dict.fromkeys(ids))
+    report = _new_report(db, business_id, len(ids))
+    actor_id = membership.user_id if membership else None
+
+    def fail_group(err: BulkError):
+        if strict:
+            raise HTTPException(err.status, err.message)
+        for cb_id in ids:
+            _tally(report, "failed", err.reason, cb_id)
+        audit(db, business_id=business_id, actor_id=actor_id,
+              action=f"contact.bulk.{action}", entity_type="contact",
+              details={"requested": len(ids), "succeeded": 0, "skipped": 0,
+                       "failed": len(ids), "reason": err.reason,
+                       "select_all_matching": select_all_matching})
+        return report
+
+    if action not in BULK_ACTIONS:
+        err = BulkError(422, "Unknown bulk action", "unknown_action")
+        if strict:
+            raise HTTPException(err.status, err.message)
+        return fail_group(err)
+    if membership is None:
+        return fail_group(BulkError(403, "No access to this business",
+                                    "no_access"))
+    permission = BULK_PERMISSIONS[action]
+    if not has_permission(membership.role, permission):
+        return fail_group(BulkError(
+            403, f"Missing permission: {permission}",
+            f"permission_denied:{permission}"))
+    if action == "delete":
+        total = total_requested if total_requested is not None else len(ids)
+        if (select_all_matching or total > BULK_DELETE_CONFIRM_THRESHOLD) \
+                and params.get("confirm_count") != total:
+            return fail_group(BulkError(
+                422, f"Type the count to confirm deleting {total} contacts: "
+                f"confirm_count must equal {total}",
+                "confirm_count_required"))
+    try:
+        ctx = _bulk_prepare(db, business_id, action, params)
+    except BulkError as err:
+        return fail_group(err)
+    emit_needed = False
+    event_type = {"add_tag": "tag_added", "add_list": "list_added",
+                  "set_lifecycle": "lifecycle_changed",
+                  "add_to_pipeline": "deal_created"}.get(action)
+    if event_type:
+        emit_needed = _bulk_event_needed(db, business_id, event_type)
+    for start in range(0, len(ids), _BULK_CHUNK):
+        _bulk_chunk(db, business_id, actor_id, action, ctx,
+                    ids[start:start + _BULK_CHUNK], report, emit_needed)
+    audit(db, business_id=business_id, actor_id=actor_id,
+          action=f"contact.bulk.{action}", entity_type="contact",
+          details={"requested": report["requested"],
+                   "succeeded": report["succeeded"],
+                   "skipped": report["skipped"], "failed": report["failed"],
+                   "reasons": report["reasons"],
+                   "select_all_matching": select_all_matching,
+                   "params": {k: v for k, v in params.items()
+                              if k in ("tag_id", "tag_name", "list_id",
+                                       "list_name", "lifecycle_stage",
+                                       "email_status", "consent_status",
+                                       "pipeline_id", "stage_id",
+                                       "automation_id", "sequence_id",
+                                       "owner_user_id")}})
+    return report
+
+
+def _bulk_response(action, reports):
+    succeeded_ids = [i for r in reports for i in r["_succeeded_ids"]]
+    reasons: dict[str, int] = {}
+    for r in reports:
+        for k, v in r["reasons"].items():
+            reasons[k] = reasons.get(k, 0) + v
+    groups = [{k: v for k, v in r.items() if not k.startswith("_")}
+              for r in reports]
+    total = {k: sum(r[k] for r in reports)
+             for k in ("requested", "succeeded", "skipped", "failed")}
+    return {"ok": True, "action": action, "count": total["succeeded"],
+            **total, "reasons": reasons, "groups": groups,
+            "succeeded_ids": succeeded_ids[:5000],
+            "succeeded_ids_truncated": len(succeeded_ids) > 5000}
+
+
+def resolve_bulk_ids(db, business_id, body: BulkIn) -> list[str]:
+    """Explicit page ids, or every id matching the captured filter for
+    select-all-matching (resolved server-side, business-scoped)."""
+    if body.select_all_matching:
+        f = body.filter or ContactFilterIn()
+        if f.segment_id:
+            seg = db.get(Segment, f.segment_id)
+            if not seg or seg.business_id != business_id:
+                return []
+        q = contact_query(db, [business_id], f.search, f.tag_id, f.list_id,
+                          f.lifecycle, f.segment_id)
+        return [row[0] for row in q.with_entities(ContactBusiness.id).all()]
+    if not body.ids:
+        raise HTTPException(422, "ids are required unless select_all_matching is set")
+    return list(dict.fromkeys(body.ids))
+
+
 @router.post("/api/v1/businesses/{business_id}/contacts/bulk")
 def bulk_contacts(business_id: str, body: BulkIn,
-                  m: Membership = Depends(require_permission("contacts.edit")), db: Session = Depends(get_db)):
-    cbs = [get_cb(db, business_id, i) for i in body.ids]
-    if body.action == "add_tag" and body.tag_id:
-        tag = db.query(Tag).filter_by(id=body.tag_id, business_id=business_id).first()
-        if not tag: raise HTTPException(422, "Tag not found")
-        for cb in cbs:
-            if not db.query(ContactTag).filter_by(contact_business_id=cb.id, tag_id=tag.id).first():
-                db.add(ContactTag(business_id=business_id, contact_business_id=cb.id, tag_id=tag.id)); db.flush()
-                event(db, business_id, cb.id, m.user_id, "tag_added", f"Tag added: {tag.name}")
-                emit_event(db, business_id, "tag_added",
-                           {"contact_business_id": cb.id, "tag_id": tag.id, "tag_name": tag.name},
-                           event_key=f"tag_added:{cb.id}:{tag.id}:{now().isoformat()}", actor_id=m.user_id)
-    elif body.action == "remove_tag" and body.tag_id:
-        for cb in cbs: db.query(ContactTag).filter_by(contact_business_id=cb.id, tag_id=body.tag_id).delete()
-    elif body.action == "add_list" and body.list_id:
-        lst = db.query(ContactList).filter_by(id=body.list_id, business_id=business_id).first()
-        if not lst: raise HTTPException(422, "List not found")
-        for cb in cbs:
-            if not db.query(ContactListMember).filter_by(contact_business_id=cb.id, list_id=lst.id).first():
-                db.add(ContactListMember(business_id=business_id, contact_business_id=cb.id, list_id=lst.id)); db.flush()
-                emit_event(db, business_id, "list_added",
-                           {"contact_business_id": cb.id, "list_id": lst.id},
-                           event_key=f"list_added:{cb.id}:{lst.id}:{now().isoformat()}", actor_id=m.user_id)
-    elif body.action == "assign_owner":
-        check_owner(db, business_id, body.owner_user_id)
-        for cb in cbs: cb.owner_user_id = body.owner_user_id
-    elif body.action == "delete":
-        if not has_permission(m.role, "contacts.delete"): raise HTTPException(403, "Missing permission: contacts.delete")
-        for cb in cbs:
-            cb.deleted_at = now()
-            queue_webhook_event(db, business_id, "contact.deleted",
-                                {"contact_business_id": cb.id, "external_id": cb.external_id},
-                                event_id=f"contact.deleted:{cb.id}:{cb.deleted_at.isoformat()}")
-    else:
+                  m: Membership = Depends(require_permission("contacts.edit")),
+                  db: Session = Depends(get_db)):
+    """Bulk actions over a page selection or select-all-matching.
+    Accepts legacy flat fields or {filter, action, params}; processed
+    in chunks of 500, returns a succeeded/skipped/failed report."""
+    if body.action == "export":
+        raise HTTPException(422, "Use contacts-export-selected for export")
+    ids = resolve_bulk_ids(db, business_id, body)
+    report = _bulk_for_business(
+        db, business_id, m, ids, body.action,
+        _bulk_params(body, business_id),
+        select_all_matching=body.select_all_matching, strict=True)
+    db.commit()
+    return _bulk_response(body.action, [report])
+
+
+def _grouped_selection(db, user, body: BulkIn):
+    """All-businesses selection -> {business_id: [cb_id, ...]}.
+    Select-all-matching resolves the captured filter in every business
+    the user belongs to (optionally restricted by filter.business_ids);
+    explicit selections carry their business per contact."""
+    groups: dict[str, list[str]] = defaultdict(list)
+    if body.select_all_matching:
+        f = body.filter or ContactFilterIn()
+        wanted = set(f.business_ids or [])
+        for m in db.query(Membership).filter_by(user_id=user.id).all():
+            if wanted and m.business_id not in wanted:
+                continue
+            groups[m.business_id] = resolve_bulk_ids(db, m.business_id, body)
+        return {k: v for k, v in groups.items() if v}
+    for sel in body.selections or []:
+        groups[sel.business_id].append(sel.id)
+    for group in body.groups or []:
+        groups[group.business_id].extend(group.ids)
+    if body.ids:
+        raise HTTPException(422, "All-businesses bulk needs selections "
+                            "[{id, business_id}] or select_all_matching")
+    if not groups:
+        raise HTTPException(422, "selections are required unless "
+                            "select_all_matching is set")
+    return {k: list(dict.fromkeys(v)) for k, v in groups.items()}
+
+
+@router.post("/api/v1/contacts/bulk")
+def bulk_contacts_all(body: BulkIn, user: User = Depends(current_user),
+                      db: Session = Depends(get_db)):
+    """All-businesses bulk: the selection is grouped by business and the
+    action runs per group under that business's membership/permissions.
+    One business failing (permission, invalid target) never blocks the
+    others; the report carries a group entry per business."""
+    if body.action == "export":
+        raise HTTPException(422, "Use contacts-export-selected for export")
+    if body.action not in BULK_ACTIONS:
         raise HTTPException(422, "Unknown bulk action")
-    audit(db, business_id=business_id, actor_id=m.user_id, action=f"contact.bulk.{body.action}", entity_type="contact", details={"count": len(cbs)})
-    db.commit(); return {"ok": True, "count": len(cbs)}
+    grouped = _grouped_selection(db, user, body)
+    total = sum(len(v) for v in grouped.values())
+    memberships = {m.business_id: m for m in db.query(Membership)
+                   .filter_by(user_id=user.id).all()}
+    reports = []
+    for business_id, ids in grouped.items():
+        reports.append(_bulk_for_business(
+            db, business_id, memberships.get(business_id), ids, body.action,
+            _bulk_params(body, business_id),
+            select_all_matching=body.select_all_matching,
+            total_requested=total, strict=False))
+    db.commit()
+    return _bulk_response(body.action, reports)
+
 
 @router.post("/api/v1/businesses/{business_id}/contacts/merge")
 def merge_contacts(business_id: str, body: MergeIn,
@@ -555,18 +1326,32 @@ def gdpr_delete(business_id: str, cb_id: str,
     db.commit(); return {"ok": True, "anonymized_person": others == 0}
 
 # ---------- companies ----------
+def _company_query(db, business_ids, search=None):
+    q = db.query(Company).filter(Company.business_id.in_(business_ids),
+                                 Company.deleted_at.is_(None))
+    if search:
+        like = _like_pattern(search)
+        q = q.filter(or_(func.lower(Company.name).like(like, escape="\\"),
+                         func.lower(Company.domain).like(like, escape="\\")))
+    return q.order_by(Company.name, Company.id)
+
 @router.get("/api/v1/companies")
-def list_companies_all(user: User = Depends(current_user), db: Session = Depends(get_db)):
-    bids = [m.business_id for m in db.query(Membership).filter_by(user_id=user.id).all() if has_permission(m.role, "contacts.view")]
-    rows = db.query(Company).filter(Company.business_id.in_(bids or ["-"]), Company.deleted_at.is_(None)).order_by(Company.name).all()
-    return [serialize_company(db, c) for c in rows]
+def list_companies_all(search: str | None = None,
+                       page: int = Query(default=1, ge=1), page_size: int = Query(default=25),
+                       user: User = Depends(current_user), db: Session = Depends(get_db)):
+    page, page_size = page_params(page, page_size)
+    bids = _authorized_business_ids(db, user, "contacts.view")
+    rows, total = paginate_query(_company_query(db, bids or ["-"], search), page, page_size)
+    return envelope(serialize_companies(db, rows), total, page, page_size)
 
 @router.get("/api/v1/businesses/{business_id}/companies")
 def list_companies(business_id: str, search: str | None = None,
-                   m: Membership = Depends(require_permission("contacts.view")), db: Session = Depends(get_db)):
-    q = db.query(Company).filter_by(business_id=business_id).filter(Company.deleted_at.is_(None))
-    if search: q = q.filter(func.lower(Company.name).like(f"%{search.lower()}%"))
-    return [serialize_company(db, c) for c in q.order_by(Company.name).all()]
+                   page: int = Query(default=1, ge=1), page_size: int = Query(default=25),
+                   m: Membership = Depends(require_permission("contacts.view")),
+                   db: Session = Depends(get_db)):
+    page, page_size = page_params(page, page_size)
+    rows, total = paginate_query(_company_query(db, [business_id], search), page, page_size)
+    return envelope(serialize_companies(db, rows), total, page, page_size)
 
 def normalize_domain(value: str | None) -> str | None:
     """Canonical company domain: lowercase host only, no scheme/www/path."""
@@ -628,8 +1413,13 @@ def get_company(business_id: str, company_id: str,
     comp = db.query(Company).filter_by(id=company_id, business_id=business_id).filter(Company.deleted_at.is_(None)).first()
     if not comp: raise HTTPException(404, "Company not found")
     out = serialize_company(db, comp)
-    cbs = db.query(ContactBusiness).filter_by(business_id=business_id, company_id=company_id).filter(ContactBusiness.deleted_at.is_(None)).all()
-    out["contacts"] = [serialize_cb(db, cb) for cb in cbs]
+    cq = (db.query(ContactBusiness)
+          .options(joinedload(ContactBusiness.contact), joinedload(ContactBusiness.company))
+          .filter_by(business_id=business_id, company_id=company_id)
+          .filter(ContactBusiness.deleted_at.is_(None))
+          .order_by(ContactBusiness.created_at.desc()))
+    out["contacts_total"] = cq.count()
+    out["contacts"] = serialize_cbs(db, cq.limit(100).all())
     return out
 
 @router.patch("/api/v1/businesses/{business_id}/companies/{company_id}")
@@ -650,13 +1440,15 @@ def delete_company(business_id: str, company_id: str,
     comp.deleted_at = now(); db.commit(); return {"ok": True}
 
 # ---------- tags / lists / custom fields ----------
-def serialize_tag(db, t):
-    return {"id": t.id, "name": t.name, "color": t.color,
-            "contact_count": db.query(func.count(ContactTag.id)).filter_by(tag_id=t.id).scalar()}
+def serialize_tag(db, t, count=None):
+    if count is None:
+        count = db.query(func.count(ContactTag.id)).filter_by(tag_id=t.id).scalar()
+    return {"id": t.id, "name": t.name, "color": t.color, "contact_count": count}
 
-def serialize_list(db, l):
-    return {"id": l.id, "name": l.name, "description": l.description,
-            "contact_count": db.query(func.count(ContactListMember.id)).filter_by(list_id=l.id).scalar()}
+def serialize_list(db, l, count=None):
+    if count is None:
+        count = db.query(func.count(ContactListMember.id)).filter_by(list_id=l.id).scalar()
+    return {"id": l.id, "name": l.name, "description": l.description, "contact_count": count}
 
 def find_by_name_ci(db, model, business_id, name):
     return (db.query(model).filter_by(business_id=business_id)
@@ -665,7 +1457,10 @@ def find_by_name_ci(db, model, business_id, name):
 @router.get("/api/v1/businesses/{business_id}/tags")
 def list_tags(business_id: str, m: Membership = Depends(require_permission("contacts.view")), db: Session = Depends(get_db)):
     rows = db.query(Tag).filter_by(business_id=business_id).order_by(Tag.name).all()
-    return [serialize_tag(db, t) for t in rows]
+    counts = dict(db.query(ContactTag.tag_id, func.count(ContactTag.id))
+                  .filter(ContactTag.business_id == business_id)
+                  .group_by(ContactTag.tag_id).all())
+    return [serialize_tag(db, t, counts.get(t.id, 0)) for t in rows]
 
 @router.post("/api/v1/businesses/{business_id}/tags", status_code=201)
 def create_tag(business_id: str, body: TagIn, m: Membership = Depends(require_permission("contacts.edit")), db: Session = Depends(get_db)):
@@ -695,7 +1490,10 @@ def delete_tag(business_id: str, tag_id: str, m: Membership = Depends(require_pe
 @router.get("/api/v1/businesses/{business_id}/lists")
 def list_lists(business_id: str, m: Membership = Depends(require_permission("contacts.view")), db: Session = Depends(get_db)):
     rows = db.query(ContactList).filter_by(business_id=business_id).order_by(ContactList.name).all()
-    return [serialize_list(db, l) for l in rows]
+    counts = dict(db.query(ContactListMember.list_id, func.count(ContactListMember.id))
+                  .filter(ContactListMember.business_id == business_id)
+                  .group_by(ContactListMember.list_id).all())
+    return [serialize_list(db, l, counts.get(l.id, 0)) for l in rows]
 
 @router.post("/api/v1/businesses/{business_id}/lists", status_code=201)
 def create_list(business_id: str, body: ListIn, m: Membership = Depends(require_permission("contacts.edit")), db: Session = Depends(get_db)):
@@ -745,60 +1543,104 @@ def delete_custom_field(business_id: str, field_id: str, m: Membership = Depends
     db.query(CustomFieldValue).filter_by(custom_field_id=field_id).delete(); db.delete(f); db.commit(); return {"ok": True}
 
 # ---------- segments ----------
-def segment_match(db, cb, rules: dict) -> bool:
+_SEGMENT_CB_FIELDS = {"lifecycle_stage": ContactBusiness.lifecycle_stage,
+                      "email_status": ContactBusiness.email_status,
+                      "lead_score": ContactBusiness.lead_score,
+                      "source": ContactBusiness.source,
+                      "owner_user_id": ContactBusiness.owner_user_id,
+                      "company_id": ContactBusiness.company_id}
+_SEGMENT_CONTACT_FIELDS = {"country": Contact.country, "city": Contact.city,
+                           "language": Contact.language}
+
+def _segment_clause(cond):
+    """One segment condition as a SQL clause (None = never matches).
+    Requires Contact joined, which contact_query/segment_query do."""
+    field, op, value = cond.get("field"), cond.get("op", "eq"), cond.get("value")
+    if field == "tag_id":
+        return exists().where(and_(ContactTag.contact_business_id == ContactBusiness.id,
+                                   ContactTag.tag_id == value))
+    if field == "list_id":
+        return exists().where(and_(
+            ContactListMember.contact_business_id == ContactBusiness.id,
+            ContactListMember.list_id == value))
+    col = _SEGMENT_CB_FIELDS.get(field) or _SEGMENT_CONTACT_FIELDS.get(field)
+    if col is None:
+        return false()
+    if op == "eq":
+        return col == (value if field == "lead_score" else str(value))
+    if op == "neq":
+        return or_(col.is_(None), col != (value if field == "lead_score" else str(value)))
+    if op == "contains":
+        return func.lower(col).like(_like_pattern(str(value or "")), escape="\\")
+    if op in ("gte", "lte"):
+        try:
+            num = float(value)
+        except (TypeError, ValueError):
+            return false()
+        return col >= num if op == "gte" else col <= num
+    if op == "in":
+        values = value if isinstance(value, list) else []
+        return col.in_([v if field == "lead_score" else str(v) for v in values] or ["-"])
+    return false()
+
+def segment_condition(rules: dict):
+    """Segment rules -> SQL condition, so counts/audiences/pages never
+    load every contact into Python to test membership."""
     conditions = rules.get("conditions") or []
-    if not conditions: return True
-    results = []
-    tag_ids = {t.id for t in tags_of(db, cb.id)}; list_ids = {l.id for l in lists_of(db, cb.id)}
-    for cond in conditions:
-        field, op, value = cond.get("field"), cond.get("op", "eq"), cond.get("value")
-        actual = {"lifecycle_stage": cb.lifecycle_stage, "email_status": cb.email_status,
-                  "lead_score": cb.lead_score, "source": cb.source, "owner_user_id": cb.owner_user_id,
-                  "country": cb.contact.country, "city": cb.contact.city, "language": cb.contact.language,
-                  "company_id": cb.company_id}.get(field)
-        if field == "tag_id": results.append(value in tag_ids)
-        elif field == "list_id": results.append(value in list_ids)
-        elif op == "eq": results.append(str(actual) == str(value))
-        elif op == "neq": results.append(str(actual) != str(value))
-        elif op == "contains": results.append(value is not None and str(value).lower() in str(actual or "").lower())
-        elif op == "gte":
-            try: results.append(float(actual or 0) >= float(value))
-            except (TypeError, ValueError): results.append(False)
-        elif op == "lte":
-            try: results.append(float(actual or 0) <= float(value))
-            except (TypeError, ValueError): results.append(False)
-        elif op == "in": results.append(str(actual) in [str(v) for v in (value or [])])
-        else: results.append(False)
-    return all(results) if rules.get("match", "all") == "all" else any(results)
+    if not conditions:
+        return true()
+    clauses = [_segment_clause(c) for c in conditions]
+    return and_(*clauses) if rules.get("match", "all") == "all" else or_(*clauses)
+
+def segment_query(db, business_id, rules):
+    return (db.query(ContactBusiness)
+            .join(Contact, Contact.id == ContactBusiness.contact_id)
+            .options(joinedload(ContactBusiness.contact),
+                     joinedload(ContactBusiness.company))
+            .filter(ContactBusiness.business_id == business_id,
+                    ContactBusiness.deleted_at.is_(None),
+                    segment_condition(rules)))
 
 def segment_contacts(db, business_id, rules):
-    rows = db.query(ContactBusiness).filter_by(business_id=business_id).filter(ContactBusiness.deleted_at.is_(None)).all()
-    return [cb for cb in rows if segment_match(db, cb, rules)]
+    return segment_query(db, business_id, rules).all()
+
+def segment_count(db, business_id, rules) -> int:
+    return segment_query(db, business_id, rules).count()
 
 @router.get("/api/v1/businesses/{business_id}/segments")
 def list_segments(business_id: str, m: Membership = Depends(require_permission("contacts.view")), db: Session = Depends(get_db)):
     out = []
     for s in db.query(Segment).filter_by(business_id=business_id).order_by(Segment.name).all():
         rules = json.loads(s.rules)
-        out.append({"id": s.id, "name": s.name, "rules": rules, "contact_count": len(segment_contacts(db, business_id, rules))})
+        out.append({"id": s.id, "name": s.name, "rules": rules,
+                    "contact_count": segment_count(db, business_id, rules)})
     return out
 
 @router.post("/api/v1/businesses/{business_id}/segments", status_code=201)
 def create_segment(business_id: str, body: SegmentIn, m: Membership = Depends(require_permission("contacts.edit")), db: Session = Depends(get_db)):
     if db.query(Segment).filter_by(business_id=business_id, name=body.name).first(): raise HTTPException(409, "Segment already exists")
     s = Segment(business_id=business_id, name=body.name, rules=json.dumps(body.rules)); db.add(s); db.commit(); db.refresh(s)
-    return {"id": s.id, "name": s.name, "rules": body.rules, "contact_count": len(segment_contacts(db, business_id, body.rules))}
+    return {"id": s.id, "name": s.name, "rules": body.rules,
+            "contact_count": segment_count(db, business_id, body.rules)}
 
 @router.post("/api/v1/businesses/{business_id}/segments/preview")
 def preview_segment(business_id: str, body: SegmentIn, m: Membership = Depends(require_permission("contacts.view")), db: Session = Depends(get_db)):
-    rows = segment_contacts(db, business_id, body.rules)
-    return {"count": len(rows), "contact_ids": [cb.id for cb in rows[:100]]}
+    q = segment_query(db, business_id, body.rules)
+    return {"count": q.count(),
+            "contact_ids": [r[0] for r in q.with_entities(ContactBusiness.id).limit(100).all()]}
 
 @router.get("/api/v1/businesses/{business_id}/segments/{segment_id}/contacts")
-def get_segment_contacts(business_id: str, segment_id: str, m: Membership = Depends(require_permission("contacts.view")), db: Session = Depends(get_db)):
+def get_segment_contacts(business_id: str, segment_id: str,
+                         page: int = Query(default=1, ge=1), page_size: int = Query(default=25),
+                         m: Membership = Depends(require_permission("contacts.view")),
+                         db: Session = Depends(get_db)):
+    page, page_size = page_params(page, page_size)
     s = db.query(Segment).filter_by(id=segment_id, business_id=business_id).first()
     if not s: raise HTTPException(404, "Segment not found")
-    return [serialize_cb(db, cb) for cb in segment_contacts(db, business_id, json.loads(s.rules))]
+    q = segment_query(db, business_id, json.loads(s.rules)).order_by(
+        ContactBusiness.created_at.desc(), ContactBusiness.id)
+    rows, total = paginate_query(q, page, page_size)
+    return envelope(serialize_cbs(db, rows), total, page, page_size)
 
 @router.delete("/api/v1/businesses/{business_id}/segments/{segment_id}")
 def delete_segment(business_id: str, segment_id: str, m: Membership = Depends(require_permission("contacts.edit")), db: Session = Depends(get_db)):
@@ -807,165 +1649,192 @@ def delete_segment(business_id: str, segment_id: str, m: Membership = Depends(re
     db.delete(s); db.commit(); return {"ok": True}
 
 # ---------- CSV import / export ----------
-EXPORT_COLUMNS = ["first_name","last_name","email","phone","whatsapp","job_title","company_name","company_role",
+EXPORT_COLUMNS = ["business_name","first_name","last_name","email","phone","whatsapp","job_title","company_name","company_role",
                   "city","country","language","lifecycle_stage","lead_score","email_status","source","external_id","tags"]
-def csv_response(rows, filename):
-    buf = io.StringIO(); w = csv.DictWriter(buf, fieldnames=EXPORT_COLUMNS); w.writeheader()
-    for r in rows: w.writerow({k: r.get(k, "") for k in EXPORT_COLUMNS})
-    return PlainTextResponse(buf.getvalue(), media_type="text/csv",
+
+def _export_rows(db, cbs):
+    for d in serialize_cbs(db, cbs):
+        d["tags"] = ";".join(t["name"] for t in d["tags"])
+        yield {k: d.get(k, "") for k in EXPORT_COLUMNS}
+
+def _csv_stream(batches):
+    """Yield CSV text batch by batch; the full export is never held in
+    memory, however many contacts match."""
+    buf = io.StringIO(); w = csv.DictWriter(buf, fieldnames=EXPORT_COLUMNS)
+    w.writeheader(); yield buf.getvalue()
+    for rows in batches:
+        buf = io.StringIO(); w = csv.DictWriter(buf, fieldnames=EXPORT_COLUMNS)
+        for r in rows: w.writerow(r)
+        yield buf.getvalue()
+
+def _export_response(batches, filename):
+    return StreamingResponse(_csv_stream(batches), media_type="text/csv",
                              headers={"Content-Disposition": f'attachment; filename="{filename}"'})
-def export_row(db, cb):
-    d = serialize_cb(db, cb); d["tags"] = ";".join(t["name"] for t in d["tags"]); return d
 
 @router.get("/api/v1/businesses/{business_id}/contacts-export")
-def export_contacts(business_id: str, search: str | None = None, tag_id: str | None = None, lifecycle: str | None = None,
-                    m: Membership = Depends(require_permission("contacts.view")), db: Session = Depends(get_db)):
-    rows = contact_query(db, [business_id], search, tag_id, lifecycle=lifecycle)
-    audit(db, business_id=business_id, actor_id=m.user_id, action="contact.export", entity_type="contact", details={"count": len(rows)})
+def export_contacts(business_id: str, search: str | None = None, tag_id: str | None = None,
+                    list_id: str | None = None, lifecycle: str | None = None,
+                    segment_id: str | None = None,
+                    m: Membership = Depends(require_permission("contacts.view")),
+                    db: Session = Depends(get_db)):
+    total = contact_query(db, [business_id], search, tag_id, list_id,
+                          lifecycle, segment_id).count()
+    audit(db, business_id=business_id, actor_id=m.user_id, action="contact.export",
+          entity_type="contact", details={"count": total})
     db.commit()
-    return csv_response([export_row(db, cb) for cb in rows], "contacts.csv")
+    def batches():
+        # Own session: the request session may close before streaming ends.
+        session = SessionLocal()
+        try:
+            offset = 0
+            while True:
+                rows = (contact_query(session, [business_id], search, tag_id, list_id,
+                                      lifecycle, segment_id)
+                        .offset(offset).limit(500).all())
+                if not rows: break
+                yield list(_export_rows(session, rows))
+                offset += len(rows)
+                session.expunge_all()
+        finally:
+            session.close()
+    return _export_response(batches(), "contacts.csv")
 
 @router.post("/api/v1/businesses/{business_id}/contacts-export-selected")
-def export_selected(business_id: str, body: BulkIn, m: Membership = Depends(require_permission("contacts.view")), db: Session = Depends(get_db)):
-    rows = [get_cb(db, business_id, i) for i in body.ids]
-    return csv_response([export_row(db, cb) for cb in rows], "contacts-selected.csv")
+def export_selected(business_id: str, body: BulkIn,
+                    m: Membership = Depends(require_permission("contacts.view")),
+                    db: Session = Depends(get_db)):
+    ids = resolve_bulk_ids(db, business_id, body)
+    audit(db, business_id=business_id, actor_id=m.user_id,
+          action="contact.export", entity_type="contact",
+          details={"count": len(ids),
+                   "select_all_matching": body.select_all_matching})
+    db.commit()
+    def batches():
+        session = SessionLocal()
+        try:
+            for start in range(0, len(ids), 500):
+                rows = (session.query(ContactBusiness)
+                        .options(joinedload(ContactBusiness.contact),
+                                 joinedload(ContactBusiness.company))
+                        .filter(ContactBusiness.business_id == business_id,
+                                ContactBusiness.id.in_(ids[start:start + 500]),
+                                ContactBusiness.deleted_at.is_(None)).all())
+                yield list(_export_rows(session, rows))
+                session.expunge_all()
+        finally:
+            session.close()
+    return _export_response(batches(), "contacts-selected.csv")
 
+@router.post("/api/v1/contacts-export-selected")
+def export_selected_all(body: BulkIn, user: User = Depends(current_user),
+                        db: Session = Depends(get_db)):
+    """All-businesses export of a selection / select-all-matching filter.
+    Grouped by business; businesses without contacts.view are excluded
+    and each exported business is audited with its count."""
+    grouped = _grouped_selection(db, user, body)
+    memberships = {m.business_id: m for m in db.query(Membership)
+                   .filter_by(user_id=user.id).all()}
+    allowed = {bid: ids for bid, ids in grouped.items()
+               if memberships.get(bid) and has_permission(
+                   memberships[bid].role, "contacts.view")}
+    for bid, ids in allowed.items():
+        audit(db, business_id=bid, actor_id=user.id, action="contact.export",
+              entity_type="contact",
+              details={"count": len(ids),
+                       "select_all_matching": body.select_all_matching,
+                       "all_businesses": True})
+    db.commit()
+    def batches():
+        session = SessionLocal()
+        try:
+            for bid, ids in allowed.items():
+                for start in range(0, len(ids), 500):
+                    rows = (session.query(ContactBusiness)
+                            .options(joinedload(ContactBusiness.contact),
+                                     joinedload(ContactBusiness.company))
+                            .filter(ContactBusiness.business_id == bid,
+                                    ContactBusiness.id.in_(ids[start:start + 500]),
+                                    ContactBusiness.deleted_at.is_(None)).all())
+                    yield list(_export_rows(session, rows))
+                    session.expunge_all()
+        finally:
+            session.close()
+    return _export_response(batches(), "contacts-selected.csv")
 
-# FluentCRM export columns vary by version; match common header aliases.
-FLUENTCRM_COLUMNS = {
-    "first_name": ["first name", "firstname", "first_name"],
-    "last_name": ["last name", "lastname", "last_name"],
-    "email": ["email", "email address", "e-mail", "subscriber email"],
-    "phone": ["phone", "phone number", "mobile", "telephone"],
-    "address": ["address", "address line 1", "street address"],
-    "city": ["city", "town"],
-    "country": ["country"],
-    "job_title": ["job title", "title", "position"],
-    "company_name": ["company", "company name", "organisation", "organization"],
-    "tags": ["tags", "tag"],
-    "lists": ["lists", "list", "list name"],
-    "email_status": ["status", "email status", "subscriber status"],
-    "source": ["source", "signup source"],
-    "external_id": ["id", "contact id", "subscriber id", "user id"],
-    "lead_score": ["lead score", "score", "points"],
-    "language": ["language", "locale"],
-    "timezone": ["timezone", "time zone"],
-    "website": ["website", "url", "web site"],
-}
-
-def fluentcrm_mapping(headers):
-    lower = {(h or "").strip().lower(): h for h in headers if h}
-    mapping = {}
-    for target, aliases in FLUENTCRM_COLUMNS.items():
-        for alias in aliases:
-            if alias in lower:
-                mapping[target] = lower[alias]
-                break
-    if "first_name" not in mapping and "name" in lower:
-        mapping["full_name"] = lower["name"]
-    return mapping
-
-@router.post("/api/v1/businesses/{business_id}/contacts/import")
-async def import_contacts(business_id: str, file: UploadFile = File(...), mapping: str = Form("{}"),
-                          duplicate: str = Form("skip"), tag_ids: str = Form("[]"), list_ids: str = Form("[]"),
-                          preset: str = Form(""),
-                          m: Membership = Depends(require_permission("contacts.edit")), db: Session = Depends(get_db)):
+@router.post("/api/v1/businesses/{business_id}/contacts/import", status_code=202)
+async def import_contacts(business_id: str, background: BackgroundTasks,
+                          file: UploadFile = File(...), mapping: str = Form("{}"),
+                          duplicate: str = Form("skip"), tag_ids: str = Form("[]"),
+                          list_ids: str = Form("[]"), preset: str = Form(""),
+                          m: Membership = Depends(require_permission("contacts.edit")),
+                          db: Session = Depends(get_db)):
+    """Start a background import job (no row cap; 50 MB upload cap).
+    Poll GET .../contacts/import/{job_id} for progress + error report.
+    The worker also picks up queued jobs if this process dies first."""
     if duplicate not in {"skip", "update"}: raise HTTPException(422, "duplicate must be skip or update")
+    if preset not in {"", "fluentcrm"}: raise HTTPException(422, "Unknown import preset")
     try:
         mapping_d, tag_list, list_list = json.loads(mapping), json.loads(tag_ids), json.loads(list_ids)
     except json.JSONDecodeError:
         raise HTTPException(422, "mapping/tag_ids/list_ids must be JSON")
-    raw = await file.read()
-    if len(raw) > 5_000_000: raise HTTPException(413, "CSV too large (max 5 MB)")
-    try: text = raw.decode("utf-8-sig")
-    except UnicodeDecodeError: raise HTTPException(422, "CSV must be UTF-8")
-    reader = csv.DictReader(io.StringIO(text))
-    if not reader.fieldnames: raise HTTPException(422, "CSV has no header row")
-    if preset not in {"", "fluentcrm"}: raise HTTPException(422, "Unknown import preset")
+    if not isinstance(mapping_d, dict) or not isinstance(tag_list, list) or not isinstance(list_list, list):
+        raise HTTPException(422, "mapping must be an object; tag_ids/list_ids must be arrays")
+    for tid in tag_list:
+        if not db.query(Tag).filter_by(id=tid, business_id=business_id).first():
+            raise HTTPException(422, "Tag not found in this business")
+    for lid in list_list:
+        if not db.query(ContactList).filter_by(id=lid, business_id=business_id).first():
+            raise HTTPException(422, "List not found in this business")
+    job_id = str(uuid.uuid4())
+    path = os.path.join(import_dir(), f"{job_id}.csv")
+    size = lines = 0
+    try:
+        with open(path, "wb") as out:
+            while chunk := await file.read(1024 * 1024):
+                size += len(chunk); lines += chunk.count(b"\n")
+                if size > MAX_IMPORT_BYTES:
+                    raise HTTPException(413, "CSV too large (max 50 MB)")
+                out.write(chunk)
+    except HTTPException:
+        if os.path.exists(path): os.remove(path)
+        raise
+    # Validate UTF-8 + header up front so bad files fail fast, not in job.
+    try:
+        with open(path, "r", encoding="utf-8-sig", newline="") as fh:
+            header = next(csv.reader(fh), None)
+    except UnicodeDecodeError:
+        os.remove(path); raise HTTPException(422, "CSV must be UTF-8")
+    if not header:
+        os.remove(path); raise HTTPException(422, "CSV has no header row")
     if preset == "fluentcrm" and not mapping_d:
-        mapping_d = fluentcrm_mapping(reader.fieldnames)
-    allowed = set(PERSON_FIELDS + CB_FIELDS + ["company_name", "tags", "lists", "full_name"])
-    created = updated = skipped = 0; errors = []
-    for i, row in enumerate(reader, start=2):
-        if i > 5002: errors.append("Row limit 5000 reached"); break
-        data = {}
-        for target, column in mapping_d.items():
-            if target in allowed and column in row and row[column] not in (None, ""):
-                data[target] = row[column].strip()
-        if not mapping_d:  # identity mapping for known columns
-            for col in reader.fieldnames:
-                if col in allowed and row.get(col): data[col] = row[col].strip()
-        if data.get("full_name") and not data.get("first_name"):
-            first, _, last = str(data.pop("full_name")).strip().partition(" ")
-            data["first_name"] = first
-            if last: data.setdefault("last_name", last)
-        else:
-            data.pop("full_name", None)
-        if preset == "fluentcrm":
-            status = str(data.get("email_status") or "").strip().lower()
-            data["email_status"] = {"subscribed": "subscribed", "unsubscribed": "unsubscribed",
-                "bounced": "bounced", "complained": "complained", "pending": "pending",
-                "transactional": "subscribed"}.get(status, "subscribed")
-            if data.get("external_id"): data.setdefault("external_source", "fluentcrm")
-            data.setdefault("source", "fluentcrm_import")
-        if data.get("lead_score"):
-            try: data["lead_score"] = int(float(data["lead_score"]))
-            except ValueError: data.pop("lead_score")
-        # company by name/domain
-        company_name = data.pop("company_name", None)
-        if company_name and not data.get("company_id"):
-            comp = db.query(Company).filter_by(business_id=business_id, name=company_name).filter(Company.deleted_at.is_(None)).first()
-            if not comp:
-                comp = Company(business_id=business_id, name=company_name); db.add(comp); db.flush()
-            data["company_id"] = comp.id
-        tag_names = [t.strip() for t in re.split(r"[;,]", str(data.pop("tags", ""))) if t.strip()]
-        list_names = [t.strip() for t in re.split(r"[;,]", str(data.pop("lists", ""))) if t.strip()]
-        row_list_ids = list(list_list)
-        for name in list_names:
-            lst = db.query(ContactList).filter_by(business_id=business_id, name=name).first()
-            if not lst: lst = ContactList(business_id=business_id, name=name); db.add(lst); db.flush()
-            row_list_ids.append(lst.id)
-        row_tag_ids = list(tag_list)
-        for name in tag_names:
-            tag = db.query(Tag).filter_by(business_id=business_id, name=name).first()
-            if not tag: tag = Tag(business_id=business_id, name=name); db.add(tag); db.flush()
-            row_tag_ids.append(tag.id)
-        # duplicate detection: external_id, then email, then phone (within this business)
-        existing = None
-        if data.get("external_id") and data.get("external_source"):
-            existing = db.query(ContactBusiness).filter_by(business_id=business_id, external_source=data["external_source"], external_id=data["external_id"]).filter(ContactBusiness.deleted_at.is_(None)).first()
-        if not existing and data.get("email"):
-            existing = (db.query(ContactBusiness).join(Contact, Contact.id == ContactBusiness.contact_id)
-                        .filter(ContactBusiness.business_id == business_id, ContactBusiness.deleted_at.is_(None),
-                                func.lower(Contact.email) == data["email"].lower()).first())
-        if not existing and data.get("phone"):
-            existing = (db.query(ContactBusiness).join(Contact, Contact.id == ContactBusiness.contact_id)
-                        .filter(ContactBusiness.business_id == business_id, ContactBusiness.deleted_at.is_(None),
-                                Contact.phone == data["phone"]).first())
-        try:
-            if existing:
-                if duplicate == "skip": skipped += 1; continue
-                for k in PERSON_FIELDS:
-                    if data.get(k): setattr(existing.contact, k, data[k].lower() if k == "email" else data[k])
-                for k in CB_FIELDS:
-                    if data.get(k) is not None: setattr(existing, k, data[k])
-                db.flush(); set_tags_lists(db, business_id, existing,
-                    sorted({t.id for t in tags_of(db, existing.id)} | set(row_tag_ids)) if row_tag_ids else None,
-                    sorted({l.id for l in lists_of(db, existing.id)} | set(row_list_ids)) if row_list_ids else None)
-                event(db, business_id, existing.id, m.user_id, "contact_imported", "Contact updated by CSV import")
-                updated += 1
-            else:
-                data["tag_ids"], data["list_ids"] = row_tag_ids, row_list_ids
-                data.setdefault("source", "csv_import")
-                create_cb(db, business_id, m.user_id, data, event_type="contact_imported")
-                created += 1
-        except HTTPException as e:
-            errors.append(f"Row {i}: {e.detail}")
-    audit(db, business_id=business_id, actor_id=m.user_id, action="contact.import", entity_type="contact",
-          details={"created": created, "updated": updated, "skipped": skipped})
-    db.commit()
-    return {"created": created, "updated": updated, "skipped": skipped, "errors": errors[:50],
-            "preset": preset or None, "mapping": mapping_d}
+        mapping_d = fluentcrm_mapping(header)
+    job = ImportJob(id=job_id, business_id=business_id, actor_user_id=m.user_id,
+                    file_path=path, total_rows=max(lines - 1, 0) or None,
+                    options=json.dumps({"mapping": mapping_d, "duplicate": duplicate,
+                                        "tag_ids": tag_list, "list_ids": list_list,
+                                        "preset": preset}))
+    db.add(job); db.commit(); db.refresh(job)
+    background.add_task(process_import_job_by_id, job.id)
+    return serialize_import_job(job)
+
+@router.get("/api/v1/businesses/{business_id}/contacts/import/{job_id}")
+def import_status(business_id: str, job_id: str,
+                  m: Membership = Depends(require_permission("contacts.view")),
+                  db: Session = Depends(get_db)):
+    job = db.query(ImportJob).filter_by(id=job_id, business_id=business_id).first()
+    if not job: raise HTTPException(404, "Import job not found")
+    return serialize_import_job(job)
+
+@router.get("/api/v1/businesses/{business_id}/contacts/import/{job_id}/errors.csv")
+def import_errors(business_id: str, job_id: str,
+                  m: Membership = Depends(require_permission("contacts.view")),
+                  db: Session = Depends(get_db)):
+    job = db.query(ImportJob).filter_by(id=job_id, business_id=business_id).first()
+    if not job: raise HTTPException(404, "Import job not found")
+    buf = io.StringIO(); w = csv.writer(buf); w.writerow(["error"])
+    for e in json.loads(job.errors or "[]"): w.writerow([e])
+    return PlainTextResponse(buf.getvalue(), media_type="text/csv",
+                             headers={"Content-Disposition": 'attachment; filename="import-errors.csv"'})
 
 # ---------- lead capture forms ----------
 _form_hits: dict[str, list[float]] = defaultdict(list)

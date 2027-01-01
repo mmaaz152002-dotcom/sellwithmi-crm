@@ -24,6 +24,20 @@ class _Lazy:
     def __str__(self): return setup()[0] if self.key == "KH" else setup()[1]
 KH = _Lazy("KH"); SW = _Lazy("SW")
 
+def import_and_wait(business_id, files, data):
+    """Import is a background job now: POST 202, poll until done."""
+    r = client.post(f"/api/v1/businesses/{business_id}/contacts/import",
+                    files=files, data=data, headers=H)
+    assert r.status_code == 202, r.text
+    job = r.json()
+    for _ in range(100):
+        if job["status"] in ("done", "failed"):
+            break
+        job = client.get(
+            f"/api/v1/businesses/{business_id}/contacts/import/{job['id']}").json()
+    assert job["status"] == "done", job
+    return job
+
 def test_contact_company_tag_list_custom_field_crud():
     comp = client.post(f"/api/v1/businesses/{KH}/companies", json={"name": "Al-Noor Mosque", "domain": "alnoor.example", "country": "Germany"}, headers=H)
     assert comp.status_code == 201, comp.text
@@ -60,7 +74,7 @@ def test_isolation_same_person_separate_business_state():
     assert r.status_code == 201, r.text
     sw_contact = r.json()
     assert sw_contact["tags"] == [] and sw_contact["email_status"] == "unsubscribed"
-    kh_contacts = client.get(f"/api/v1/businesses/{KH}/contacts").json()
+    kh_contacts = client.get(f"/api/v1/businesses/{KH}/contacts").json()["items"]
     kh_ahmed = next(c for c in kh_contacts if c["email"] == "ahmed@alnoor.example")
     assert kh_ahmed["email_status"] == "subscribed" and kh_ahmed["lifecycle_stage"] == "customer"
     assert kh_ahmed["contact_id"] == sw_contact["contact_id"]  # person stored once
@@ -77,7 +91,7 @@ def test_segment_preview_and_contacts():
             {"field": "lifecycle_stage", "op": "eq", "value": "customer"},
             {"field": "country", "op": "eq", "value": "Germany"}]}}, headers=H)
     assert seg.status_code == 201 and seg.json()["contact_count"] == 1, seg.text
-    rows = client.get(f"/api/v1/businesses/{KH}/segments/{seg.json()['id']}/contacts").json()
+    rows = client.get(f"/api/v1/businesses/{KH}/segments/{seg.json()['id']}/contacts").json()["items"]
     assert [r["email"] for r in rows] == ["ahmed@alnoor.example"]
     prev = client.post(f"/api/v1/businesses/{KH}/segments/preview", json={
         "name": "x", "rules": {"match": "any", "conditions": [{"field": "lead_score", "op": "gte", "value": 80}]}}, headers=H)
@@ -87,25 +101,24 @@ def test_csv_import_duplicates_mapping_and_export():
     csv_data = "Full Name,Email Address,City\nYusuf Ali,yusuf@bilal.example,London\nAhmed Khan,ahmed@alnoor.example,Berlin\nSara Nagy,sara@store.example,Budapest\n"
     # mapping only email/city; names unmapped -> still created by email
     files = {"file": ("contacts.csv", csv_data, "text/csv")}
-    r = client.post(f"/api/v1/businesses/{KH}/contacts/import", files=files,
-                    data={"mapping": '{"email":"Email Address","city":"City"}', "duplicate": "skip"}, headers=H)
-    assert r.status_code == 200, r.text
-    assert r.json()["created"] == 2 and r.json()["skipped"] == 1, r.json()
+    job = import_and_wait(KH, files,
+                    {"mapping": '{"email":"Email Address","city":"City"}', "duplicate": "skip"})
+    assert job["created"] == 2 and job["skipped"] == 1, job
     # update mode updates existing
-    r2 = client.post(f"/api/v1/businesses/{KH}/contacts/import", files={"file": ("c.csv", csv_data, "text/csv")},
-                     data={"mapping": '{"email":"Email Address","city":"City"}', "duplicate": "update"}, headers=H)
-    assert r2.json()["updated"] == 3, r2.json()
+    job2 = import_and_wait(KH, {"file": ("c.csv", csv_data, "text/csv")},
+                     {"mapping": '{"email":"Email Address","city":"City"}', "duplicate": "update"})
+    assert job2["updated"] == 3, job2
     exp = client.get(f"/api/v1/businesses/{KH}/contacts-export")
     assert exp.status_code == 200 and "ahmed@alnoor.example" in exp.text and "yusuf@bilal.example" in exp.text
 
 def test_bulk_merge_soft_delete_restore_gdpr():
-    rows = client.get(f"/api/v1/businesses/{KH}/contacts").json()
+    rows = client.get(f"/api/v1/businesses/{KH}/contacts").json()["items"]
     yusuf = next(c for c in rows if c["email"] == "yusuf@bilal.example")
     sara = next(c for c in rows if c["email"] == "sara@store.example")
     tag = client.post(f"/api/v1/businesses/{KH}/tags", json={"name": "BulkTag"}, headers=H).json()
     r = client.post(f"/api/v1/businesses/{KH}/contacts/bulk",
                     json={"ids": [yusuf["id"], sara["id"]], "action": "add_tag", "tag_id": tag["id"]}, headers=H)
-    assert r.json() == {"ok": True, "count": 2}
+    assert r.json()["ok"] is True and r.json()["count"] == 2 and r.json()["succeeded"] == 2
     # merge sara into yusuf
     merged = client.post(f"/api/v1/businesses/{KH}/contacts/merge",
                          json={"source_id": sara["id"], "target_id": yusuf["id"]}, headers=H)
@@ -129,12 +142,12 @@ def test_lead_form_public_submit_honeypot_double_optin():
         "first_name": "Omar", "email": "omar@citymosque.example", "company_name": "City Mosque",
         "utm_source": "google", "message": "Interested in a demo"})
     assert r.status_code == 201 and r.json()["status"] == "pending_confirmation", r.text
-    rows = client.get(f"/api/v1/businesses/{KH}/contacts", params={"search": "omar@citymosque"}).json()
+    rows = client.get(f"/api/v1/businesses/{KH}/contacts", params={"search": "omar@citymosque"}).json()["items"]
     assert len(rows) == 1 and rows[0]["email_status"] == "pending" and rows[0]["company_name"] == "City Mosque"
     # honeypot: accepted silently, nothing stored
     r2 = pub.post("/api/v1/public/forms/phase3-demo/submit", json={"email": "bot@spam.example", "website_hp": "http://spam"})
     assert r2.status_code == 201
-    assert client.get(f"/api/v1/businesses/{KH}/contacts", params={"search": "bot@spam"}).json() == []
+    assert client.get(f"/api/v1/businesses/{KH}/contacts", params={"search": "bot@spam"}).json()["items"] == []
     # validation
     assert pub.post("/api/v1/public/forms/phase3-demo/submit", json={"first_name": "NoContact"}).status_code == 422
     assert pub.post("/api/v1/public/forms/nope/submit", json={"email": "a@b.example"}).status_code == 404

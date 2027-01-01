@@ -1,14 +1,16 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Download, Plus, Search, Trash2, Upload, X } from "lucide-react";
-import { api } from "../lib/api";
+import { api, type Paginated } from "../lib/api";
+import Pagination, { type PageSize } from "../components/Pagination";
 import { useAuth } from "../lib/auth";
 import { ContactDeals } from "./Pipeline";
 import { ContactFinance } from "./Finance";
 import { ContactProjects } from "./Projects";
 import { ContactAiSummary } from "../components/Ai";
 import { CompanyCombobox, MultiCreateSelect } from "../components/ContactPickers";
+import ContactBulkBar, { type BulkReport, type BulkSelection } from "../components/ContactBulkBar";
 
 export type Contact = {
   id: string; contact_id: string; business_id: string; business_name: string; name: string;
@@ -61,7 +63,7 @@ function ContactForm({ businessId, initial, onDone }: { businessId: string; init
   const [listIds, setListIds] = useState<string[]>(initial?.lists.map(l => l.id) || []);
   const [custom, setCustom] = useState<Record<string, string>>(
     Object.fromEntries(Object.entries(initial?.custom_fields || {}).map(([k, v]) => [k, v == null ? "" : String(v)])));
-  const companies = useQuery({ queryKey: ["companies", businessId], queryFn: () => api.get<Company[]>(`/api/v1/businesses/${businessId}/companies`) });
+  const companies = useQuery({ queryKey: ["companies", businessId], queryFn: async () => (await api.get<Paginated<Company>>(`/api/v1/businesses/${businessId}/companies?page_size=100`)).items });
   const tags = useQuery({ queryKey: ["tags", businessId], queryFn: () => api.get<Tag[]>(`/api/v1/businesses/${businessId}/tags`) });
   const lists = useQuery({ queryKey: ["lists", businessId], queryFn: () => api.get<CList[]>(`/api/v1/businesses/${businessId}/lists`) });
   const fields = useQuery({ queryKey: ["custom-fields", businessId], queryFn: () => api.get<CustomField[]>(`/api/v1/businesses/${businessId}/custom-fields`) });
@@ -170,6 +172,10 @@ function ContactForm({ businessId, initial, onDone }: { businessId: string; init
   </form>;
 }
 
+type ImportJob = { id: string; status: string; total_rows: number | null;
+  processed_rows: number; created: number; updated: number; skipped: number;
+  error_count: number; errors: string[]; last_error?: string | null };
+
 function ImportModal({ businessId, onDone }: { businessId: string; onDone: () => void }) {
   const qc = useQueryClient();
   const [file, setFile] = useState<File | null>(null);
@@ -177,12 +183,13 @@ function ImportModal({ businessId, onDone }: { businessId: string; onDone: () =>
   const [mapping, setMapping] = useState<Record<string, string>>({});
   const [duplicate, setDuplicate] = useState("skip");
   const [preset, setPreset] = useState("");
-  const [result, setResult] = useState<string>("");
+  const [jobId, setJobId] = useState("");
   const targets = ["first_name", "last_name", "email", "phone", "city", "country", "company_name", "tags", "lifecycle_stage", "source"];
   const pick = async (f: File) => {
     setFile(f);
-    const text = await f.text();
-    const head = text.split(/\r?\n/)[0].split(",").map(h => h.trim().replace(/^"|"$/g, ""));
+    // Only the header line is read client-side (large files stay streamed).
+    const head = (await f.slice(0, 65536).text()).split(/\r?\n/)[0]
+      .split(",").map(h => h.trim().replace(/^"|"$/g, ""));
     setHeaders(head);
     const guess: Record<string, string> = {};
     for (const t of targets) {
@@ -197,15 +204,25 @@ function ImportModal({ businessId, onDone }: { businessId: string; onDone: () =>
       form.append("file", file!);
       form.append("mapping", JSON.stringify(preset === "fluentcrm" ? {} : mapping));
       form.append("duplicate", duplicate); form.append("preset", preset); form.append("tag_ids", "[]"); form.append("list_ids", "[]");
-      return api.upload<{ created: number; updated: number; skipped: number; errors: string[] }>(
-        `/api/v1/businesses/${businessId}/contacts/import`, form);
+      return api.upload<ImportJob>(`/api/v1/businesses/${businessId}/contacts/import`, form);
     },
-    onSuccess: r => { setResult(`Created ${r.created}, updated ${r.updated}, skipped ${r.skipped}` +
-      (r.errors.length ? ` — errors: ${r.errors.join("; ")}` : ""));
-      qc.invalidateQueries({ queryKey: ["contacts"] }); },
+    onSuccess: job => setJobId(job.id),
   });
+  const job = useQuery({
+    queryKey: ["contact-import", businessId, jobId], enabled: Boolean(jobId),
+    queryFn: () => api.get<ImportJob>(
+      `/api/v1/businesses/${businessId}/contacts/import/${jobId}`),
+    refetchInterval: q => ["queued", "running"].includes(q.state.data?.status ?? "queued")
+      ? 1000 : false,
+  });
+  const status = job.data?.status;
+  useEffect(() => {
+    if (status === "done") qc.invalidateQueries({ queryKey: ["contacts"] });
+  }, [status, qc]);
+  const j = job.data;
+  const busy = run.isPending || status === "queued" || status === "running";
   return <div className="space-y-4">
-    <ErrorBox error={run.error} />
+    <ErrorBox error={run.error || job.error} />
     <div className="flex flex-wrap gap-2" role="group" aria-label="Import preset">
       <button className={preset === "" ? "btn-primary text-sm" : "btn-ghost text-sm"}
         onClick={() => setPreset("")}>Generic CSV</button>
@@ -216,6 +233,8 @@ function ImportModal({ businessId, onDone }: { businessId: string; onDone: () =>
       FluentCRM preset: Name, Email, Phone, Status, Tags, Lists, Source and
       address columns are detected automatically. Hungarian names (Ágnes, Béla)
       import as-is. Re-importing the same export updates/skips by email.</p>}
+    <p className="text-sm text-[#555]">Large files import in the background in
+      chunks — no row limit. Progress and row errors appear here.</p>
     <Field label="CSV file"><input className="input py-2" type="file" accept=".csv" onChange={e => e.target.files?.[0] && pick(e.target.files[0])} /></Field>
     {!!headers.length && preset !== "fluentcrm" && <div className="grid sm:grid-cols-2 gap-3">
       {targets.map(t => <Field key={t} label={t}>
@@ -227,11 +246,25 @@ function ImportModal({ businessId, onDone }: { businessId: string; onDone: () =>
       <select className="input" value={duplicate} onChange={e => setDuplicate(e.target.value)}>
         <option value="skip">Skip duplicates</option><option value="update">Update existing</option>
       </select></Field>
-    {result && <div className="card p-3 text-sm bg-[#E3FAF5]">{result}</div>}
+    {j && <div className="card p-3 text-sm bg-[#E3FAF5]" role="status">
+      {j.status === "failed"
+        ? <>Import failed{j.last_error ? `: ${j.last_error}` : ""}. Processed {j.processed_rows} rows
+            (created {j.created}, updated {j.updated}, skipped {j.skipped}).</>
+        : <>{j.status === "done" ? "Import complete" : "Importing"}: {j.processed_rows}
+            {j.total_rows ? ` of ~${j.total_rows}` : ""} rows processed — created {j.created},
+            updated {j.updated}, skipped {j.skipped}
+            {j.error_count ? `, ${j.error_count} row error(s)` : ""}.</>}
+      {j.errors.length > 0 && <div className="mt-2">
+        <div className="text-[#B91C1C]">{j.errors.slice(0, 5).join("; ")}</div>
+        <button className="btn-ghost text-sm mt-1" onClick={() => api.download(
+          `/api/v1/businesses/${businessId}/contacts/import/${j.id}/errors.csv`,
+          "import-errors.csv")}>Download error report</button>
+      </div>}
+    </div>}
     <div className="flex justify-end gap-2">
       <button className="btn-ghost" onClick={onDone}>Close</button>
-      <button className="btn-primary" disabled={!file || run.isPending} onClick={() => run.mutate()}>
-        {run.isPending ? "Importing…" : "Import contacts"}</button>
+      <button className="btn-primary" disabled={!file || busy} onClick={() => run.mutate()}>
+        {busy ? "Importing…" : "Import contacts"}</button>
     </div>
   </div>;
 }
@@ -248,7 +281,12 @@ function Management({ businessId, tab }: { businessId: string; tab: string }) {
   const fields = useQuery({ queryKey: ["custom-fields", businessId], queryFn: () => api.get<CustomField[]>(`/api/v1/businesses/${businessId}/custom-fields`), enabled: tab === "fields" });
   const segments = useQuery({ queryKey: ["segments", businessId], queryFn: () => api.get<Segment[]>(`/api/v1/businesses/${businessId}/segments`), enabled: tab === "segments" });
   const forms = useQuery({ queryKey: ["forms", businessId], queryFn: () => api.get<LeadForm[]>(`/api/v1/businesses/${businessId}/forms`), enabled: tab === "forms" });
-  const companies = useQuery({ queryKey: ["companies", businessId], queryFn: () => api.get<Company[]>(`/api/v1/businesses/${businessId}/companies`), enabled: tab === "companies" });
+  const [companyPage, setCompanyPage] = useState(1);
+  const [companyPageSize, setCompanyPageSize] = useState<PageSize>(25);
+  const companies = useQuery({ queryKey: ["companies", businessId, companyPage, companyPageSize],
+    queryFn: () => api.get<Paginated<Company>>(
+      `/api/v1/businesses/${businessId}/companies?page=${companyPage}&page_size=${companyPageSize}`),
+    enabled: tab === "companies" });
   const create = useMutation({
     mutationFn: async () => {
       if (tab === "tags") return api.post(`/api/v1/businesses/${businessId}/tags`, { name });
@@ -275,7 +313,7 @@ function Management({ businessId, tab }: { businessId: string; tab: string }) {
     : tab === "fields" ? (fields.data || []).map(f => ({ id: f.id, title: f.label, sub: `${f.key} · ${f.field_type}${f.options.length ? " · " + f.options.join(", ") : ""}`, delPath: `/api/v1/businesses/${businessId}/custom-fields/${f.id}` }))
     : tab === "segments" ? (segments.data || []).map(s => ({ id: s.id, title: s.name, sub: `${s.contact_count} contacts · ${JSON.stringify(s.rules.conditions)}`, delPath: `/api/v1/businesses/${businessId}/segments/${s.id}` }))
     : tab === "forms" ? (forms.data || []).map(f => ({ id: f.id, title: f.name, sub: `POST ${f.public_path}${f.double_opt_in ? " · double opt-in" : ""}`, delPath: `/api/v1/businesses/${businessId}/forms/${f.id}` }))
-    : (companies.data || []).map(c => ({ id: c.id, title: c.name, sub: `${c.domain || ""} ${c.city || ""} · ${c.contact_count} contacts`,
+    : (companies.data?.items || []).map(c => ({ id: c.id, title: c.name, sub: `${c.domain || ""} ${c.city || ""} · ${c.contact_count} contacts`,
         delPath: `/api/v1/businesses/${businessId}/companies/${c.id}`, link: `/companies/${businessId}/${c.id}` }));
   const loading = [tags, lists, fields, segments, forms, companies].some(q => q.isLoading);
   return <div>
@@ -314,6 +352,11 @@ function Management({ businessId, tab }: { businessId: string; tab: string }) {
           <button aria-label={`Delete ${r.title}`} className="p-2 hover:bg-[#FEF2F2] rounded-full text-[#B91C1C]"
             onClick={() => { if (confirm(`Delete ${r.title}?`)) del.mutate(r.delPath); }}><Trash2 size={16} /></button>
         </div>)}</div>}
+    {tab === "companies" && companies.data && <Pagination
+      page={companyPage} pageSize={companyPageSize} total={companies.data.total}
+      label="companies" fetching={companies.isFetching}
+      onPage={setCompanyPage}
+      onPageSize={size => { setCompanyPageSize(size); setCompanyPage(1); }} />}
   </div>;
 }
 
@@ -323,7 +366,10 @@ export default function Contacts() {
   const [tab, setTab] = useState("contacts");
   const [search, setSearch] = useState(""); const [lifecycle, setLifecycle] = useState("");
   const [tagId, setTagId] = useState(""); const [listId, setListId] = useState(""); const [segmentId, setSegmentId] = useState("");
-  const [selected, setSelected] = useState<string[]>([]);
+  const [selected, setSelected] = useState<BulkSelection[]>([]);
+  const [selectAllMatching, setSelectAllMatching] = useState(false);
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState<PageSize>(25);
   const [showCreate, setShowCreate] = useState(false); const [showImport, setShowImport] = useState(false);
   const [createBiz, setCreateBiz] = useState("");
   const isAll = businessId === "all";
@@ -334,26 +380,84 @@ export default function Contacts() {
   if (!isAll && tagId) params.set("tag_id", tagId);
   if (!isAll && listId) params.set("list_id", listId);
   if (!isAll && segmentId) params.set("segment_id", segmentId);
+  // Filter payload captured for select-all-matching bulk/export: the
+  // server resolves exactly this filter, not just the visible page.
+  const selectionFilter = {
+    search: search || undefined, lifecycle: lifecycle || undefined,
+    tag_id: tagId || undefined, list_id: listId || undefined,
+    segment_id: segmentId || undefined,
+  };
+  const pageParams = new URLSearchParams(params);
+  pageParams.set("page", String(page)); pageParams.set("page_size", String(pageSize));
   const contacts = useQuery({
-    queryKey: ["contacts", businessId, search, lifecycle, tagId, listId, segmentId],
-    queryFn: () => api.get<Contact[]>((isAll ? "/api/v1/contacts" : `/api/v1/businesses/${businessId}/contacts`) + `?${params}`),
+    queryKey: ["contacts", businessId, search, lifecycle, tagId, listId, segmentId, page, pageSize],
+    queryFn: () => api.get<Paginated<Contact>>((isAll ? "/api/v1/contacts" : `/api/v1/businesses/${businessId}/contacts`) + `?${pageParams}`),
     enabled: tab === "contacts",
   });
+  const contactRows = contacts.data?.items ?? [];
+  const contactTotal = contacts.data?.total ?? 0;
+  const selectionCount = selectAllMatching ? contactTotal : selected.length;
+  const anchorRef = useRef<number | null>(null);
+  const headerCheckRef = useRef<HTMLInputElement>(null);
+  const clearSelection = () => { setSelected([]); setSelectAllMatching(false); anchorRef.current = null; };
+  const pageSelectedCount = contactRows.filter(c => selected.some(x => x.id === c.id)).length;
+  useEffect(() => {
+    if (headerCheckRef.current)
+      headerCheckRef.current.indeterminate = !selectAllMatching &&
+        pageSelectedCount > 0 && pageSelectedCount < contactRows.length;
+  }, [pageSelectedCount, contactRows.length, selectAllMatching]);
+  // Selection is preserved across bulk actions so actions can be chained;
+  // after a delete, the deleted contacts drop out of the selection.
+  const onBulkResult = (report: BulkReport, action: string) => {
+    if (action !== "delete") return;
+    if (selectAllMatching) {
+      if (report.succeeded >= report.requested) clearSelection();
+    } else {
+      const gone = new Set(report.succeeded_ids);
+      setSelected(prev => prev.filter(x => !gone.has(x.id)));
+    }
+  };
+  useEffect(() => { setPage(1); clearSelection(); },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [businessId, search, lifecycle, tagId, listId, segmentId]);
   const tags = useQuery({ queryKey: ["tags", businessId], queryFn: () => api.get<Tag[]>(`/api/v1/businesses/${businessId}/tags`), enabled: !isAll });
   const lists = useQuery({ queryKey: ["lists", businessId], queryFn: () => api.get<CList[]>(`/api/v1/businesses/${businessId}/lists`), enabled: !isAll });
   const segments = useQuery({ queryKey: ["segments", businessId], queryFn: () => api.get<Segment[]>(`/api/v1/businesses/${businessId}/segments`), enabled: !isAll });
-  const members = useQuery({ queryKey: ["members", businessId], queryFn: () => api.get<{ user_id: string; name: string }[]>(`/api/v1/businesses/${businessId}/members`), enabled: !isAll });
-  const bulk = useMutation({
-    mutationFn: (body: Record<string, unknown>) => api.post(`/api/v1/businesses/${businessId}/contacts/bulk`, { ids: selected, ...body }),
-    onSuccess: () => { setSelected([]); qc.invalidateQueries({ queryKey: ["contacts"] }); },
-  });
   const tabs = [["contacts", "Contacts"], ["companies", "Companies"], ["tags", "Tags"], ["lists", "Lists"],
                 ["fields", "Custom fields"], ["segments", "Segments"], ["forms", "Lead forms"]];
-  const toggleSel = (id: string) => setSelected(selected.includes(id) ? selected.filter(x => x !== id) : [...selected, id]);
+  const asSelection = (c: Contact): BulkSelection =>
+    ({ id: c.id, business_id: c.business_id, business_name: c.business_name });
+  // Click toggles one contact; shift-click applies the same toggle to the
+  // whole range from the last clicked row. In select-all-matching mode a
+  // click first materializes the visible page as an explicit selection.
+  const toggleSel = (c: Contact, index: number, shift: boolean) => {
+    if (selectAllMatching) {
+      setSelectAllMatching(false);
+      setSelected(contactRows.filter(r => r.id !== c.id).map(asSelection));
+      anchorRef.current = index;
+      return;
+    }
+    const turningOn = !selected.some(x => x.id === c.id);
+    const range = shift && anchorRef.current != null
+      ? contactRows.slice(Math.min(anchorRef.current, index),
+                          Math.max(anchorRef.current, index) + 1)
+      : [c];
+    setSelected(prev => {
+      const ids = new Set(range.map(r => r.id));
+      return turningOn
+        ? [...prev.filter(x => !ids.has(x.id)), ...range.map(asSelection)]
+        : prev.filter(x => !ids.has(x.id));
+    });
+    anchorRef.current = index;
+  };
   return <div>
     <div className="flex flex-wrap items-center gap-3 mb-4">
       <div className="flex-1"><h1 className="text-[26px] font-semibold leading-8">Contacts</h1>
         <p className="text-sm text-[#555]">{isAll ? "All businesses you can access" : me?.memberships.find(m => m.business_id === businessId)?.business_name}</p></div>
+      {isAll && <button className="btn-ghost flex items-center gap-1 text-sm"
+        onClick={() => api.download("/api/v1/contacts-export-selected", "contacts-filtered.csv",
+          { select_all_matching: true, filter: selectionFilter, action: "export" })}>
+        <Download size={16} /> Export filtered</button>}
       {!isAll && <>
         <button className="btn-ghost flex items-center gap-1 text-sm" onClick={() => setShowImport(true)}><Upload size={16} /> Import CSV</button>
         <button className="btn-ghost flex items-center gap-1 text-sm"
@@ -370,7 +474,7 @@ export default function Contacts() {
       ? <div className="card p-8 text-center text-sm text-[#555]">Select a single business in the switcher to manage {tab}. Contacts and companies can be viewed across all businesses.</div>
       : <Management businessId={businessId} tab={tab} />)
     : <>
-      <ErrorBox error={contacts.error || bulk.error} />
+      <ErrorBox error={contacts.error} />
       <div className="card p-3 mb-4 flex flex-wrap gap-2 items-center">
         <div className="flex items-center gap-2 flex-1 min-w-[200px] border border-[#E5E7EB] rounded-full px-3 py-2 bg-white">
           <Search size={16} className="text-[#777]" />
@@ -387,34 +491,41 @@ export default function Contacts() {
             <option value="">All segments</option>{segments.data?.map(s => <option key={s.id} value={s.id}>{s.name} ({s.contact_count})</option>)}</select>
         </>}
       </div>
-      {!isAll && selected.length > 0 && <div className="card p-3 mb-4 flex flex-wrap gap-2 items-center bg-[#E3FAF5]">
-        <span className="text-sm font-semibold">{selected.length} selected</span>
-        <select className="input !w-auto" defaultValue="" aria-label="Bulk add tag"
-          onChange={e => e.target.value && bulk.mutate({ action: "add_tag", tag_id: e.target.value })}>
-          <option value="">Add tag…</option>{tags.data?.map(t => <option key={t.id} value={t.id}>{t.name}</option>)}</select>
-        <select className="input !w-auto" defaultValue="" aria-label="Bulk assign owner"
-          onChange={e => e.target.value && bulk.mutate({ action: "assign_owner", owner_user_id: e.target.value })}>
-          <option value="">Assign owner…</option>{members.data?.map(m => <option key={m.user_id} value={m.user_id}>{m.name}</option>)}</select>
-        <button className="btn-ghost text-sm" onClick={() => api.download(`/api/v1/businesses/${businessId}/contacts-export-selected`, "contacts-selected.csv", { ids: selected, action: "export" })}>Export selected</button>
-        <button className="btn-ghost text-sm text-[#B91C1C]" onClick={() => { if (confirm(`Delete ${selected.length} contacts?`)) bulk.mutate({ action: "delete" }); }}>Delete</button>
-        <button className="btn-ghost text-sm" onClick={() => setSelected([])}>Clear</button>
-      </div>}
+      {selectionCount > 0 && <ContactBulkBar
+        isAll={isAll} businessId={businessId}
+        memberships={me?.memberships || []}
+        selected={selected} selectAllMatching={selectAllMatching}
+        selectionCount={selectionCount} contactTotal={contactTotal}
+        pageSelectedCount={pageSelectedCount}
+        filter={selectionFilter}
+        onClear={clearSelection}
+        onSelectAllMatching={() => setSelectAllMatching(true)}
+        onResult={onBulkResult} />}
       {contacts.isLoading ? <div className="card p-8 text-center text-sm text-[#777]">Loading contacts…</div>
-      : !contacts.data?.length ? <div className="card p-10 text-center">
+      : !contactRows.length ? <div className="card p-10 text-center">
           <div className="font-semibold mb-1">No contacts found</div>
           <p className="text-sm text-[#555] mb-4">{search || lifecycle ? "Try clearing filters." : "Create your first contact or import a CSV."}</p>
           <button className="btn-primary text-sm" onClick={() => setShowCreate(true)}>New contact</button></div>
       : <div className="card overflow-x-auto"><table className="w-full text-[13px] min-w-[760px]">
           <thead><tr className="text-left text-xs text-[#555] border-b border-[#E5E7EB]">
-            <th className="p-3 w-8">{!isAll && <input type="checkbox" aria-label="Select all"
-              checked={selected.length === contacts.data.length}
-              onChange={e => setSelected(e.target.checked ? contacts.data!.map(c => c.id) : [])} />}</th>
+            <th className="p-3 w-8"><input type="checkbox" aria-label="Select page"
+              ref={headerCheckRef}
+              checked={contactRows.length > 0 &&
+                (selectAllMatching || contactRows.every(c => selected.some(x => x.id === c.id)))}
+              onChange={e => { setSelectAllMatching(false); anchorRef.current = null;
+                setSelected(e.target.checked
+                  ? [...selected.filter(x => !contactRows.some(c => c.id === x.id)),
+                     ...contactRows.map(asSelection)]
+                  : selected.filter(x => !contactRows.some(c => c.id === x.id))); }} /></th>
             <th className="p-3">Contact</th><th className="p-3">Company</th>
             {isAll && <th className="p-3">Business</th>}
             <th className="p-3">Stage</th><th className="p-3">Tags</th><th className="p-3 text-right">Score</th><th className="p-3">Email status</th>
           </tr></thead>
-          <tbody>{contacts.data.map(c => <tr key={c.id} className="border-b border-[#F0F2F1] hover:bg-[#F7FAF8]">
-            <td className="p-3">{!isAll && <input type="checkbox" aria-label={`Select ${c.name}`} checked={selected.includes(c.id)} onChange={() => toggleSel(c.id)} />}</td>
+          <tbody>{contactRows.map((c, i) => <tr key={c.id} className="border-b border-[#F0F2F1] hover:bg-[#F7FAF8]">
+            <td className="p-3"><input type="checkbox" aria-label={`Select ${c.name}`}
+              checked={selectAllMatching || selected.some(x => x.id === c.id)}
+              onClick={e => toggleSel(c, i, e.shiftKey)}
+              onChange={() => {}} /></td>
             <td className="p-3"><button className="font-semibold hover:text-[#007A38] text-left" onClick={() => nav(`/contacts/${c.business_id}/${c.id}`)}>{c.name}</button>
               <div className="text-xs text-[#777]">{c.email || c.phone || ""}{c.city ? ` · ${c.city}` : ""}</div></td>
             <td className="p-3">{c.company_name || "—"}{c.company_role ? <div className="text-xs text-[#777]">{c.company_role}</div> : null}</td>
@@ -424,7 +535,12 @@ export default function Contacts() {
               <span key={t.id} className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-[#E3FAF5] text-[#007A38]">{t.name}</span>)}</div></td>
             <td className="p-3 text-right tabular-nums">{c.lead_score}</td>
             <td className="p-3">{c.email_status}</td>
-          </tr>)}</tbody></table></div>}
+          </tr>)}</tbody></table>
+        <div className="px-3"><Pagination page={page} pageSize={pageSize}
+          total={contactTotal} label="contacts" fetching={contacts.isFetching}
+          onPage={setPage}
+          onPageSize={size => { setPageSize(size); setPage(1); }} /></div>
+      </div>}
     </>}
     {showCreate && <Modal title="New contact" onClose={() => setShowCreate(false)}>
       {isAll && <div className="mb-4"><Field label="Business">
@@ -576,17 +692,25 @@ export function CompanyProfile() {
 }
 
 function AllCompanies() {
-  const q = useQuery({ queryKey: ["companies", "all"], queryFn: () => api.get<Company[]>("/api/v1/companies") });
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState<PageSize>(25);
+  const q = useQuery({ queryKey: ["companies", "all", page, pageSize],
+    queryFn: () => api.get<Paginated<Company>>(`/api/v1/companies?page=${page}&page_size=${pageSize}`) });
   if (q.isLoading) return <div className="card p-8 text-center text-sm text-[#777]">Loading companies…</div>;
   if (q.error) return <ErrorBox error={q.error} />;
-  if (!q.data?.length) return <div className="card p-8 text-center text-sm text-[#777]">No companies yet. Select a business to create one.</div>;
-  return <div className="card divide-y divide-[#F0F2F1]">{q.data.map(c =>
-    <div key={c.id} className="px-4 py-3 flex items-center gap-3 text-sm">
-      <div className="flex-1"><Link className="font-semibold hover:text-[#007A38]" to={`/companies/${c.business_id}/${c.id}`}>{c.name}</Link>
-        <div className="text-xs text-[#777]">{[c.domain, c.city, c.country].filter(Boolean).join(" · ")}</div></div>
-      <span className="text-xs font-semibold bg-[#E3FAF5] text-[#007A38] px-2.5 py-1 rounded-full">{c.business_name}</span>
-      <span className="text-[#555]">{c.contact_count} contacts</span>
-    </div>)}</div>;
+  if (!q.data?.items.length) return <div className="card p-8 text-center text-sm text-[#777]">No companies yet. Select a business to create one.</div>;
+  return <div>
+    <div className="card divide-y divide-[#F0F2F1]">{q.data.items.map(c =>
+      <div key={c.id} className="px-4 py-3 flex items-center gap-3 text-sm">
+        <div className="flex-1"><Link className="font-semibold hover:text-[#007A38]" to={`/companies/${c.business_id}/${c.id}`}>{c.name}</Link>
+          <div className="text-xs text-[#777]">{[c.domain, c.city, c.country].filter(Boolean).join(" · ")}</div></div>
+        <span className="text-xs font-semibold bg-[#E3FAF5] text-[#007A38] px-2.5 py-1 rounded-full">{c.business_name}</span>
+        <span className="text-[#555]">{c.contact_count} contacts</span>
+      </div>)}</div>
+    <Pagination page={page} pageSize={pageSize} total={q.data.total}
+      label="companies" fetching={q.isFetching} onPage={setPage}
+      onPageSize={size => { setPageSize(size); setPage(1); }} />
+  </div>;
 }
 
 function EnrollAutomation({ businessId, contactId }: { businessId: string; contactId: string }) {
