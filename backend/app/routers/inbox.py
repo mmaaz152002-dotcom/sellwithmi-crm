@@ -17,7 +17,7 @@ from ..audit import audit
 from ..config import get_settings
 from ..db import get_db
 from ..deps import current_user, get_membership, require_permission
-from ..email_service import (encrypt_secret, is_suppressed, now, sanitize_html,
+from ..email_service import (encrypt_secret, is_suppressed, now, render_email,
                              send_smtp, suppress)
 from ..inbox_service import (CLASSIFICATIONS, normalize_subject, parse_raw_email,
                              process_inbound, send_outbound_message, sync_mailbox)
@@ -105,6 +105,8 @@ class ReplyIn(BaseModel):
     mode: str = "reply"  # reply|forward
     sending_account_id: str | None = None
     scheduled_at: datetime | None = None
+    include_signature: bool = True
+    include_footer: bool = True
 
 
 class ComposeIn(BaseModel):
@@ -116,6 +118,8 @@ class ComposeIn(BaseModel):
     sending_account_id: str | None = None
     scheduled_at: datetime | None = None
     deal_id: str | None = None
+    include_signature: bool = True
+    include_footer: bool = True
 
 
 class ActionIn(BaseModel):
@@ -585,18 +589,34 @@ def _pick_sending_account(db, business_id, requested_id, conv=None, user=None):
 
 def _store_outbound(db, business_id, conv, account, to_email, subject,
                     body_text, body_html, user, scheduled_at=None,
-                    in_reply_to=None, references=None):
+                    in_reply_to=None, references=None, cb=None,
+                    include_signature=True, include_footer=True):
     if is_suppressed(db, business_id, to_email):
         raise HTTPException(422, "Recipient is suppressed in this business")
     if not body_text and not body_html:
         raise HTTPException(422, "Message body is required")
+    if cb is None and conv.contact_business_id:
+        cb = db.query(ContactBusiness).filter_by(
+            id=conv.contact_business_id, business_id=business_id).first()
+    # Shared renderer: variables + signature + business footer exactly once,
+    # identical to POST /email/preview. The rendered body is stored, so
+    # scheduled sends deliver exactly what was previewed (incl. opt-outs).
+    rendered = render_email(
+        db, business_id=business_id, subject=subject, body_html=body_html,
+        body_text=body_text, cb=cb, user=user, account=account,
+        participant_name=conv.participant_name,
+        participant_email=conv.participant_email, purpose="reply",
+        include_signature=include_signature, include_footer=include_footer,
+        seed="preview")
+    subject, body_text, body_html = (rendered["subject"], rendered["text"],
+                                     rendered["html"])
     scheduled = aware(scheduled_at)
     is_scheduled = bool(scheduled and scheduled > now())
     msg = InboxMessage(
         business_id=business_id, conversation_id=conv.id, direction="outbound",
         from_email=account.from_email, from_name=account.from_name,
         to_emails=json.dumps([to_email.lower()]), subject=subject[:500],
-        body_text=body_text, body_html=sanitize_html(body_html),
+        body_text=body_text, body_html=body_html,
         snippet=(body_text or subject)[:280], in_reply_to=in_reply_to,
         references=json.dumps(references or []),
         status="scheduled" if is_scheduled else "queued",
@@ -644,6 +664,8 @@ def reply_conversation(business_id: str, conversation_id: str, body: ReplyIn,
     msg = _store_outbound(db, business_id, c, account, to_email, subject,
                           body.body_text, body.body_html, user,
                           scheduled_at=body.scheduled_at,
+                          include_signature=body.include_signature,
+                          include_footer=body.include_footer,
                           in_reply_to=(last_inbound.message_id
                                        if last_inbound and body.mode == "reply" else None),
                           references=references if body.mode == "reply" else [])
@@ -681,7 +703,9 @@ def compose_email(business_id: str, body: ComposeIn,
     db.add(conv); db.flush()
     msg = _store_outbound(db, business_id, conv, account, to_email, body.subject,
                           body.body_text, body.body_html, user,
-                          scheduled_at=body.scheduled_at)
+                          scheduled_at=body.scheduled_at, cb=cb,
+                          include_signature=body.include_signature,
+                          include_footer=body.include_footer)
     return {"conversation": conversation_dict(db, conv, detail=True, membership=m),
             "message": message_dict(msg)}
 

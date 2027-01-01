@@ -16,10 +16,12 @@ from cryptography.fernet import Fernet, InvalidToken
 from sqlalchemy.orm import Session
 
 from .config import get_settings
-from .models import (ContactBusiness, CustomField, CustomFieldValue, EmailCampaign,
-                     EmailIdentity, EmailIdentityAssignment, EmailJob, EmailSend,
-                     EmailSequence, EmailTemplate, SendingAccount,
-                     SequenceEnrollment, SequenceStep, Suppression, TimelineEvent)
+from .models import (Business, BusinessEmailFooter, ContactBusiness, CustomField,
+                     CustomFieldValue, EmailCampaign, EmailIdentity,
+                     EmailIdentityAssignment, EmailJob, EmailSend, EmailSequence,
+                     EmailTemplate, SendingAccount, SequenceEnrollment,
+                     SequenceStep, Suppression, TimelineEvent,
+                     User, UserBusinessSignature)
 
 BAD_EMAIL_STATUSES = {"unsubscribed", "bounced", "complained", "suppressed"}
 
@@ -183,7 +185,10 @@ def ses_test_connection(account: SendingAccount) -> None:
 ALLOWED_TAGS = {"p","br","div","span","a","strong","b","em","i","u","ul","ol","li",
                 "h1","h2","h3","h4","blockquote","table","thead","tbody","tr","td","th","img","hr"}
 ALLOWED_ATTRS = {"a": {"href","title"}, "img": {"src","alt","width","height"},
-                 "td": {"align"}, "th": {"align"}, "p": {"align"}, "div": {"align"}, "span": {"style"}}
+                 "td": {"align"}, "th": {"align"}, "p": {"align","data-crm-unsubscribe"},
+                 # data-crm-* markers make signature/footer appends idempotent
+                 # even when preview HTML is pasted back into a composer.
+                 "div": {"align","data-crm-footer","data-crm-signature"}, "span": {"style"}}
 SAFE_STYLE = re.compile(r"^(color|font-size|font-weight|text-align|line-height|margin|padding)\s*:\s*[a-zA-Z0-9#\s\.,%\-]+$")
 
 class _Sanitizer(HTMLParser):
@@ -255,6 +260,302 @@ def render_spintax(text: str, seed: str = "") -> str:
         text = text[:m.start()] + choice + text[m.end():]
     return text
 
+
+# ---------- shared render: variables + signature + business footer ----------
+# One helper renders preview AND sent mail so the recipient gets exactly
+# what was previewed. Order: body -> signature -> business footer ->
+# unsubscribe/tracking footer (campaign/sequence/automation only, added by
+# apply_tracking at send time; preview shows a placeholder note instead).
+# Signature precedence: a UserBusinessSignature row governs when present
+# (enabled+non-empty used; disabled/empty = no signature); with no row the
+# sending identity/account signature is the fallback. Never both.
+FOOTER_MARKER = 'data-crm-footer="1"'
+SIGNATURE_MARKER = 'data-crm-signature="1"'
+TEMPLATE_PURPOSES = {"reply", "campaign", "general"}
+TEMPLATE_VISIBILITIES = {"private", "shared"}
+_PURPOSE_BY_CATEGORY = {
+    "reply": "reply", "inbox": "reply", "inbox_reply": "reply",
+    "campaign": "campaign", "cold_outreach": "campaign", "cold": "campaign",
+    "sequence": "campaign", "marketing": "campaign", "newsletter": "campaign",
+    "general": "general",
+}
+
+def purpose_for_category(category: str | None) -> str:
+    return _PURPOSE_BY_CATEGORY.get((category or "").strip().lower(), "general")
+
+def extract_variables(*texts: str) -> list[str]:
+    """Ordered unique {{variable}} names used across subject/bodies."""
+    seen: list[str] = []
+    for text in texts:
+        for m in VAR_RE.finditer(text or ""):
+            if m.group(1) not in seen:
+                seen.append(m.group(1))
+    return seen
+
+def html_to_text(value: str) -> str:
+    """Plain-text fallback derived from (sanitized) HTML."""
+    out = re.sub(r"(?i)<br\s*/?>", "\n", value or "")
+    out = re.sub(r"(?i)</(p|div|li|tr|h[1-6]|blockquote|table)>", "\n", out)
+    out = re.sub(r"(?i)<li[^>]*>", "- ", out)
+    out = re.sub(r"<[^>]+>", "", out)
+    out = html.unescape(out)
+    out = re.sub(r"[ \t]+", " ", out)
+    out = re.sub(r"\n[ \t]+", "\n", out)
+    out = re.sub(r"\n{3,}", "\n\n", out)
+    return out.strip()
+
+def text_to_html(value: str) -> str:
+    paragraphs = [p.strip() for p in re.split(r"\n{2,}", (value or "").strip()) if p.strip()]
+    return "".join("<p>" + html.escape(p).replace("\n", "<br>") + "</p>"
+                   for p in paragraphs)
+
+def normalize_body(body_html: str, body_text: str) -> tuple[str, str]:
+    """Sanitize HTML; generate whichever side is blank from the other."""
+    clean_html = sanitize_html(body_html or "")
+    text = (body_text or "").strip()
+    if not text and clean_html:
+        text = html_to_text(clean_html)
+    if not clean_html.strip() and text:
+        clean_html = text_to_html(text)
+    return clean_html, text
+
+def parse_footer_links(value) -> list[dict]:
+    """Accept [{label,url}], {label:url}, a JSON string of either, or text
+    lines 'Label | https://…' / 'Label: https://…' / bare URLs. Returns a
+    validated [{label,url}] list; raises ValueError on bad input."""
+    if value is None or value == "":
+        return []
+    if isinstance(value, str):
+        stripped = value.strip()
+        if stripped.startswith(("[", "{")):
+            try:
+                value = json.loads(stripped)
+            except Exception:
+                raise ValueError("links must be valid JSON or 'Label | URL' lines")
+        else:
+            items = []
+            for line in stripped.splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                if "|" in line:
+                    label, url = line.split("|", 1)
+                elif re.match(r"^https?://", line):
+                    label, url = line, line
+                elif ": http" in line:
+                    label, url = line.split(": ", 1)
+                else:
+                    raise ValueError(f"Invalid footer link line: {line[:80]}")
+                items.append({"label": label.strip(), "url": url.strip()})
+            value = items
+    if isinstance(value, dict):
+        value = [{"label": k, "url": v} for k, v in value.items()]
+    if not isinstance(value, list) or len(value) > 20:
+        raise ValueError("links must be a list of at most 20 {label, url} items")
+    links = []
+    for item in value:
+        if not isinstance(item, dict):
+            raise ValueError("Each footer link must be {label, url}")
+        label = str(item.get("label") or "").strip()[:120]
+        url = str(item.get("url") or "").strip()[:1000]
+        if not url or not re.match(r"^(https?://|mailto:|tel:)", url, re.I):
+            raise ValueError("Footer link URLs must start with http://, https://, mailto: or tel:")
+        links.append({"label": label or url, "url": url})
+    return links
+
+def _render_fragment(body_html: str, body_text: str, variables: dict) -> tuple[str, str]:
+    """Render variables/spintax in a signature/footer fragment."""
+    html_out = sanitize_html(render_spintax(
+        render_template_text(body_html or "", variables, escape_html=True), "preview"))
+    text_out = render_spintax(render_template_text(body_text or "", variables), "preview")
+    return normalize_body(html_out, text_out)
+
+def _signature_block(db: Session, business_id: str, user_id: str | None,
+                     account: SendingAccount | None, variables: dict) -> tuple[str, str]:
+    """(html, text) signature per the precedence rule above; ('','') = none."""
+    if user_id:
+        row = db.query(UserBusinessSignature).filter_by(
+            business_id=business_id, user_id=user_id).first()
+        if row is not None:
+            if not row.enabled:
+                return "", ""
+            html_out, text_out = _render_fragment(row.body_html, row.body_text, variables)
+            if not html_out.strip() and not text_out.strip():
+                return "", ""
+            return (f'<div {SIGNATURE_MARKER}>{html_out}</div>', text_out)
+    identity_sig = ""
+    if account is not None:
+        identity_sig = (getattr(account, "signature", None) or "").strip()
+        if not identity_sig and account.email_identity_id:
+            ident = db.get(EmailIdentity, account.email_identity_id)
+            identity_sig = ((ident.signature or "").strip() if ident else "")
+    if not identity_sig:
+        return "", ""
+    # Identity signatures are historically plain text; tolerate HTML too.
+    if "<" in identity_sig and ">" in identity_sig:
+        html_out, text_out = _render_fragment(identity_sig, "", variables)
+    else:
+        text_out = render_spintax(render_template_text(identity_sig, variables), "preview")
+        html_out = text_to_html(text_out)
+    if not text_out.strip():
+        return "", ""
+    return (f'<div {SIGNATURE_MARKER}>{html_out}</div>', text_out)
+
+def _footer_block(db: Session, business_id: str,
+                  variables: dict) -> tuple[str, str]:
+    """(html, text) assembled business footer; ('','') when unset/disabled."""
+    footer = db.query(BusinessEmailFooter).filter_by(business_id=business_id).first()
+    if footer is None or not footer.enabled:
+        return "", ""
+    body_html, body_text = _render_fragment(footer.body_html, footer.body_text, variables)
+    try:
+        links = parse_footer_links(footer.links)
+    except ValueError:
+        links = []
+    html_parts, text_parts = [], []
+    if footer.logo_url and re.match(r"^(https?://|/)", footer.logo_url.strip()):
+        html_parts.append(
+            f'<p><img src="{html.escape(footer.logo_url.strip(), quote=True)}" '
+            f'alt="{html.escape(variables.get("business_name") or "", quote=True)}"></p>')
+    if body_html.strip():
+        html_parts.append(body_html)
+    if body_text.strip():
+        text_parts.append(body_text.strip())
+    if (footer.address or "").strip():
+        address = render_template_text(footer.address.strip(), variables)
+        html_parts.append("<p>" + html.escape(address).replace("\n", "<br>") + "</p>")
+        text_parts.append(address)
+    if links:
+        html_parts.append("<p>" + " | ".join(
+            f'<a href="{html.escape(l["url"], quote=True)}">{html.escape(l["label"])}</a>'
+            for l in links) + "</p>")
+        text_parts.append("\n".join(f'{l["label"]}: {l["url"]}' for l in links))
+    if (footer.legal_text or "").strip():
+        legal = render_template_text(footer.legal_text.strip(), variables)
+        html_parts.append("<p>" + html.escape(legal).replace("\n", "<br>") + "</p>")
+        text_parts.append(legal)
+    if not html_parts and not text_parts:
+        return "", ""
+    html_out = f'<div {FOOTER_MARKER}>' + "".join(html_parts) + "</div>"
+    return html_out, "\n".join(text_parts)
+
+def _append_block(body_html: str, body_text: str, block_html: str, block_text: str,
+                  marker: str) -> tuple[str, str]:
+    """Append a footer block exactly once, per format. A block already
+    present (marker in HTML / exact text in plain text, e.g. from pasted
+    preview output) is never duplicated."""
+    if block_html and marker not in body_html:
+        body_html = body_html + block_html
+    if block_text and block_text.strip() not in body_text:
+        body_text = (body_text.rstrip() + "\n\n" + block_text.strip()) if body_text.strip() \
+            else block_text.strip()
+    return body_html, body_text
+
+def email_variables(db: Session, business_id: str, cb: ContactBusiness | None = None,
+                    user: User | None = None, account: SendingAccount | None = None,
+                    participant_name: str | None = None,
+                    participant_email: str | None = None) -> dict:
+    """All render variables: contact (+custom fields), business, sender."""
+    variables = contact_variables(db, cb)
+    if cb is None and (participant_name or participant_email):
+        name = (participant_name or "").strip()
+        parts = name.split()
+        variables.update({
+            "first_name": parts[0] if parts else variables["first_name"],
+            "last_name": " ".join(parts[1:]),
+            "full_name": name or variables["full_name"],
+            "email": participant_email or "",
+        })
+    business = db.get(Business, business_id)
+    sender_name = ((account.from_name if account else "") or
+                   (user.name if user else "") or
+                   (business.name if business else ""))
+    sender_email = ((account.from_email if account else "") or
+                    (user.email if user else ""))
+    variables.update({
+        "business_name": business.name if business else "",
+        "sender_name": sender_name,
+        "sender_email": sender_email,
+        "contact_first_name": variables.get("first_name", ""),
+        "contact_last_name": variables.get("last_name", ""),
+        "contact_full_name": variables.get("full_name", ""),
+        "contact_email": variables.get("email", ""),
+        "contact_company": variables.get("company", ""),
+    })
+    return variables
+
+def render_email(db: Session, *, business_id: str, subject: str = "",
+                 body_html: str = "", body_text: str = "",
+                 cb: ContactBusiness | None = None, user: User | None = None,
+                 user_id: str | None = None,
+                 account: SendingAccount | None = None,
+                 participant_name: str | None = None,
+                 participant_email: str | None = None,
+                 purpose: str = "general", include_signature: bool = True,
+                 include_footer: bool = True, seed: str = "preview",
+                 unsubscribe_placeholder: bool = False) -> dict:
+    """Render subject/html/text exactly as the recipient will get them.
+
+    Sanitizes HTML, fills the missing html/text side, substitutes variables
+    (contact/custom/business/sender) and spintax, then appends signature
+    then business footer exactly once. With unsubscribe_placeholder (campaign
+    preview) a placeholder unsubscribe note goes after the footer; real
+    sends add the signed unsubscribe link via apply_tracking instead, so it
+    is never duplicated."""
+    if user is None and user_id:
+        user = db.get(User, user_id)
+    variables = email_variables(db, business_id, cb, user, account,
+                                participant_name, participant_email)
+    subj = render_spintax(render_template_text(subject or "", variables), seed)
+    html_body = sanitize_html(render_spintax(
+        render_template_text(body_html or "", variables, escape_html=True), seed))
+    text_body = render_spintax(render_template_text(body_text or "", variables), seed)
+    footer_html, footer_text = _footer_block(db, business_id, variables) \
+        if include_footer else ("", "")
+    sig_html, sig_text = ("", "")
+    if include_signature:
+        sig_html, sig_text = _signature_block(
+            db, business_id, user.id if user else user_id, account, variables)
+    # Presence in either raw format (pasted preview) counts for both, so
+    # deriving the missing html/text side cannot re-append the block.
+    footer_present = bool((footer_html and FOOTER_MARKER in html_body) or
+                          (footer_text and footer_text.strip() in text_body))
+    sig_present = bool((sig_html and SIGNATURE_MARKER in html_body) or
+                       (sig_text and sig_text.strip() in text_body))
+    html_body, text_body = normalize_body(html_body, text_body)
+    if (sig_html or sig_text) and not sig_present:
+        if FOOTER_MARKER in html_body and sig_html:
+            idx = html_body.rfind("<div", 0, html_body.index(FOOTER_MARKER))
+            html_body = html_body[:idx] + sig_html + html_body[idx:] if idx >= 0 \
+                else html_body + sig_html
+        elif sig_html:
+            html_body += sig_html
+        if sig_text:
+            if footer_text and footer_text.strip() in text_body:
+                idx = text_body.index(footer_text.strip())
+                text_body = (text_body[:idx].rstrip() + "\n\n" + sig_text.strip()
+                             + "\n\n" + text_body[idx:])
+            else:
+                text_body = (text_body.rstrip() + "\n\n" + sig_text.strip()) \
+                    if text_body.strip() else sig_text.strip()
+    if (footer_html or footer_text) and not footer_present:
+        html_body, text_body = _append_block(html_body, text_body,
+                                             footer_html, footer_text, FOOTER_MARKER)
+    if unsubscribe_placeholder and purpose == "campaign":
+        if "data-crm-unsubscribe" not in html_body and "/unsubscribe/" not in html_body:
+            html_body += ('<p data-crm-unsubscribe="preview">You received this email '
+                          'from our team. <a href="#">Unsubscribe</a> '
+                          '(link added when sending)</p>')
+        text_body = text_body.replace("\n\nUnsubscribe: (link added when sending)", "")
+    if "Unsubscribe:" not in text_body and "/unsubscribe/" not in text_body:
+            text_body = (text_body.rstrip() +
+                         "\n\nUnsubscribe: (link added when sending)")
+    return {"subject": subj, "html": html_body, "text": text_body,
+            "body_html": html_body, "body_text": text_body,
+            "variables": variables,
+            "from_name": (account.from_name if account else "") or variables["sender_name"],
+            "from_email": account.from_email if account else ""}
+
 # ---------- signed tokens (tracking / unsubscribe) ----------
 def _sign(payload: str) -> str:
     key = get_settings().secret_key.encode()
@@ -301,10 +602,14 @@ def apply_tracking(body_html: str, send: EmailSend, track_opens: bool, track_cli
             if url.startswith(("mailto:", "tel:", "#")): return m.group(0)
             return f'{m.group(1)}{base_url()}/api/v1/public/email/click/{click_token(send.id, url)}"'
         out = re.sub(r'(href=")(https?://[^"]+)"', repl, out)
+    # A pasted preview placeholder is replaced by the real signed link.
+    out = re.sub(r'<p data-crm-unsubscribe="preview">.*?</p>', "", out, flags=re.S)
     unsub = f"{base_url()}/api/v1/public/email/unsubscribe/{unsubscribe_token(business_id, cb_id, email)}"
-    footer = (f'<p style="color:#777777;font-size:12px">You received this email from our team. '
-              f'<a href="{unsub}">Unsubscribe</a></p>')
-    if track_opens:
+    footer = ""
+    if "/unsubscribe/" not in out and "data-crm-unsubscribe" not in out:
+        footer = (f'<p data-crm-unsubscribe="1" style="color:#777777;font-size:12px">You received this email from our team. '
+                  f'<a href="{unsub}">Unsubscribe</a></p>')
+    if track_opens and "/open/" not in out:
         footer += f'<img src="{base_url()}/api/v1/public/email/open/{tracking_token(send.id)}.gif" width="1" height="1" alt="">'
     return out + footer
 
@@ -495,25 +800,23 @@ def _timeline(db, cb, title, details=None):
 
 def _deliver(db: Session, send: EmailSend, account: SendingAccount, subject: str,
              body_html: str, body_text: str, track_opens: bool, track_clicks: bool,
-             sender) -> bool:
+             sender, user_id: str | None = None) -> bool:
+    """Campaign/sequence/automation send: shared render (variables +
+    signature + business footer exactly once), then tracking/unsubscribe
+    footer after the business footer, never duplicated."""
     cb = db.get(ContactBusiness, send.contact_business_id) if send.contact_business_id else None
-    variables = contact_variables(db, cb)
-    seed = send.dedupe_key
-    subj = render_spintax(render_template_text(subject, variables), seed)
-    html_body = sanitize_html(render_spintax(
-        render_template_text(body_html, variables, escape_html=True), seed))
-    text_body = render_spintax(render_template_text(body_text, variables), seed)
+    rendered = render_email(db, business_id=send.business_id, subject=subject,
+                            body_html=body_html, body_text=body_text, cb=cb,
+                            user_id=user_id, account=account, purpose="campaign",
+                            seed=send.dedupe_key)
+    subj, html_body, text_body = rendered["subject"], rendered["html"], rendered["text"]
     cb_id = cb.id if cb else "-"
     unsub_url = f"{base_url()}/api/v1/public/email/unsubscribe/{unsubscribe_token(send.business_id, cb_id, send.to_email)}"
     html_body = apply_tracking(html_body, send, track_opens, track_clicks,
                                send.business_id, cb_id, send.to_email)
-    if not text_body:
-        text_body = re.sub(r"<[^>]+>", " ", html_body)
-    signature = (getattr(account, "signature", None) or "").strip()
-    if signature and signature not in text_body:
-        text_body += f"\n\n{signature}"
-        html_body += "<p>" + html.escape(signature).replace("\n", "<br>") + "</p>"
-    text_body += f"\n\nUnsubscribe: {unsub_url}"
+    text_body = text_body.replace("\n\nUnsubscribe: (link added when sending)", "")
+    if "Unsubscribe:" not in text_body and "/unsubscribe/" not in text_body:
+        text_body = text_body.rstrip() + f"\n\nUnsubscribe: {unsub_url}"
     msg = build_message(account, send.to_email, subj, html_body, text_body, unsub_url)
     send.subject = subj; send.sending_account_id = account.id
     send.email_identity_id = account.email_identity_id
@@ -559,7 +862,8 @@ def process_campaign_job(db: Session, job: EmailJob, sender=send_smtp) -> dict:
             deferred += 1; continue  # stays queued; job rescheduled below
         subject = campaign.subject_b if (send.variant == "B" and campaign.subject_b) else campaign.subject
         ok = _deliver(db, send, account, subject, campaign.body_html, campaign.body_text,
-                      campaign.track_opens, campaign.track_clicks, sender)
+                      campaign.track_opens, campaign.track_clicks, sender,
+                      user_id=campaign.created_by_user_id)
         sent += 1 if ok else 0; failed += 0 if ok else 1
     remaining = db.query(EmailSend).filter_by(campaign_id=campaign.id, status="queued").count()
     if remaining and deferred:
@@ -629,7 +933,8 @@ def process_sequence_job(db: Session, job: EmailJob, sender=send_smtp) -> dict:
         body_html = step.body_html_b if variant == "B" and step.body_html_b else step.body_html
         body_text = step.body_text_b if variant == "B" and step.body_text_b else step.body_text
         ok = _deliver(db, send, account, subject, body_html, body_text,
-                      seq.track_opens, seq.track_clicks, sender)
+                      seq.track_opens, seq.track_clicks, sender,
+                      user_id=seq.created_by_user_id)
         if not ok:
             job.status = "pending"; job.attempts += 1
             job.run_at = at + timedelta(minutes=15 * min(job.attempts, 8))
@@ -673,12 +978,14 @@ def process_automation_email_job(db: Session, job: EmailJob, sender=send_smtp) -
         job.status = "pending"; job.run_at = now() + timedelta(hours=1)
         return {"deferred": "account_daily_cap"}
     template = db.get(EmailTemplate, payload["template_id"]) if payload.get("template_id") else None
-    if template and template.business_id != job.business_id:
-        template = None
+    if template and (template.business_id != job.business_id or template.deleted_at
+                     or getattr(template, "visibility", "shared") != "shared"):
+        template = None  # automations may only use shared templates
     subject = payload.get("subject") or (template.subject if template else send.subject)
     body_html = payload.get("body_html") or (template.body_html if template else "")
     body_text = payload.get("body_text") or (template.body_text if template else "")
-    ok = _deliver(db, send, account, subject, body_html, body_text, True, True, sender)
+    ok = _deliver(db, send, account, subject, body_html, body_text, True, True, sender,
+                  user_id=payload.get("user_id"))
     return {"sent": 1} if ok else {"failed": send.error}
 
 

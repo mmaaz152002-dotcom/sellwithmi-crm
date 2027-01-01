@@ -257,7 +257,9 @@ def seed_phase7(db, owner):
         {"subject": "Assalamu alaikum {{first_name|there}} — live khutbah translation for {{company|your mosque}}",
          "body_html": "<p>Assalamu alaikum {{first_name|there}},</p><p>Many mosques use Khutbif AI to show live khutbah translation on their display. Would a short demo help {{company|your mosque}}?</p><p>{Jazakumullah khairan|Thank you} for your time.</p>",
          "body_text": "Assalamu alaikum {{first_name|there}}, many mosques use Khutbif AI for live khutbah translation on their display. Would a short demo help?",
-         "category": "cold_outreach", "created_by_user_id": owner.id, "source": "sample_seed"},
+         "category": "cold_outreach", "purpose": "campaign", "visibility": "shared",
+         "variables": '["first_name", "company"]',
+         "created_by_user_id": owner.id, "source": "sample_seed"},
         business_id=kh.id, name="Mosque outreach intro (sample)")
     get_or_create(EmailCampaign,
         {"status": "draft", "sending_account_id": account.id, "template_id": template.id,

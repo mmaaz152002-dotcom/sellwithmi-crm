@@ -661,6 +661,11 @@ class SendingDomain(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
 
 class EmailTemplate(Base):
+    """Per-business template. visibility=private is visible only to its
+    creator (invisible + 404 to everyone else, incl. owner/admin);
+    visibility=shared is visible to email/inbox members of the business.
+    purpose (reply|campaign|general) is authoritative; category stays a
+    free-form label (legacy values map to purpose in migration 0015)."""
     __tablename__ = "email_templates"
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
     business_id: Mapped[str] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), index=True)
@@ -669,11 +674,50 @@ class EmailTemplate(Base):
     body_html: Mapped[str] = mapped_column(Text, default="")
     body_text: Mapped[str] = mapped_column(Text, default="")
     category: Mapped[str] = mapped_column(String(60), default="general")
-    created_by_user_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    visibility: Mapped[str] = mapped_column(String(20), default="shared", index=True)  # private|shared
+    purpose: Mapped[str] = mapped_column(String(20), default="general", index=True)  # reply|campaign|general
+    variables: Mapped[str] = mapped_column(Text, default="[]")  # JSON list of {{variable}} names used
+    created_by_user_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
     source: Mapped[str | None] = mapped_column(String(60), index=True, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+class BusinessEmailFooter(Base):
+    """One email footer per business, appended server-side exactly once
+    (after the signature, before any unsubscribe footer) on inbox,
+    campaign, sequence and automation sends. links is JSON
+    [{label,url}, ...]."""
+    __tablename__ = "business_email_footers"
+    __table_args__ = (UniqueConstraint("business_id", name="uq_business_email_footer_business"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), index=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    body_html: Mapped[str] = mapped_column(Text, default="")
+    body_text: Mapped[str] = mapped_column(Text, default="")
+    logo_url: Mapped[str | None] = mapped_column(String(1000), nullable=True)
+    address: Mapped[str | None] = mapped_column(Text, nullable=True)
+    links: Mapped[str] = mapped_column(Text, default="[]")  # JSON [{label,url}]
+    legal_text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    updated_by_user_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
+
+class UserBusinessSignature(Base):
+    """A user's own signature for one business. If a row exists it governs:
+    enabled + non-empty is used, disabled/empty means no signature. With no
+    row, the sending identity's signature is the fallback (never both)."""
+    __tablename__ = "user_business_signatures"
+    __table_args__ = (UniqueConstraint("business_id", "user_id",
+                                       name="uq_user_business_signature"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), index=True)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    body_html: Mapped[str] = mapped_column(Text, default="")
+    body_text: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
 
 class Suppression(Base):
     """Per-business do-not-email list; checked before EVERY send."""

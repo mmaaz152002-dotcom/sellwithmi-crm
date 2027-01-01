@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import {
@@ -9,6 +9,10 @@ import { api } from "../lib/api";
 import { useAuth } from "../lib/auth";
 import { EmailSettingsBanner } from "../components/EmailConnections";
 import { AvailableIdentity, useAvailableIdentities } from "../lib/email";
+import {
+  EmailPreviewPanel, RenderedTemplate, SaveAsTemplateModal, TemplatePicker,
+  plainToHtml,
+} from "../components/EmailTemplates";
 
 type Conversation = {
   id: string; business_id: string; business_name?: string; mailbox_id?: string;
@@ -57,12 +61,41 @@ type Named = { id: string; name: string; email?: string; from_email?: string;
 
 /* Reply/compose senders come only from identities assigned for inbox use
    to this user in the business (Settings -> Email / SMTP). */
-type InboxSender = { id: string; name: string; from_email: string;
-  is_default: boolean };
+type InboxSender = { id: string; identity_id: string; name: string;
+  from_email: string; is_default: boolean };
 const toInboxSenders = (items: AvailableIdentity[] | undefined): InboxSender[] =>
   (items ?? []).flatMap(i => i.sending_account_id
-    ? [{ id: i.sending_account_id, name: i.name, from_email: i.from_email,
-         is_default: i.is_default }] : []);
+    ? [{ id: i.sending_account_id, identity_id: i.identity_id, name: i.name,
+         from_email: i.from_email, is_default: i.is_default }] : []);
+
+/** Insert rendered template text into a composer, keeping typed text:
+    at the cursor when the field was used, appended otherwise. Replacing a
+    non-empty selection asks first. */
+function insertRenderedIntoComposer(
+  el: HTMLTextAreaElement | null, current: string, insert: string,
+  setBody: (v: string) => void, cursorKnown: boolean,
+) {
+  const trimmed = insert.trim();
+  if (!trimmed) return;
+  if (!current.trim()) { setBody(trimmed); return; }
+  if (el && cursorKnown) {
+    const start = el.selectionStart ?? current.length;
+    const end = el.selectionEnd ?? current.length;
+    if (end > start && !confirm("Replace the selected text with this template?")) return;
+    const before = current.slice(0, start);
+    const after = current.slice(end);
+    const sepBefore = before && !/\s$/.test(before) ? "\n\n" : "";
+    const sepAfter = after && !/^\s/.test(after) ? "\n\n" : "";
+    setBody(before + sepBefore + trimmed + sepAfter + after);
+    requestAnimationFrame(() => {
+      el.focus();
+      const caret = (before + sepBefore + trimmed).length;
+      el.setSelectionRange(caret, caret);
+    });
+    return;
+  }
+  setBody(current.replace(/\s+$/, "") + "\n\n" + trimmed);
+}
 
 const FILTERS = [["all", "All"], ["interested", "Interested"], ["question", "Questions"],
   ["not_interested", "Not interested"], ["unread", "Unread"], ["needs_reply", "Needs reply"],
@@ -279,7 +312,10 @@ function Thread({ detail, onBack, invalidate, setNotice }: {
   const [forwardTo, setForwardTo] = useState("");
   const [schedule, setSchedule] = useState("");
   const [accountId, setAccountId] = useState("");
-  const [templateId, setTemplateId] = useState("");
+  const [showPreview, setShowPreview] = useState(false);
+  const [showSaveTemplate, setShowSaveTemplate] = useState(false);
+  const bodyRef = useRef<HTMLTextAreaElement>(null);
+  const cursorKnown = useRef(false);
   const available = useAvailableIdentities(detail.business_id, "inbox");
   const senderOptions = toInboxSenders(available.data?.items);
   const sendersKey = senderOptions.map(a => a.id).join(",");
@@ -289,10 +325,7 @@ function Thread({ detail, onBack, invalidate, setNotice }: {
         senderOptions[0]).id);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sendersKey]);
-  const templates = useQuery({
-    queryKey: ["email-templates", detail.business_id],
-    queryFn: () => api.get<Named[]>(`/api/v1/businesses/${detail.business_id}/email/templates`),
-  });
+  const identityId = senderOptions.find(a => a.id === accountId)?.identity_id ?? null;
   const patch = useMutation({
     mutationFn: (data: Record<string, unknown>) => api.patch(
       `/api/v1/businesses/${detail.business_id}/inbox/conversations/${detail.id}`, data),
@@ -400,15 +433,20 @@ function Thread({ detail, onBack, invalidate, setNotice }: {
           className={`px-3 py-1.5 rounded-full text-[13px] font-semibold ${noteMode
             ? "bg-[#2E2E2E] text-white" : "bg-white border border-[#E5E7EB]"}`}>Internal note</button>
         {!noteMode && <>
-          <select className="input !w-auto !h-9 text-sm" value={templateId} aria-label="Insert template"
-            onChange={e => {
-              setTemplateId(e.target.value);
-              const t = templates.data?.find(x => x.id === e.target.value);
-              if (t) setBody(t.body_text || t.body_html?.replace(/<[^>]+>/g, " ") || "");
-            }}>
-            <option value="">Insert template…</option>
-            {(templates.data ?? []).map(t => <option key={t.id} value={t.id}>{t.name}</option>)}
-          </select>
+          <TemplatePicker businessId={detail.business_id} conversationId={detail.id}
+            contactBusinessId={detail.contact_business_id ?? detail.contact?.id ?? null}
+            identityId={identityId} sendingAccountId={accountId || null}
+            purpose="reply"
+            onInsert={(rendered: RenderedTemplate) =>
+              insertRenderedIntoComposer(bodyRef.current, body,
+                rendered.text || rendered.html.replace(/<[^>]+>/g, " "),
+                setBody, cursorKnown.current)} />
+          <button type="button" className="btn-ghost text-sm !h-9"
+            disabled={!body.trim()} onClick={() => setShowSaveTemplate(true)}>
+            Save as template</button>
+          <button type="button" className="btn-ghost text-sm !h-9" aria-expanded={showPreview}
+            onClick={() => setShowPreview(!showPreview)}>
+            {showPreview ? "Hide preview" : "Recipient preview"}</button>
           <select className="input !w-auto !h-9 text-sm" value={accountId} aria-label="Sending identity"
             onChange={e => setAccountId(e.target.value)}>
             {!accountId && <option value="">
@@ -426,7 +464,10 @@ function Thread({ detail, onBack, invalidate, setNotice }: {
       {mode === "forward" && !noteMode &&
         <input className="input mb-2" type="email" placeholder="Forward to email"
           value={forwardTo} onChange={e => setForwardTo(e.target.value)} />}
-      <textarea className="input !h-32 py-2" value={body} onChange={e => setBody(e.target.value)}
+      <textarea ref={bodyRef} className="input !h-32 py-2" value={body}
+        onFocus={() => { cursorKnown.current = true; }}
+        onSelect={() => { cursorKnown.current = true; }}
+        onChange={e => setBody(e.target.value)}
         placeholder={noteMode ? "Internal note (not sent)…"
           : detail.suggested_reply ? "Write your reply… (AI suggestion is in the actions panel)"
           : "Write your reply…"} aria-label="Reply body" />
@@ -445,6 +486,22 @@ function Thread({ detail, onBack, invalidate, setNotice }: {
               {schedule ? "Schedule send" : mode === "forward" ? "Forward" : "Send reply"}</button>}
       </div>
       {send.isError && <p className="text-sm text-[#B91C1C] mt-2">{(send.error as Error).message}</p>}
+      {!noteMode && showPreview && <div className="mt-3">
+        <EmailPreviewPanel businessId={detail.business_id}
+          subject={mode === "forward" ? `Fwd: ${detail.subject}`
+            : detail.subject.toLowerCase().startsWith("re:")
+              ? detail.subject : `Re: ${detail.subject}`}
+          bodyHtml={plainToHtml(body)} bodyText={body} purpose="reply"
+          conversationId={detail.id}
+          contactBusinessId={detail.contact_business_id ?? detail.contact?.id ?? null}
+          identityId={identityId} sendingAccountId={accountId || null}
+          note="Exactly as the recipient sees it, with your signature and the business footer. Updates as you type or change identity/template." />
+      </div>}
+      {showSaveTemplate && <SaveAsTemplateModal businessId={detail.business_id}
+        initialSubject={detail.subject.toLowerCase().startsWith("re:")
+          ? detail.subject : `Re: ${detail.subject}`}
+        initialBodyText={body} onClose={() => setShowSaveTemplate(false)}
+        onSaved={setNotice} />}
     </div>
   </div>;
 }
@@ -777,6 +834,10 @@ function Compose({ defaultBusiness, memberships, presetContact, onClose, invalid
   const [body, setBody] = useState("");
   const [accountId, setAccountId] = useState("");
   const [schedule, setSchedule] = useState("");
+  const [showPreview, setShowPreview] = useState(false);
+  const [showSaveTemplate, setShowSaveTemplate] = useState(false);
+  const bodyRef = useRef<HTMLTextAreaElement>(null);
+  const cursorKnown = useRef(false);
   const contacts = useQuery({
     queryKey: ["compose-contacts", businessId],
     queryFn: () => api.get<{ id: string; name: string; email?: string }[]>(
@@ -793,6 +854,7 @@ function Compose({ defaultBusiness, memberships, presetContact, onClose, invalid
         senderOptions[0]).id);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sendersKey]);
+  const identityId = senderOptions.find(a => a.id === accountId)?.identity_id ?? null;
   const send = useMutation({
     mutationFn: () => api.post(`/api/v1/businesses/${businessId}/inbox/compose`, {
       contact_business_id: contactId || undefined,
@@ -810,7 +872,8 @@ function Compose({ defaultBusiness, memberships, presetContact, onClose, invalid
     <form className="space-y-3" onSubmit={e => { e.preventDefault(); send.mutate(); }}>
       <Field label="Business">
         <select className="input" value={businessId}
-          onChange={e => { setBusinessId(e.target.value); setContactId(""); setAccountId(""); }}>
+          onChange={e => { setBusinessId(e.target.value); setContactId(""); setAccountId("");
+            setShowPreview(false); }}>
           {memberships.map(m =>
             <option key={m.business_id} value={m.business_id}>{m.business_name}</option>)}
         </select></Field>
@@ -838,8 +901,36 @@ function Compose({ defaultBusiness, memberships, presetContact, onClose, invalid
       </Field>
       <Field label="Subject"><input className="input" required value={subject}
         onChange={e => setSubject(e.target.value)} /></Field>
-      <Field label="Message"><textarea className="input !h-36 py-2" required value={body}
+      <div className="flex flex-wrap gap-2">
+        <TemplatePicker businessId={businessId} contactBusinessId={contactId || null}
+          identityId={identityId} sendingAccountId={accountId || null}
+          purpose="general"
+          onInsert={(rendered: RenderedTemplate) => {
+            if (rendered.subject && (!subject.trim() ||
+                confirm("Replace the subject with the template subject?")))
+              setSubject(rendered.subject);
+            insertRenderedIntoComposer(bodyRef.current, body,
+              rendered.text || rendered.html.replace(/<[^>]+>/g, " "),
+              setBody, cursorKnown.current);
+          }} />
+        <button type="button" className="btn-ghost text-sm !h-9" disabled={!body.trim()}
+          onClick={() => setShowSaveTemplate(true)}>Save as template</button>
+        <button type="button" className="btn-ghost text-sm !h-9" aria-expanded={showPreview}
+          onClick={() => setShowPreview(!showPreview)}>
+          {showPreview ? "Hide preview" : "Recipient preview"}</button>
+      </div>
+      <Field label="Message"><textarea ref={bodyRef} className="input !h-36 py-2" required
+        value={body} onFocus={() => { cursorKnown.current = true; }}
+        onSelect={() => { cursorKnown.current = true; }}
         onChange={e => setBody(e.target.value)} /></Field>
+      {showPreview && <EmailPreviewPanel businessId={businessId} subject={subject}
+        bodyHtml={plainToHtml(body)} bodyText={body} purpose="general"
+        contactBusinessId={contactId || null} identityId={identityId}
+        sendingAccountId={accountId || null}
+        note="Exactly as the recipient sees it, with your signature and the business footer. Updates as you type or change identity/template." />}
+      {showSaveTemplate && <SaveAsTemplateModal businessId={businessId} purpose="general"
+        initialSubject={subject} initialBodyText={body}
+        onClose={() => setShowSaveTemplate(false)} onSaved={setNotice} />}
       <Field label="Schedule (optional)">
         <input className="input" type="datetime-local" value={schedule}
           onChange={e => setSchedule(e.target.value)} /></Field>

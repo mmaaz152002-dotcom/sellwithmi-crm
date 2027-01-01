@@ -599,13 +599,19 @@ def _execute_action(db, automation, run, step, context, actor_id, depth):
         cb = _require_cb(db, business_id, context)
         if not cb.contact or not cb.contact.email:
             raise ActionError("Contact has no email")
+        # Automations run business-wide: only shared templates, never a
+        # user's private template.
         template = None
         if cfg.get("template_id"):
             template = db.query(EmailTemplate).filter_by(
-                id=cfg["template_id"], business_id=business_id).first()
+                id=cfg["template_id"], business_id=business_id,
+                visibility="shared").filter(
+                EmailTemplate.deleted_at.is_(None)).first()
         elif cfg.get("template_name"):
             template = db.query(EmailTemplate).filter_by(
-                business_id=business_id, name=cfg["template_name"]).first()
+                business_id=business_id, name=cfg["template_name"],
+                visibility="shared").filter(
+                EmailTemplate.deleted_at.is_(None)).first()
         if not template and not (cfg.get("subject") or cfg.get("body_html") or cfg.get("body_text")):
             raise ActionError("Email template not found in this business")
         account = None
@@ -648,7 +654,8 @@ def _execute_action(db, automation, run, step, context, actor_id, depth):
                                                 "template_id": template.id if template else None,
                                                 "subject": cfg.get("subject"),
                                                 "body_html": cfg.get("body_html"),
-                                                "body_text": cfg.get("body_text")}),
+                                                "body_text": cfg.get("body_text"),
+                                                "user_id": automation.created_by_user_id}),
                             dedupe_key=dedupe, status="pending", run_at=now()))
         return {"queued_send_id": send.id, "to": cb.contact.email}
     if kind in ("enroll_sequence", "stop_sequence"):

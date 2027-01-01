@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Mail, Pause, Play, Plus, Send, ShieldCheck, Trash2, X } from "lucide-react";
 import { api } from "../lib/api";
@@ -6,6 +6,10 @@ import { useAuth } from "../lib/auth";
 import { PersonalizeBox } from "../components/Ai";
 import { EmailSettingsBanner } from "../components/EmailConnections";
 import { AvailableIdentity, useAvailableIdentities } from "../lib/email";
+import {
+  EmailPreviewPanel, FooterSignatureSettings, TemplatePurpose,
+  TemplatesManager, VariableChips, insertIntoField,
+} from "../components/EmailTemplates";
 
 type Account = { id: string; name: string; host: string; port: number; username?: string;
   has_password: boolean; use_tls: boolean; use_ssl: boolean; from_name: string;
@@ -16,8 +20,6 @@ type Account = { id: string; name: string; host: string; port: number; username?
 type Domain = { id: string; domain: string; dkim_selector: string; spf_status: string;
   dkim_status: string; dmarc_status: string; spf_record?: string; dmarc_record?: string;
   last_checked_at?: string };
-type Template = { id: string; name: string; subject: string; body_html: string;
-  body_text: string; category: string; source?: string };
 type Stats = { total: number; sent: number; delivered: number; opened: number;
   clicked: number; replied: number; bounced: number; failed: number; skipped: number };
 type Campaign = { id: string; name: string; status: string; sending_account_id?: string;
@@ -46,14 +48,14 @@ type Named = { id: string; name: string; contact_count?: number };
 type ContactOpt = { id: string; name: string; email?: string; email_status: string };
 /* Campaign/sequence senders come only from identities assigned for campaign
    use in this business (Settings -> Email / SMTP); value = sending_account_id. */
-type SenderOption = { id: string; name: string; from_email: string;
+type SenderOption = { id: string; identity_id: string; name: string; from_email: string;
   is_default: boolean; health_status: string | null };
 const toSenderOptions = (items: AvailableIdentity[] | undefined): SenderOption[] =>
   (items ?? []).flatMap(i => i.sending_account_id
-    ? [{ id: i.sending_account_id, name: i.name, from_email: i.from_email,
-         is_default: i.is_default, health_status: i.health_status }] : []);
+    ? [{ id: i.sending_account_id, identity_id: i.identity_id, name: i.name,
+         from_email: i.from_email, is_default: i.is_default,
+         health_status: i.health_status }] : []);
 
-const VARIABLES = ["first_name", "last_name", "full_name", "company", "city", "country", "job_title"];
 const badge = (s: string) => ["active", "sent", "ok", "delivered"].includes(s)
   ? "bg-[#E3FAF5] text-[#007A38]"
   : ["error", "missing", "cancelled", "bounced"].includes(s)
@@ -78,70 +80,109 @@ function Modal({ title, onClose, children }: { title: string; onClose: () => voi
     </div></div>;
 }
 
-function BodyEditor({ subject, setSubject, html, setHtml, text, setText, businessId }: {
+function BodyEditor({ subject, setSubject, html, setHtml, text, setText, businessId,
+  purpose = "general", sendingAccountId, identityId, previewNote,
+  previewDefaultOpen = true }: {
   subject: string; setSubject: (v: string) => void; html: string; setHtml: (v: string) => void;
-  text: string; setText: (v: string) => void; businessId: string }) {
-  const [preview, setPreview] = useState<{ subject: string; body_html: string } | null>(null);
-  const [err, setErr] = useState("");
-  const doPreview = async () => {
-    try {
-      setPreview(await api.post(`/api/v1/businesses/${businessId}/email/templates/preview`,
-        { subject, body_html: html, body_text: text }));
-      setErr("");
-    } catch (e) { setErr(e instanceof Error ? e.message : "Preview failed"); }
+  text: string; setText: (v: string) => void; businessId: string;
+  purpose?: TemplatePurpose; sendingAccountId?: string | null;
+  identityId?: string | null; previewNote?: string;
+  previewDefaultOpen?: boolean }) {
+  const subjectRef = useRef<HTMLInputElement>(null);
+  const htmlRef = useRef<HTMLTextAreaElement>(null);
+  const textRef = useRef<HTMLTextAreaElement>(null);
+  const active = useRef<"subject" | "html" | "text">("html");
+  const [showPreview, setShowPreview] = useState(previewDefaultOpen);
+  const insertVariable = (token: string) => {
+    if (active.current === "subject")
+      insertIntoField(subjectRef.current, subject, token, setSubject);
+    else if (active.current === "text")
+      insertIntoField(textRef.current, text, token, setText);
+    else insertIntoField(htmlRef.current, html, token, setHtml);
   };
   return <div className="space-y-3">
     <Field label="Subject">
-      <input className="input" value={subject} onChange={e => setSubject(e.target.value)}
+      <input ref={subjectRef} className="input" value={subject}
+        onFocus={() => { active.current = "subject"; }}
+        onChange={e => setSubject(e.target.value)}
         placeholder="Assalamu alaikum {{first_name|there}}" /></Field>
-    <div className="flex flex-wrap gap-1">
-      {VARIABLES.map(v => <button key={v} type="button"
-        className="px-2 py-1 rounded-full bg-[#E3FAF5] text-[#007A38] text-xs font-semibold"
-        onClick={() => setHtml(html + `{{${v}}}`)}>{`{{${v}}}`}</button>)}
-      <span className="text-xs text-[#777] self-center">Spintax: {"{Hello|Assalamu alaikum}"}</span>
+    <div className="flex flex-wrap items-center gap-2">
+      <VariableChips onInsert={insertVariable} />
+      <span className="text-xs text-[#777]">Spintax: {"{Hello|Assalamu alaikum}"}</span>
     </div>
     <Field label="HTML body">
-      <textarea className="input !h-36 py-2 font-mono text-[13px]" value={html}
+      <textarea ref={htmlRef} className="input !h-36 py-2 font-mono text-[13px]" value={html}
+        onFocus={() => { active.current = "html"; }}
         onChange={e => setHtml(e.target.value)} placeholder="<p>Hi {{first_name}},</p>" /></Field>
     <Field label="Plain-text body">
-      <textarea className="input !h-20 py-2" value={text}
+      <textarea ref={textRef} className="input !h-20 py-2" value={text}
+        onFocus={() => { active.current = "text"; }}
         onChange={e => setText(e.target.value)} placeholder="Hi {{first_name}}," /></Field>
-    <button type="button" className="btn-ghost text-sm" onClick={doPreview}>Preview</button>
-    {err && <div className="text-sm text-[#B91C1C]">{err}</div>}
-    {preview && <div className="border border-[#E5E7EB] rounded-2xl overflow-hidden">
-      <div className="px-4 py-2 bg-[#F7F7F7] text-sm font-semibold">{preview.subject}</div>
-      <iframe title="Email preview" sandbox="" srcDoc={preview.body_html}
-        className="w-full h-48 bg-white" /></div>}
+    <button type="button" className="btn-ghost text-sm" aria-expanded={showPreview}
+      onClick={() => setShowPreview(!showPreview)}>
+      {showPreview ? "Hide recipient preview" : "Recipient preview"}</button>
+    {showPreview && <EmailPreviewPanel businessId={businessId} subject={subject}
+      bodyHtml={html} bodyText={text} purpose={purpose}
+      sendingAccountId={sendingAccountId ?? null}
+      identityId={identityId ?? null} note={previewNote} />}
   </div>;
 }
 
 export default function EmailPage() {
-  const { businessId } = useAuth();
+  const { businessId, me } = useAuth();
   const [tab, setTab] = useState("campaigns");
-  if (!businessId || businessId === "all")
+  const memberships = me?.memberships ?? [];
+  const [pickedBusiness, setPickedBusiness] = useState("");
+  const isAll = !businessId || businessId === "all";
+  const effectiveId = isAll
+    ? (memberships.find(m => m.business_id === pickedBusiness)?.business_id
+       ?? memberships[0]?.business_id ?? "")
+    : businessId;
+  const effectiveName = memberships.find(m => m.business_id === effectiveId)?.business_name;
+  if (!effectiveId)
     return <div className="card p-10 text-center">
       <Mail className="mx-auto text-[#00B14F]" size={36} />
       <h1 className="text-xl font-semibold mt-3">Email</h1>
-      <p className="text-sm text-[#555] mt-2">Select a single business in the switcher —
-        sending accounts, campaigns, sequences and suppression are per business.</p></div>;
-  const tabs = [["campaigns", "Campaigns"], ["sequences", "Cold sequences"],
-    ["templates", "Templates"], ["accounts", "Sending accounts"], ["domains", "Domains"],
+      <p className="text-sm text-[#555] mt-2">You don't have access to a business yet —
+        campaigns, templates, footer and suppression are per business.</p></div>;
+  const allTabs = [["campaigns", "Campaigns"], ["sequences", "Cold sequences"],
+    ["templates", "Templates"], ["footer", "Footer & signature"],
+    ["accounts", "Sending accounts"], ["domains", "Domains"],
     ["suppression", "Suppression"], ["analytics", "Analytics"]];
+  /* In All Businesses, per-business tabs that work with a picked business
+     (templates, footer/signature) stay available; the rest need one business. */
+  const tabs = isAll ? allTabs.filter(([id]) => ["templates", "footer"].includes(id)) : allTabs;
+  const activeTab = tabs.some(([id]) => id === tab) ? tab : tabs[0][0];
   return <div>
     <div className="flex flex-wrap items-center gap-3 mb-4">
       <h1 className="text-2xl font-semibold flex-1">Email</h1>
-      <ProcessQueue businessId={businessId} />
+      {!isAll && <ProcessQueue businessId={effectiveId} />}
     </div>
+    {isAll && <div className="card p-4 mb-4 flex flex-wrap items-center gap-3">
+      <p className="text-sm text-[#555] flex-1 min-w-[240px]">
+        Templates, footer and your signature are per business. Pick a business
+        here, or select one in the switcher for campaigns, sequences and suppression.</p>
+      <label className="text-sm"><span className="font-semibold text-[#555] mr-2">Business</span>
+        <select className="input !w-auto inline-block" value={effectiveId}
+          onChange={e => setPickedBusiness(e.target.value)} aria-label="Business">
+          {memberships.map(m =>
+            <option key={m.business_id} value={m.business_id}>{m.business_name}</option>)}
+        </select></label>
+    </div>}
     <div className="flex gap-1 mb-4 overflow-x-auto">{tabs.map(([id, label]) =>
       <button key={id} onClick={() => setTab(id)}
-        className={`px-4 py-2 rounded-full text-sm font-semibold whitespace-nowrap ${tab === id ? "bg-[#2E2E2E] text-white" : "bg-white border border-[#E5E7EB]"}`}>{label}</button>)}</div>
-    {tab === "campaigns" && <Campaigns businessId={businessId} />}
-    {tab === "sequences" && <Sequences businessId={businessId} />}
-    {tab === "templates" && <div className="space-y-4"><PersonalizeBox businessId={businessId} /><Templates businessId={businessId} /></div>}
-    {tab === "accounts" && <Accounts businessId={businessId} />}
-    {tab === "domains" && <Domains businessId={businessId} />}
-    {tab === "suppression" && <Suppressions businessId={businessId} />}
-    {tab === "analytics" && <AnalyticsTab businessId={businessId} />}
+        className={`px-4 py-2 rounded-full text-sm font-semibold whitespace-nowrap ${activeTab === id ? "bg-[#2E2E2E] text-white" : "bg-white border border-[#E5E7EB]"}`}>{label}</button>)}</div>
+    {activeTab === "campaigns" && <Campaigns businessId={effectiveId} />}
+    {activeTab === "sequences" && <Sequences businessId={effectiveId} />}
+    {activeTab === "templates" && <div className="space-y-4">
+      <PersonalizeBox businessId={effectiveId} />
+      <TemplatesManager businessId={effectiveId} /></div>}
+    {activeTab === "footer" && <FooterSignatureSettings businessId={effectiveId}
+      businessName={effectiveName} />}
+    {activeTab === "accounts" && <Accounts businessId={effectiveId} />}
+    {activeTab === "domains" && <Domains businessId={effectiveId} />}
+    {activeTab === "suppression" && <Suppressions businessId={effectiveId} />}
+    {activeTab === "analytics" && <AnalyticsTab businessId={effectiveId} />}
   </div>;
 }
 
@@ -293,7 +334,12 @@ function CampaignForm({ businessId, initial, accounts, lists, tags, segments, on
           value={schedule} onChange={e => setSchedule(e.target.value)} /></Field>
       </div>
       <BodyEditor subject={subject} setSubject={setSubject} html={html} setHtml={setHtml}
-        text={text} setText={setText} businessId={businessId} />
+        text={text} setText={setText} businessId={businessId} purpose="campaign"
+        sendingAccountId={accountId || null}
+        identityId={accounts.find(a => a.id === accountId)?.identity_id ?? null}
+        previewNote={"As the recipient sees it: your signature and the business " +
+          "footer are added, and the campaign unsubscribe link is added " +
+          "automatically — don't add unsubscribe wording to the body or footer."} />
       <Field label="A/B subject B (optional)">
         <input className="input" value={subjectB} onChange={e => setSubjectB(e.target.value)}
           placeholder="Alternative subject, 50% of recipients" /></Field>
@@ -462,7 +508,10 @@ function SequenceForm({ businessId, initial, accounts, onClose }: {
         </div>
         <BodyEditor subject={s.subject} setSubject={v => setStep(i, { subject: v })}
           html={s.body_html} setHtml={v => setStep(i, { body_html: v })}
-          text={s.body_text} setText={v => setStep(i, { body_text: v })} businessId={businessId} />
+          text={s.body_text} setText={v => setStep(i, { body_text: v })} businessId={businessId}
+          purpose="campaign" sendingAccountId={accountIds[0] ?? null}
+          identityId={accounts.find(a => a.id === accountIds[0])?.identity_id ?? null}
+          previewDefaultOpen={false} />
         <Field label="A/B subject B (optional)"><input className="input" value={s.subject_b}
           onChange={e => setStep(i, { subject_b: e.target.value })} /></Field>
       </div>)}
@@ -517,82 +566,6 @@ function EnrollForm({ businessId, sequence, onClose }: {
         <button className="btn-primary text-sm"
           disabled={enroll.isPending || (!listId && !selected.length)}
           onClick={() => enroll.mutate()}>Enroll</button></div>
-    </div></Modal>;
-}
-
-/* ---------------- Templates ---------------- */
-function Templates({ businessId }: { businessId: string }) {
-  const qc = useQueryClient();
-  const templates = useEmail<Template[]>(businessId, "templates", "templates");
-  const available = useAvailableIdentities(businessId, "campaign");
-  const [editing, setEditing] = useState<Template | "new" | null>(null);
-  const [testTo, setTestTo] = useState(""); const [msg, setMsg] = useState("");
-  const del = useMutation({
-    mutationFn: (id: string) => api.del(`/api/v1/businesses/${businessId}/email/templates/${id}`),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["email"] }) });
-  const testSend = useMutation({
-    mutationFn: (t: Template) => api.post(`/api/v1/businesses/${businessId}/email/test-send`, {
-      sending_account_id: toSenderOptions(available.data?.items)
-        .find(a => a.is_default)?.id ??
-        toSenderOptions(available.data?.items)[0]?.id,
-      to_email: testTo, subject: t.subject, body_html: t.body_html, body_text: t.body_text }),
-    onSuccess: () => setMsg(`Test sent to ${testTo}`),
-    onError: e => setMsg(e instanceof Error ? e.message : "Test send failed") });
-  return <div>
-    <div className="flex flex-wrap justify-between items-center gap-2 mb-3">
-      <div className="flex items-center gap-2">
-        <input className="input !w-64" placeholder="Test recipient email" value={testTo}
-          onChange={e => setTestTo(e.target.value)} />
-        {msg && <span className="text-sm">{msg}</span>}</div>
-      <button className="btn-primary text-sm flex items-center gap-1"
-        onClick={() => setEditing("new")}><Plus size={16} /> New template</button></div>
-    {!templates.data?.length
-      ? <div className="card p-10 text-center text-sm text-[#555]">No templates yet.</div>
-      : <div className="space-y-3">{templates.data.map(t =>
-        <div key={t.id} className="card p-4 flex flex-wrap gap-3 items-center">
-          <div className="flex-1 min-w-[220px]">
-            <div className="font-semibold">{t.name} {t.source === "sample_seed" &&
-              <span className="text-xs text-[#777]">(sample)</span>}</div>
-            <div className="text-sm text-[#555]">{t.subject} · {t.category}</div></div>
-          <button className="btn-ghost text-sm" disabled={!testTo || testSend.isPending}
-            onClick={() => testSend.mutate(t)}>Send test</button>
-          <button className="btn-ghost text-sm" onClick={() => setEditing(t)}>Edit</button>
-          <button className="text-[#B91C1C]" aria-label="Delete template"
-            onClick={() => { if (confirm("Delete template?")) del.mutate(t.id); }}>
-            <Trash2 size={17} /></button>
-        </div>)}</div>}
-    {editing && <TemplateForm businessId={businessId}
-      initial={editing === "new" ? undefined : editing} onClose={() => setEditing(null)} />}
-  </div>;
-}
-
-function TemplateForm({ businessId, initial, onClose }: {
-  businessId: string; initial?: Template; onClose: () => void }) {
-  const qc = useQueryClient();
-  const [name, setName] = useState(initial?.name || "");
-  const [subject, setSubject] = useState(initial?.subject || "");
-  const [html, setHtml] = useState(initial?.body_html || "<p>Hi {{first_name|there}},</p>");
-  const [text, setText] = useState(initial?.body_text || "");
-  const [err, setErr] = useState("");
-  const save = useMutation({
-    mutationFn: () => initial
-      ? api.patch(`/api/v1/businesses/${businessId}/email/templates/${initial.id}`,
-          { name, subject, body_html: html, body_text: text })
-      : api.post(`/api/v1/businesses/${businessId}/email/templates`,
-          { name, subject, body_html: html, body_text: text }),
-    onSuccess: () => { qc.invalidateQueries({ queryKey: ["email"] }); onClose(); },
-    onError: e => setErr(e instanceof Error ? e.message : "Save failed") });
-  return <Modal title={initial ? "Edit template" : "New template"} onClose={onClose}>
-    <div className="space-y-3">
-      <Field label="Template name"><input className="input" value={name}
-        onChange={e => setName(e.target.value)} /></Field>
-      <BodyEditor subject={subject} setSubject={setSubject} html={html} setHtml={setHtml}
-        text={text} setText={setText} businessId={businessId} />
-      {err && <div className="text-sm text-[#B91C1C]">{err}</div>}
-      <div className="flex justify-end gap-2">
-        <button className="btn-ghost text-sm" onClick={onClose}>Cancel</button>
-        <button className="btn-primary text-sm" disabled={!name.trim() || save.isPending}
-          onClick={() => save.mutate()}>Save template</button></div>
     </div></Modal>;
 }
 

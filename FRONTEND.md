@@ -376,3 +376,15 @@ state until hidden; never persisted in frontend storage.
   Save & Close (Ctrl+Shift+S) returns to Professional view. Dirty
   count + unsaved warnings; automatic rows greyed/locked except
   category/source annotation.
+
+## Email templates, footer, recipient preview (2027-01-01)
+
+- Templates per business: private (creator only) or shared, purpose
+  reply/campaign/general, variable picker, create from Email Templates
+  or Inbox draft; inserting in a reply renders variables for the actual
+  conversation contact and preserves typed text.
+- Business footer + my-signature per business (Email -> Footer &
+  signature); reply/compose recipient preview (desktop/mobile, HTML/
+  text) uses backend preview endpoint so preview matches sent mail;
+  signature then footer appended exactly once, campaign unsubscribe
+  automatic and never duplicated.

@@ -119,6 +119,26 @@ Contact/Company → Deal (sales Kanban, product line items with prices)
 
 ## Current status
 
+- Email templates/footer/signature backend (2027-01-01): per-user private
+  + shared templates per business (migration 0015: visibility private|shared,
+  purpose reply|campaign|general mapped from legacy category, variables;
+  existing templates shared), business email footer (one per business,
+  logo/address/links/legal) and per user+business signature. Private
+  templates invisible + 404 to everyone but creator (incl. owner/admin);
+  creator edits/deletes own, owner/admin/manager (settings.edit or
+  email.accounts.manage) manages shared + footer; email.edit or
+  inbox.send/edit creates templates/own signature. POST email/preview
+  (legacy templates/preview kept) renders recipient-accurate subject/html/
+  text with contact/custom/business/sender variables, signature then footer
+  exactly once (data-crm markers, pasted preview never duplicates),
+  campaign unsubscribe placeholder. Shared render_email helper used by
+  preview, inbox reply/compose (rendered body stored, scheduled sends match
+  preview), campaign/sequence/automation (footer before signed unsubscribe,
+  never duplicated; automations shared templates only). Signature
+  precedence: user-business row governs if present (disabled/empty = none),
+  else identity signature, never both. Tests: backend 136 passed
+  (129 + 7 test_email_templates_footer), migration 0015 up/down/up with
+  legacy template backfill. Frontend templates/footer UI is a separate task.
 - Finance Sheet bulk-save backend (2027-01-01): POST
   /api/v1/finance/ledger/bulk {creates,updates,deletes} with client_id
   correlation, atomic all-or-nothing across businesses (validate
@@ -455,6 +475,13 @@ Contact/Company → Deal (sales Kanban, product line items with prices)
   the existing engine is unchanged; SES API via stdlib SigV4 (no boto3);
   legacy inbox access stays business-wide until dedicated assignments are
   saved; system identity never sends campaigns.
+- 2027-01-01 — Email templates/footer: private templates are creator-only
+  even against owner/admin; signature precedence user-business row (if
+  present) over identity signature, never both; one shared render helper
+  for preview + inbox + campaign/sequence/automation so preview matches
+  sent; footer/signature appends are marker-idempotent; campaign preview
+  shows an unsubscribe placeholder that is replaced by the signed link at
+  send; system/test mail excluded from business footer.
 - 2027-01-01 — Finance ledger: manual/imported entries live in Payment/
   Expense rows (source ledger_manual/ledger_import), never a parallel
   table, so reports reconcile; categories are managed per business but

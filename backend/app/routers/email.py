@@ -6,7 +6,7 @@ permission-checked; suppression checked before every send (email_service).
 """
 import hashlib, hmac, json, re
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import HTMLResponse, Response
@@ -17,21 +17,27 @@ from ..audit import audit
 from ..config import get_settings
 from ..db import get_db
 from ..deps import current_user, get_membership, require_permission
-from ..email_service import (BAD_EMAIL_STATUSES, contact_variables, decrypt_secret,
-                             effective_daily_cap, encrypt_secret, is_suppressed, now,
-                             parse_click_token, parse_tracking_token,
-                             parse_unsubscribe_token, process_due_jobs, queue_stats,
-                             render_spintax, render_template_text, sanitize_html,
+from ..email_service import (BAD_EMAIL_STATUSES, TEMPLATE_PURPOSES,
+                             TEMPLATE_VISIBILITIES, decrypt_secret,
+                             effective_daily_cap, encrypt_secret, extract_variables,
+                             is_suppressed, normalize_body, now, parse_click_token,
+                             parse_footer_links, parse_tracking_token,
+                             parse_unsubscribe_token, process_due_jobs,
+                             purpose_for_category, queue_stats, render_email,
+                             sanitize_html,
                              send_smtp, sent_today, suppress, test_smtp_connection,
                              build_message)
-from ..models import (Business, ContactBusiness, ContactListMember, ContactTag,
-                      EmailCampaign, EmailJob, EmailSend, EmailSequence,
-                      EmailTemplate, Membership, Segment, SendingAccount,
-                      SendingDomain, SequenceEnrollment, SequenceStep, Suppression,
-                      TimelineEvent, User)
+from ..models import (Business, BusinessEmailFooter, ContactBusiness,
+                      ContactListMember, ContactTag, Conversation, EmailCampaign,
+                      EmailJob, EmailSend, EmailSequence, EmailTemplate,
+                      Membership, Segment, SendingAccount, SendingDomain,
+                      SequenceEnrollment, SequenceStep, Suppression,
+                      TimelineEvent, User, UserBusinessSignature)
 from ..permissions import has_permission
 from ..email_connections_service import (campaign_account_error,
-                                         ensure_identity_for_account)
+                                         can_access_conversation,
+                                         ensure_identity_for_account,
+                                         inbox_account_error)
 from ..email_service import default_identity_account, validate_email_host
 from .contacts import segment_contacts
 from ..automation_service import emit_event
@@ -76,11 +82,45 @@ class TemplateIn(BaseModel):
     subject: str = Field(default="", max_length=500)
     body_html: str = Field(default="", max_length=200000)
     body_text: str = Field(default="", max_length=200000)
-    category: str = Field(default="general", max_length=60)
+    category: str | None = Field(default=None, max_length=60)
+    purpose: Literal["reply", "campaign", "general"] | None = None
+    visibility: Literal["private", "shared"] = "shared"
+
+class TemplatePatch(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=200)
+    subject: str | None = Field(default=None, max_length=500)
+    body_html: str | None = Field(default=None, max_length=200000)
+    body_text: str | None = Field(default=None, max_length=200000)
+    category: str | None = Field(default=None, max_length=60)
+    purpose: Literal["reply", "campaign", "general"] | None = None
+    visibility: Literal["private", "shared"] | None = None
+
+class FooterIn(BaseModel):
+    enabled: bool = True
+    body_html: str = Field(default="", max_length=200000)
+    body_text: str = Field(default="", max_length=200000)
+    logo_url: str | None = Field(default=None, max_length=1000)
+    address: str | None = Field(default=None, max_length=2000)
+    links: Any = []  # [{label,url}] | {label:url} | JSON/text lines
+    legal_text: str | None = Field(default=None, max_length=5000)
+
+class SignatureIn(BaseModel):
+    enabled: bool = True
+    body_html: str = Field(default="", max_length=200000)
+    body_text: str = Field(default="", max_length=200000)
 
 class PreviewIn(BaseModel):
-    subject: str = ""; body_html: str = ""; body_text: str = ""
+    subject: str = Field(default="", max_length=500)
+    body_html: str = Field(default="", max_length=200000)
+    body_text: str = Field(default="", max_length=200000)
     contact_business_id: str | None = None
+    conversation_id: str | None = None
+    identity_id: str | None = None
+    sending_account_id: str | None = None
+    template_id: str | None = None
+    purpose: Literal["reply", "campaign", "general"] = "general"
+    include_signature: bool = True
+    include_footer: bool = True
 
 class TestSendIn(BaseModel):
     sending_account_id: str; to_email: EmailStr
@@ -161,11 +201,6 @@ def domain_dict(d: SendingDomain):
             "dkim_status": d.dkim_status, "dmarc_status": d.dmarc_status,
             "spf_record": d.spf_record, "dkim_record": d.dkim_record,
             "dmarc_record": d.dmarc_record, "last_checked_at": iso(d.last_checked_at)}
-
-def template_dict(t: EmailTemplate):
-    return {"id": t.id, "business_id": t.business_id, "name": t.name, "subject": t.subject,
-            "body_html": t.body_html, "body_text": t.body_text, "category": t.category,
-            "source": t.source, "created_at": iso(t.created_at), "updated_at": iso(t.updated_at)}
 
 def send_stats(db, **filters):
     rows = db.query(EmailSend).filter_by(**filters).all()
@@ -404,54 +439,375 @@ def check_dns(business_id: str, domain_id: str,
     d.last_checked_at = now(); db.commit()
     return domain_dict(d)
 
-# ---------------- templates ----------------
+# ---------------- templates / footer / signature / preview ----------------
+# Visibility: private templates are visible only to their creator (404 to
+# everyone else, incl. owner/admin); shared templates are visible to
+# email/inbox members of the business. Creator edits/deletes their own;
+# owner/admin/manager (settings.edit or email.accounts.manage) manages
+# shared templates and the business footer. Every user with email.edit or
+# inbox.send/inbox.edit can create templates and set their own signature.
+def _can_view_email(m): return any(has_permission(m.role, p) for p in
+    ("email.view", "inbox.view", "email.edit", "inbox.edit", "inbox.send", "email.send"))
+def _can_create_template(m): return any(has_permission(m.role, p) for p in
+    ("email.edit", "inbox.send", "inbox.edit"))
+def _can_manage_shared(m): return any(has_permission(m.role, p) for p in
+    ("settings.edit", "email.accounts.manage"))
+
+def _require_view(db, business_id, user):
+    m = get_membership(db, user, business_id)
+    if not _can_view_email(m):
+        raise HTTPException(403, "Missing permission: email.view or inbox.view")
+    return m
+
+def _require_create(db, business_id, user):
+    m = get_membership(db, user, business_id)
+    if not _can_create_template(m):
+        raise HTTPException(403, "Missing permission: email.edit or inbox.send or inbox.edit")
+    return m
+
+def template_dict(t: EmailTemplate, user=None, m: Membership | None = None,
+                  creator_names: dict | None = None):
+    is_mine = bool(user and t.created_by_user_id == user.id)
+    can_edit = bool(is_mine or (t.visibility == "shared" and m and _can_manage_shared(m)))
+    if creator_names is not None:
+        creator_name = creator_names.get(t.created_by_user_id)
+    else:
+        creator_name = None
+    try:
+        variables = json.loads(t.variables or "[]")
+    except Exception:
+        variables = []
+    return {"id": t.id, "business_id": t.business_id, "name": t.name,
+            "subject": t.subject, "body_html": t.body_html, "body_text": t.body_text,
+            "category": t.category, "purpose": t.purpose, "visibility": t.visibility,
+            "variables": variables, "created_by_user_id": t.created_by_user_id,
+            "created_by_name": creator_name, "is_mine": is_mine, "can_edit": can_edit,
+            "source": t.source, "created_at": iso(t.created_at),
+            "updated_at": iso(t.updated_at)}
+
+def _template_dict(db, t, user, m):
+    creator = db.get(User, t.created_by_user_id) if t.created_by_user_id else None
+    return template_dict(t, user, m, {t.created_by_user_id: creator.name if creator else None})
+
+def _visible_template(db, business_id, template_id, user) -> EmailTemplate:
+    t = db.query(EmailTemplate).filter_by(id=template_id, business_id=business_id).filter(
+        EmailTemplate.deleted_at.is_(None)).first()
+    if not t or (t.visibility == "private" and t.created_by_user_id != user.id):
+        raise HTTPException(404, "Template not found")
+    return t
+
+def _apply_template_fields(t: EmailTemplate, values: dict):
+    if "name" in values:
+        name = (values["name"] or "").strip()
+        if not name:
+            raise HTTPException(422, "Template name is required")
+        t.name = name
+    if "subject" in values:
+        t.subject = values["subject"] or ""
+    if "body_html" in values and "body_text" in values:
+        t.body_html, t.body_text = normalize_body(values["body_html"], values["body_text"])
+    elif "body_html" in values:
+        # Partial edit of one side regenerates the other (no stale twin).
+        t.body_html, t.body_text = normalize_body(values["body_html"], "")
+    elif "body_text" in values:
+        t.body_html, t.body_text = normalize_body("", values["body_text"])
+    if "category" in values and values["category"] is not None:
+        t.category = values["category"].strip() or "general"
+    if "purpose" in values and values["purpose"]:
+        t.purpose = values["purpose"]
+    elif "purpose" not in values and "category" in values and values["category"]:
+        # Legacy clients send only category; known aliases map to purpose.
+        mapped = purpose_for_category(values["category"])
+        if values["category"].strip().lower() in {
+                "reply", "inbox", "inbox_reply", "campaign", "cold_outreach",
+                "cold", "sequence", "marketing", "newsletter", "general"}:
+            t.purpose = mapped
+    if "visibility" in values and values["visibility"]:
+        t.visibility = values["visibility"]
+    t.variables = json.dumps(extract_variables(t.subject, t.body_html, t.body_text))
+
 @router.get(B + "/templates")
-def list_templates(business_id: str, m: Membership = Depends(require_permission("email.view")),
-                   db: Session = Depends(get_db)):
-    rows = db.query(EmailTemplate).filter_by(business_id=business_id).filter(
-        EmailTemplate.deleted_at.is_(None)).order_by(EmailTemplate.created_at.desc()).all()
-    return [template_dict(t) for t in rows]
+def list_templates(business_id: str, purpose: str | None = None,
+                   visibility: str | None = None, category: str | None = None,
+                   q: str | None = None,
+                   user: User = Depends(current_user), db: Session = Depends(get_db)):
+    m = _require_view(db, business_id, user)
+    if purpose is not None and purpose not in TEMPLATE_PURPOSES:
+        raise HTTPException(422, "purpose must be reply, campaign or general")
+    if visibility is not None and visibility not in TEMPLATE_VISIBILITIES:
+        raise HTTPException(422, "visibility must be private or shared")
+    query = db.query(EmailTemplate).filter_by(business_id=business_id).filter(
+        EmailTemplate.deleted_at.is_(None),
+        (EmailTemplate.visibility == "shared") |
+        (EmailTemplate.created_by_user_id == user.id))
+    if purpose:
+        query = query.filter_by(purpose=purpose)
+    if visibility:
+        query = query.filter_by(visibility=visibility)
+    if category:
+        query = query.filter_by(category=category)
+    rows = query.order_by(EmailTemplate.created_at.desc()).all()
+    if q:
+        needle = q.strip().lower()
+        rows = [t for t in rows if needle in t.name.lower()
+                or needle in (t.subject or "").lower()]
+    creator_ids = {t.created_by_user_id for t in rows if t.created_by_user_id}
+    names = {u.id: u.name for u in db.query(User).filter(User.id.in_(creator_ids)).all()} \
+        if creator_ids else {}
+    return [template_dict(t, user, m, names) for t in rows]
 
 @router.post(B + "/templates", status_code=201)
 def create_template(business_id: str, body: TemplateIn,
-                    m: Membership = Depends(require_permission("email.edit")),
                     user: User = Depends(current_user), db: Session = Depends(get_db)):
-    t = EmailTemplate(business_id=business_id, name=body.name, subject=body.subject,
-                      body_html=sanitize_html(body.body_html), body_text=body.body_text,
-                      category=body.category, created_by_user_id=user.id)
-    db.add(t); db.commit(); return template_dict(t)
+    m = _require_create(db, business_id, user)
+    t = EmailTemplate(business_id=business_id, name="", created_by_user_id=user.id,
+                      visibility=body.visibility or "shared",
+                      purpose=body.purpose or purpose_for_category(body.category),
+                      category=(body.category.strip() if body.category else None)
+                      or (body.purpose or "general"))
+    _apply_template_fields(t, body.model_dump(exclude_unset=True))
+    db.add(t); db.flush()
+    audit(db, business_id=business_id, actor_id=user.id, action="email.template_created",
+          entity_type="email_template", entity_id=t.id,
+          details={"visibility": t.visibility, "purpose": t.purpose})
+    db.commit(); db.refresh(t)
+    return _template_dict(db, t, user, m)
+
+@router.get(B + "/templates/{template_id}")
+def get_template(business_id: str, template_id: str,
+                 user: User = Depends(current_user), db: Session = Depends(get_db)):
+    m = _require_view(db, business_id, user)
+    return _template_dict(db, _visible_template(db, business_id, template_id, user), user, m)
 
 @router.patch(B + "/templates/{template_id}")
-def patch_template(business_id: str, template_id: str, body: TemplateIn,
-                   m: Membership = Depends(require_permission("email.edit")),
-                   db: Session = Depends(get_db)):
-    t = get_or_404(db, EmailTemplate, business_id, template_id, "Template")
-    t.name, t.subject = body.name, body.subject
-    t.body_html, t.body_text, t.category = sanitize_html(body.body_html), body.body_text, body.category
-    db.commit(); return template_dict(t)
+def patch_template(business_id: str, template_id: str, body: TemplatePatch,
+                   user: User = Depends(current_user), db: Session = Depends(get_db)):
+    m = _require_create(db, business_id, user)
+    t = _visible_template(db, business_id, template_id, user)
+    is_mine = t.created_by_user_id == user.id
+    if not is_mine and not (t.visibility == "shared" and _can_manage_shared(m)):
+        raise HTTPException(403, "Only the creator or an owner/admin/manager "
+                                 "can edit this shared template")
+    values = body.model_dump(exclude_unset=True)
+    if not is_mine and values.get("visibility") not in (None, t.visibility):
+        # Only the creator changes visibility (making another user's shared
+        # template private would hide it from its managers).
+        raise HTTPException(422, "Only the creator can change template visibility")
+    _apply_template_fields(t, values)
+    audit(db, business_id=business_id, actor_id=user.id, action="email.template_updated",
+          entity_type="email_template", entity_id=t.id,
+          details={"visibility": t.visibility, "purpose": t.purpose})
+    db.commit(); db.refresh(t)
+    return _template_dict(db, t, user, m)
 
 @router.delete(B + "/templates/{template_id}")
 def delete_template(business_id: str, template_id: str,
-                    m: Membership = Depends(require_permission("email.edit")),
-                    db: Session = Depends(get_db)):
-    t = get_or_404(db, EmailTemplate, business_id, template_id, "Template")
-    t.deleted_at = now(); db.commit(); return {"deleted": True}
+                    user: User = Depends(current_user), db: Session = Depends(get_db)):
+    m = _require_create(db, business_id, user)
+    t = _visible_template(db, business_id, template_id, user)
+    if t.created_by_user_id != user.id and not (
+            t.visibility == "shared" and _can_manage_shared(m)):
+        raise HTTPException(403, "Only the creator or an owner/admin/manager "
+                                 "can delete this shared template")
+    t.deleted_at = now()
+    audit(db, business_id=business_id, actor_id=user.id, action="email.template_deleted",
+          entity_type="email_template", entity_id=t.id,
+          details={"visibility": t.visibility, "purpose": t.purpose})
+    db.commit(); return {"deleted": True}
+
+def _footer_dict(footer: BusinessEmailFooter | None, business_id: str, can_edit: bool):
+    if footer is None:
+        return {"business_id": business_id, "enabled": False, "body_html": "",
+                "body_text": "", "logo_url": None, "address": None, "links": [],
+                "legal_text": None, "can_edit": can_edit}
+    try:
+        links = parse_footer_links(footer.links)
+    except ValueError:
+        links = []
+    return {"business_id": business_id, "enabled": footer.enabled,
+            "body_html": footer.body_html, "body_text": footer.body_text,
+            "logo_url": footer.logo_url, "address": footer.address, "links": links,
+            "legal_text": footer.legal_text, "can_edit": can_edit,
+            "updated_at": iso(footer.updated_at)}
+
+@router.get(B + "/footer")
+def get_footer(business_id: str, user: User = Depends(current_user),
+               db: Session = Depends(get_db)):
+    m = _require_view(db, business_id, user)
+    footer = db.query(BusinessEmailFooter).filter_by(business_id=business_id).first()
+    return _footer_dict(footer, business_id, _can_manage_shared(m))
+
+@router.put(B + "/footer")
+def put_footer(business_id: str, body: FooterIn,
+               user: User = Depends(current_user), db: Session = Depends(get_db)):
+    m = get_membership(db, user, business_id)
+    if not _can_manage_shared(m):
+        raise HTTPException(403, "Missing permission: settings.edit or email.accounts.manage")
+    logo_url = (body.logo_url or "").strip() or None
+    if logo_url and not re.match(r"^(https?://|/)", logo_url):
+        raise HTTPException(422, "logo_url must start with http://, https:// or /")
+    try:
+        links = parse_footer_links(body.links)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc))
+    footer = db.query(BusinessEmailFooter).filter_by(business_id=business_id).first()
+    if footer is None:
+        footer = BusinessEmailFooter(business_id=business_id)
+        db.add(footer)
+    footer.enabled = body.enabled
+    footer.body_html, footer.body_text = normalize_body(body.body_html, body.body_text)
+    footer.logo_url = logo_url
+    footer.address = (body.address or "").strip() or None
+    footer.links = json.dumps(links)
+    footer.legal_text = (body.legal_text or "").strip() or None
+    footer.updated_by_user_id = user.id
+    db.flush()
+    audit(db, business_id=business_id, actor_id=user.id, action="email.footer_updated",
+          entity_type="business_email_footer", entity_id=footer.id,
+          details={"enabled": footer.enabled})
+    db.commit(); db.refresh(footer)
+    return _footer_dict(footer, business_id, True)
+
+@router.get(B + "/my-signature")
+def get_my_signature(business_id: str, user: User = Depends(current_user),
+                     db: Session = Depends(get_db)):
+    _require_view(db, business_id, user)
+    row = db.query(UserBusinessSignature).filter_by(
+        business_id=business_id, user_id=user.id).first()
+    if row is None:
+        return {"business_id": business_id, "user_id": user.id, "enabled": True,
+                "body_html": "", "body_text": ""}
+    return {"business_id": business_id, "user_id": user.id, "enabled": row.enabled,
+            "body_html": row.body_html, "body_text": row.body_text,
+            "updated_at": iso(row.updated_at)}
+
+@router.put(B + "/my-signature")
+def put_my_signature(business_id: str, body: SignatureIn,
+                     user: User = Depends(current_user), db: Session = Depends(get_db)):
+    _require_create(db, business_id, user)
+    row = db.query(UserBusinessSignature).filter_by(
+        business_id=business_id, user_id=user.id).first()
+    if row is None:
+        row = UserBusinessSignature(business_id=business_id, user_id=user.id)
+        db.add(row)
+    row.enabled = body.enabled
+    row.body_html, row.body_text = normalize_body(body.body_html, body.body_text)
+    db.flush()
+    audit(db, business_id=business_id, actor_id=user.id,
+          action="email.signature_updated", entity_type="user_business_signature",
+          entity_id=row.id, details={"enabled": row.enabled})
+    db.commit(); db.refresh(row)
+    return {"business_id": business_id, "user_id": user.id, "enabled": row.enabled,
+            "body_html": row.body_html, "body_text": row.body_text,
+            "updated_at": iso(row.updated_at)}
+
+def _preview_account(db, business_id, user, body: PreviewIn):
+    """Resolve the sending account a preview should show as From, with the
+    same eligibility rules as sending (inbox vs campaign assignment)."""
+    def eligible(acc):
+        if acc is None or not acc.is_active or acc.deleted_at:
+            return False
+        if body.purpose == "campaign":
+            return campaign_account_error(db, business_id, user.id, acc) is None
+        if body.purpose == "reply":
+            return inbox_account_error(db, business_id, user, acc) is None
+        return (inbox_account_error(db, business_id, user, acc) is None or
+                campaign_account_error(db, business_id, user.id, acc) is None)
+    account = None
+    if body.sending_account_id:
+        account = get_or_404(db, SendingAccount, business_id,
+                             body.sending_account_id, "Sending account")
+    if body.identity_id:
+        shadow = db.query(SendingAccount).filter_by(
+            business_id=business_id, email_identity_id=body.identity_id).filter(
+            SendingAccount.deleted_at.is_(None)).first()
+        if shadow is None:
+            raise HTTPException(404, "Email identity not available in this business")
+        if account is not None and account.id != shadow.id:
+            raise HTTPException(422, "identity_id and sending_account_id do not match")
+        account = shadow
+    if account is not None:
+        if not account.is_active:
+            raise HTTPException(422, "Sending account is inactive")
+        error = None
+        if body.purpose == "campaign":
+            error = campaign_account_error(db, business_id, user.id, account)
+        elif body.purpose == "reply":
+            error = inbox_account_error(db, business_id, user, account)
+        elif not eligible(account):
+            error = inbox_account_error(db, business_id, user, account)
+        if error:
+            raise HTTPException(422, error)
+        return account
+    purposes = ["campaign"] if body.purpose == "campaign" else ["inbox", "campaign"]
+    for purpose in purposes:
+        account = default_identity_account(db, business_id, purpose, user.id)
+        if eligible(account):
+            return account
+    for acc in db.query(SendingAccount).filter_by(
+            business_id=business_id, is_active=True).filter(
+            SendingAccount.deleted_at.is_(None)).order_by(
+            SendingAccount.created_at).all():
+        if eligible(acc):
+            return acc
+    return None
+
+def _do_preview(business_id: str, body: PreviewIn, user, db):
+    _require_view(db, business_id, user)
+    subject, body_html, body_text = body.subject, body.body_html, body.body_text
+    if body.template_id:
+        t = _visible_template(db, business_id, body.template_id, user)
+        subject = subject or t.subject
+        body_html = body_html or t.body_html
+        body_text = body_text or t.body_text
+    conv = None
+    if body.conversation_id:
+        conv = db.query(Conversation).filter_by(
+            id=body.conversation_id, business_id=business_id).filter(
+            Conversation.deleted_at.is_(None)).first()
+        if not conv or not can_access_conversation(db, user, conv):
+            raise HTTPException(404, "Conversation not found")
+    cb = None
+    cb_id = body.contact_business_id or (conv.contact_business_id if conv else None)
+    if cb_id:
+        cb = db.query(ContactBusiness).filter_by(
+            id=cb_id, business_id=business_id).filter(
+            ContactBusiness.deleted_at.is_(None)).first()
+        if not cb:
+            raise HTTPException(404, "Contact not found")
+    account = _preview_account(db, business_id, user, body)
+    rendered = render_email(
+        db, business_id=business_id, subject=subject, body_html=body_html,
+        body_text=body_text, cb=cb, user=user, account=account,
+        participant_name=conv.participant_name if conv else None,
+        participant_email=conv.participant_email if conv else None,
+        purpose=body.purpose, include_signature=body.include_signature,
+        include_footer=body.include_footer, seed="preview",
+        unsubscribe_placeholder=True)
+    return {"from_name": rendered["from_name"], "from_email": rendered["from_email"],
+            "subject": rendered["subject"], "html": rendered["html"],
+            "text": rendered["text"], "body_html": rendered["html"],
+            "body_text": rendered["text"], "variables": rendered["variables"],
+            "purpose": body.purpose,
+            "sending_account_id": account.id if account else None,
+            "email_identity_id": account.email_identity_id if account else None,
+            "conversation_id": conv.id if conv else None,
+            "contact_business_id": cb.id if cb else None}
+
+@router.post(B + "/preview")
+def preview_email(business_id: str, body: PreviewIn,
+                  user: User = Depends(current_user), db: Session = Depends(get_db)):
+    """Recipient-accurate preview: variables + signature + business footer
+    exactly once; campaign previews show an unsubscribe placeholder note
+    (the signed link is added at send time, never duplicated)."""
+    return _do_preview(business_id, body, user, db)
 
 @router.post(B + "/templates/preview")
 def preview_template(business_id: str, body: PreviewIn,
-                     m: Membership = Depends(require_permission("email.view")),
-                     db: Session = Depends(get_db)):
-    cb = None
-    if body.contact_business_id:
-        cb = db.query(ContactBusiness).filter_by(id=body.contact_business_id,
-                                                 business_id=business_id).first()
-        if not cb: raise HTTPException(404, "Contact not found")
-    variables = contact_variables(db, cb)
-    return {"subject": render_spintax(render_template_text(body.subject, variables), "preview"),
-            "body_html": sanitize_html(render_spintax(
-                render_template_text(body.body_html, variables, escape_html=True), "preview")),
-            "body_text": render_spintax(render_template_text(body.body_text, variables), "preview"),
-            "variables": variables}
+                     user: User = Depends(current_user), db: Session = Depends(get_db)):
+    # Legacy endpoint, same renderer; legacy keys body_html/body_text kept.
+    return _do_preview(business_id, body, user, db)
+
 
 # ---------------- audience ----------------
 def resolve_audience(db, business_id, audience_type, audience_id,
@@ -507,6 +863,12 @@ def list_campaigns(business_id: str, m: Membership = Depends(require_permission(
     return [campaign_dict(db, c) for c in rows]
 
 def _apply_campaign(c: EmailCampaign, body: CampaignIn, db=None, user_id=None):
+    if db is not None and body.template_id:
+        t = db.query(EmailTemplate).filter_by(
+            id=body.template_id, business_id=c.business_id).filter(
+            EmailTemplate.deleted_at.is_(None)).first()
+        if not t or (t.visibility == "private" and t.created_by_user_id != user_id):
+            raise HTTPException(404, "Template not found")
     c.name, c.sending_account_id, c.template_id = body.name, body.sending_account_id, body.template_id
     if db is not None and not c.sending_account_id and user_id:
         default_acc = default_identity_account(db, c.business_id, "campaign", user_id)

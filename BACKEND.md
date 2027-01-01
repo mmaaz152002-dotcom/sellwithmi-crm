@@ -622,3 +622,83 @@ Management permission api_keys.manage (owner/admin only).
   companies is still 409. Deleted companies do not block recreation.
   Concurrent-create unique-constraint races resolve to the existing row.
   Other fields in a duplicate create are ignored (existing record wins).
+
+## Email templates, footer, signature, preview (2027-01-01, migration 0015)
+
+- Schema: `email_templates.visibility` private|shared (existing rows
+  shared), `purpose` reply|campaign|general (backfilled from category:
+  reply/inbox->reply, cold_outreach/sequence/marketing/newsletter->
+  campaign, else general; category stays a free-form label, purpose is
+  authoritative), `variables` JSON list of {{variable}} names extracted on
+  save. `business_email_footers` unique per business (enabled, body_html/
+  body_text, logo_url, address, links JSON [{label,url}], legal_text).
+  `user_business_signatures` unique per business+user (enabled, body_html/
+  body_text).
+- Templates API `GET/POST /businesses/{id}/email/templates`,
+  `GET/PATCH/DELETE .../templates/{template_id}` (PATCH partial):
+  list/get requires email.view or inbox.view (edit/send also accepted) and
+  returns shared + own private only (filters purpose/visibility/category/q);
+  create requires email.edit or inbox.send/inbox.edit — every inbox/email
+  user can create, default visibility shared (send visibility=private for
+  personal). Private templates of others are invisible and 404 on
+  get/patch/delete for everyone incl. owner/admin/manager. Creator
+  edits/deletes own (only creator changes visibility); owner/admin/manager
+  (settings.edit or email.accounts.manage) edits/deletes shared. Response
+  adds purpose, visibility, variables, created_by_user_id,
+  created_by_name, is_mine, can_edit. HTML allowlist-sanitized on save;
+  blank body_text derived from HTML and vice versa. Campaign template_id
+  must be shared or the campaign user's own (else 404); automations may
+  only use shared templates (private never leaks business-wide).
+- Footer `GET/PUT /businesses/{id}/email/footer` ->
+  {business_id,enabled,body_html,body_text,logo_url,address,links,
+  legal_text,can_edit}: GET email/inbox viewers (defaults enabled=false
+  when unset), PUT settings.edit or email.accounts.manage only.
+  links accepts [{label,url}], {label:url}, JSON, or text lines
+  "Label | https://…"; response always [{label,url}]; link/logo URLs
+  validated (http/https/mailto/tel, logo also site-relative).
+  `GET/PUT .../email/my-signature` {enabled,body_html,body_text} is
+  own-only (PUT needs email.edit or inbox.send/edit; no row = enabled
+  empty defaults, row created on PUT). Template/footer/signature writes
+  are audited (ids/visibility/purpose/enabled only, no body content).
+- Preview `POST /businesses/{id}/email/preview` {subject,body_html,
+  body_text,conversation_id?,contact_business_id?,identity_id?,
+  sending_account_id?,template_id?,purpose:reply|campaign|general,
+  include_signature=true,include_footer=true} -> {from_name,from_email,
+  subject,html,text,body_html,body_text,variables,purpose,
+  sending_account_id,email_identity_id,conversation_id,
+  contact_business_id}. Legacy `POST .../templates/preview` is the same
+  renderer with legacy keys kept. Conversation/contact are business-scoped
+  (conversation mailbox access rechecked, else 404); account/identity
+  eligibility mirrors sending (inbox vs campaign assignment, system
+  identity rejected); with neither given, the default inbox/campaign
+  identity for the user (else first eligible account) is shown as From,
+  or empty from_email when no account exists. Variables: first_name,
+  last_name, full_name, email, company (+ contact_* aliases), city,
+  country, job_title, company_role, lifecycle_stage, custom fields,
+  business_name, sender_name, sender_email; participant name/email fill
+  contact variables when a conversation has no contact record. Values are
+  HTML-escaped, spintax rendered, HTML sanitized, missing html/text side
+  generated.
+- One shared renderer (`email_service.render_email`) for preview and
+  sending, so preview matches what the recipient gets. Order: body ->
+  signature -> business footer -> unsubscribe/tracking footer. Signature
+  precedence: a user-business signature row governs when present
+  (enabled+non-empty used; disabled/empty = no signature, no fallback);
+  with no row, the identity/account signature is used; never both.
+  Campaign/sequence signature user = creator, automation = automation
+  creator, inbox = author. Appends are exactly-once per format via
+  data-crm-signature/data-crm-footer markers (survive sanitization) and
+  exact-text checks, so pasting preview output into a composer/campaign
+  never duplicates signature/footer. Footer assembly: logo, body,
+  address, links, legal text (variables rendered in body/address/legal).
+- Sending: inbox reply/compose renders server-side at compose time and
+  stores the rendered body (include_signature/include_footer opt-outs on
+  reply/compose, default true), so scheduled sends deliver exactly the
+  previewed rendering; variables in subject/body are substituted from the
+  conversation/compose contact. Campaign/sequence/automation delivery
+  renders per recipient, then apply_tracking adds click/open tracking and
+  the signed unsubscribe footer after the business footer exactly once;
+  campaign preview instead shows an unsubscribe placeholder note after
+  the footer, which is stripped and replaced by the real link if pasted
+  into a campaign body. System mail (reset/invites) and account test-send
+  do not get the business footer/signature.
