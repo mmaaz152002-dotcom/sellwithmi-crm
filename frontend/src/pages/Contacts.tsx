@@ -8,6 +8,7 @@ import { ContactDeals } from "./Pipeline";
 import { ContactFinance } from "./Finance";
 import { ContactProjects } from "./Projects";
 import { ContactAiSummary } from "../components/Ai";
+import { CompanyCombobox, MultiCreateSelect } from "../components/ContactPickers";
 
 export type Contact = {
   id: string; contact_id: string; business_id: string; business_name: string; name: string;
@@ -64,20 +65,57 @@ function ContactForm({ businessId, initial, onDone }: { businessId: string; init
   const tags = useQuery({ queryKey: ["tags", businessId], queryFn: () => api.get<Tag[]>(`/api/v1/businesses/${businessId}/tags`) });
   const lists = useQuery({ queryKey: ["lists", businessId], queryFn: () => api.get<CList[]>(`/api/v1/businesses/${businessId}/lists`) });
   const fields = useQuery({ queryKey: ["custom-fields", businessId], queryFn: () => api.get<CustomField[]>(`/api/v1/businesses/${businessId}/custom-fields`) });
+  const [pendingCreates, setPendingCreates] = useState(0);
+  const trackCreate = async <T,>(fn: () => Promise<T>): Promise<T> => {
+    setPendingCreates(n => n + 1);
+    try { return await fn(); } finally { setPendingCreates(n => n - 1); }
+  };
+  // Insert the created/existing record into the query cache immediately so
+  // its chip/name renders before the refetch (counts etc.) completes.
+  const upsertCache = <T extends { id: string; name: string }>(key: string, item: T) =>
+    qc.setQueryData<T[]>([key, businessId], old =>
+      [...(old || []).filter(x => x.id !== item.id), item]
+        .sort((a, b) => a.name.localeCompare(b.name)));
+  const createTag = (name: string) => trackCreate(async () => {
+    const t = await api.post<Tag>(`/api/v1/businesses/${businessId}/tags`, { name });
+    upsertCache("tags", t);
+    qc.invalidateQueries({ queryKey: ["tags", businessId] });
+    return t;
+  });
+  const createList = (name: string) => trackCreate(async () => {
+    const l = await api.post<CList>(`/api/v1/businesses/${businessId}/lists`, { name });
+    upsertCache("lists", l);
+    qc.invalidateQueries({ queryKey: ["lists", businessId] });
+    return l;
+  });
+  const createCompany = (name: string, website: string) => trackCreate(async () => {
+    const c = await api.post<Company>(`/api/v1/businesses/${businessId}/companies`,
+      { name, website: website || undefined });
+    upsertCache("companies", c);
+    qc.invalidateQueries({ queryKey: ["companies", businessId] });
+    return c;
+  });
   const save = useMutation({
     mutationFn: () => {
       const body: Record<string, unknown> = { ...f, lead_score: Number(f.lead_score) || 0, tag_ids: tagIds, list_ids: listIds,
         custom_fields: Object.fromEntries(Object.entries(custom).filter(([, v]) => v !== "")) };
-      if (!body.company_id) delete body.company_id;
+      if (!body.company_id) {
+        // Edit: explicit null clears the company; create: omit entirely.
+        if (initial) body.company_id = null; else delete body.company_id;
+      }
       if (!body.email) delete body.email;
       return initial ? api.patch(`/api/v1/businesses/${businessId}/contacts/${initial.id}`, body)
                      : api.post(`/api/v1/businesses/${businessId}/contacts`, body);
     },
-    onSuccess: () => { qc.invalidateQueries({ queryKey: ["contacts"] }); qc.invalidateQueries({ queryKey: ["contact"] }); onDone(); },
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["contacts"] }); qc.invalidateQueries({ queryKey: ["contact"] });
+      qc.invalidateQueries({ queryKey: ["tags", businessId] });
+      qc.invalidateQueries({ queryKey: ["lists", businessId] });
+      qc.invalidateQueries({ queryKey: ["companies", businessId] });
+      onDone();
+    },
   });
   const set = (k: string) => (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) => setF({ ...f, [k]: e.target.value });
-  const toggle = (list: string[], setList: (v: string[]) => void, id: string) =>
-    setList(list.includes(id) ? list.filter(x => x !== id) : [...list, id]);
   return <form onSubmit={e => { e.preventDefault(); save.mutate(); }} className="space-y-4">
     <ErrorBox error={save.error} />
     <div className="grid sm:grid-cols-2 gap-4">
@@ -89,8 +127,13 @@ function ContactForm({ businessId, initial, onDone }: { businessId: string; init
       <Field label="Job title"><input className="input" value={f.job_title} onChange={set("job_title")} /></Field>
       <Field label="City"><input className="input" value={f.city} onChange={set("city")} /></Field>
       <Field label="Country"><input className="input" value={f.country} onChange={set("country")} /></Field>
-      <Field label="Company"><select className="input" value={f.company_id} onChange={set("company_id")}>
-        <option value="">No company</option>{companies.data?.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}</select></Field>
+      <CompanyCombobox
+        options={(companies.data || []).map(c => ({ id: c.id, name: c.name, sublabel: c.domain }))}
+        selectedId={f.company_id} selectedName={initial?.company_name}
+        onChange={id => setF(prev => ({ ...prev, company_id: id }))}
+        onCreate={createCompany}
+        loading={companies.isLoading} loadError={companies.error}
+        onRetry={() => companies.refetch()} />
       <Field label="Role in company"><input className="input" value={f.company_role} onChange={set("company_role")} placeholder="Decision maker, imam, billing…" /></Field>
       <Field label="Lifecycle stage"><select className="input" value={f.lifecycle_stage} onChange={set("lifecycle_stage")}>
         {LIFECYCLES.map(l => <option key={l} value={l}>{l}</option>)}</select></Field>
@@ -109,17 +152,20 @@ function ContactForm({ businessId, initial, onDone }: { businessId: string; init
               value={custom[cf.key] || ""} onChange={e => setCustom({ ...custom, [cf.key]: e.target.value })} />}
       </Field>)}
     </div>
-    {!!tags.data?.length && <div><div className="text-[13px] font-medium mb-1.5">Tags</div>
-      <div className="flex flex-wrap gap-2">{tags.data.map(t =>
-        <button type="button" key={t.id} onClick={() => toggle(tagIds, setTagIds, t.id)}
-          className={`px-3 py-1 rounded-full text-xs font-semibold border ${tagIds.includes(t.id) ? "bg-[#00B14F] text-white border-[#00B14F]" : "bg-white"}`}>{t.name}</button>)}</div></div>}
-    {!!lists.data?.length && <div><div className="text-[13px] font-medium mb-1.5">Lists</div>
-      <div className="flex flex-wrap gap-2">{lists.data.map(l =>
-        <button type="button" key={l.id} onClick={() => toggle(listIds, setListIds, l.id)}
-          className={`px-3 py-1 rounded-full text-xs font-semibold border ${listIds.includes(l.id) ? "bg-[#2E2E2E] text-white" : "bg-white"}`}>{l.name}</button>)}</div></div>}
+    <div className="grid sm:grid-cols-2 gap-4">
+      <MultiCreateSelect label="Tags" singular="tag" chipVariant="green" maxLength={120}
+        options={tags.data || []} selectedIds={tagIds} fallbackOptions={initial?.tags || []}
+        onChange={setTagIds} onCreate={createTag}
+        loading={tags.isLoading} loadError={tags.error} onRetry={() => tags.refetch()} />
+      <MultiCreateSelect label="Lists" singular="list" chipVariant="charcoal" maxLength={160}
+        options={lists.data || []} selectedIds={listIds} fallbackOptions={initial?.lists || []}
+        onChange={setListIds} onCreate={createList}
+        loading={lists.isLoading} loadError={lists.error} onRetry={() => lists.refetch()} />
+    </div>
     <div className="flex justify-end gap-2 pt-2">
       <button type="button" className="btn-ghost" onClick={onDone}>Cancel</button>
-      <button className="btn-primary" disabled={save.isPending}>{save.isPending ? "Saving…" : initial ? "Save changes" : "Create contact"}</button>
+      <button className="btn-primary" disabled={save.isPending || pendingCreates > 0}>
+        {save.isPending ? "Saving…" : pendingCreates > 0 ? "Creating…" : initial ? "Save changes" : "Create contact"}</button>
     </div>
   </form>;
 }
@@ -384,7 +430,7 @@ export default function Contacts() {
       {isAll && <div className="mb-4"><Field label="Business">
         <select className="input" value={effectiveBiz} onChange={e => setCreateBiz(e.target.value)}>
           {me?.memberships.map(m => <option key={m.business_id} value={m.business_id}>{m.business_name}</option>)}</select></Field></div>}
-      {effectiveBiz && <ContactForm businessId={effectiveBiz} onDone={() => setShowCreate(false)} />}
+      {effectiveBiz && <ContactForm key={effectiveBiz} businessId={effectiveBiz} onDone={() => setShowCreate(false)} />}
     </Modal>}
     {showImport && !isAll && <Modal title="Import contacts from CSV" onClose={() => setShowImport(false)}>
       <ImportModal businessId={businessId} onDone={() => setShowImport(false)} /></Modal>}

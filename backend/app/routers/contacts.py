@@ -3,9 +3,10 @@ from collections import defaultdict
 from datetime import datetime, timezone
 from typing import Any
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
-from fastapi.responses import PlainTextResponse
-from pydantic import BaseModel, EmailStr, Field
+from fastapi.responses import JSONResponse, PlainTextResponse
+from pydantic import BaseModel, EmailStr, Field, field_validator
 from sqlalchemy import func, or_
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from ..audit import audit
 from ..db import get_db
@@ -94,6 +95,11 @@ class ContactPatch(BaseModel):
 
 class CompanyIn(BaseModel):
     name: str = Field(min_length=1, max_length=240)
+    @field_validator("name", mode="before")
+    @classmethod
+    def _strip_name(cls, v):
+        return v.strip() if isinstance(v, str) else v
+
     domain: str | None = Field(default=None, max_length=240)
     industry: str | None = Field(default=None, max_length=160)
     size: str | None = Field(default=None, max_length=60)
@@ -111,9 +117,19 @@ class CompanyIn(BaseModel):
 
 class TagIn(BaseModel):
     name: str = Field(min_length=1, max_length=120)
+    @field_validator("name", mode="before")
+    @classmethod
+    def _strip_name(cls, v):
+        return v.strip() if isinstance(v, str) else v
+
     color: str = Field(default="#00B14F", pattern=r"^#[0-9A-Fa-f]{6}$")
 class ListIn(BaseModel):
     name: str = Field(min_length=1, max_length=160)
+    @field_validator("name", mode="before")
+    @classmethod
+    def _strip_name(cls, v):
+        return v.strip() if isinstance(v, str) else v
+
     description: str | None = Field(default=None, max_length=500)
 class CustomFieldIn(BaseModel):
     key: str = Field(min_length=1, max_length=80, pattern=r"^[a-z][a-z0-9_]*$")
@@ -552,19 +568,58 @@ def list_companies(business_id: str, search: str | None = None,
     if search: q = q.filter(func.lower(Company.name).like(f"%{search.lower()}%"))
     return [serialize_company(db, c) for c in q.order_by(Company.name).all()]
 
+def normalize_domain(value: str | None) -> str | None:
+    """Canonical company domain: lowercase host only, no scheme/www/path."""
+    if not value:
+        return None
+    d = re.sub(r"^https?://", "", value.strip().lower()).split("/")[0].strip().strip(".")
+    if d.startswith("www."):
+        d = d[4:]
+    return d or None
+
+def find_company_duplicate(db, business_id, name, domain):
+    """Existing (non-deleted) company in this business matching name
+    case-insensitively and/or domain. Raises 409 if name and domain match
+    two different companies, so the caller can resolve the conflict."""
+    by_name = (db.query(Company).filter_by(business_id=business_id)
+               .filter(func.lower(Company.name) == name.lower(),
+                       Company.deleted_at.is_(None)).first())
+    by_domain = None
+    if domain:
+        by_domain = (db.query(Company).filter_by(business_id=business_id, domain=domain)
+                     .filter(Company.deleted_at.is_(None)).first())
+    if by_name and by_domain and by_name.id != by_domain.id:
+        raise HTTPException(409, "Company name and domain match different existing companies in this business")
+    return by_name or by_domain
+
 @router.post("/api/v1/businesses/{business_id}/companies", status_code=201)
 def create_company(business_id: str, body: CompanyIn,
                    m: Membership = Depends(require_permission("contacts.edit")), db: Session = Depends(get_db)):
+    """Create a company, or return the existing one (200) when the name
+    (case-insensitive) or domain already exists in this business. This makes
+    inline create from the contact form idempotent instead of conflicting."""
     check_owner(db, business_id, body.owner_user_id)
     data = body.model_dump()
-    if data.get("domain"):
-        data["domain"] = data["domain"].lower().replace("https://","").replace("http://","").strip("/")
-        if db.query(Company).filter_by(business_id=business_id, domain=data["domain"]).filter(Company.deleted_at.is_(None)).first():
-            raise HTTPException(409, "Company with this domain already exists in this business")
+    if data.get("website"):
+        data["website"] = data["website"].strip() or None
+    data["domain"] = normalize_domain(data.get("domain"))
+    if not data["domain"] and data.get("website") and "." in data["website"]:
+        data["domain"] = normalize_domain(data["website"])
+    existing = find_company_duplicate(db, business_id, data["name"], data["domain"])
+    if existing:
+        return JSONResponse(serialize_company(db, existing), status_code=200)
     comp = Company(business_id=business_id, **data); db.add(comp); db.flush()
     event(db, business_id, None, m.user_id, "company_created", f"Company created: {comp.name}", company_id=comp.id)
     audit(db, business_id=business_id, actor_id=m.user_id, action="company.create", entity_type="company", entity_id=comp.id)
-    db.commit(); db.refresh(comp)
+    try:
+        db.commit()
+    except IntegrityError:  # concurrent create won the domain unique constraint
+        db.rollback()
+        existing = find_company_duplicate(db, business_id, data["name"], data["domain"])
+        if existing:
+            return JSONResponse(serialize_company(db, existing), status_code=200)
+        raise HTTPException(409, "Company already exists in this business")
+    db.refresh(comp)
     return serialize_company(db, comp)
 
 @router.get("/api/v1/businesses/{business_id}/companies/{company_id}")
@@ -595,17 +650,41 @@ def delete_company(business_id: str, company_id: str,
     comp.deleted_at = now(); db.commit(); return {"ok": True}
 
 # ---------- tags / lists / custom fields ----------
+def serialize_tag(db, t):
+    return {"id": t.id, "name": t.name, "color": t.color,
+            "contact_count": db.query(func.count(ContactTag.id)).filter_by(tag_id=t.id).scalar()}
+
+def serialize_list(db, l):
+    return {"id": l.id, "name": l.name, "description": l.description,
+            "contact_count": db.query(func.count(ContactListMember.id)).filter_by(list_id=l.id).scalar()}
+
+def find_by_name_ci(db, model, business_id, name):
+    return (db.query(model).filter_by(business_id=business_id)
+            .filter(func.lower(model.name) == name.lower()).first())
+
 @router.get("/api/v1/businesses/{business_id}/tags")
 def list_tags(business_id: str, m: Membership = Depends(require_permission("contacts.view")), db: Session = Depends(get_db)):
     rows = db.query(Tag).filter_by(business_id=business_id).order_by(Tag.name).all()
-    return [{"id": t.id, "name": t.name, "color": t.color,
-             "contact_count": db.query(func.count(ContactTag.id)).filter_by(tag_id=t.id).scalar()} for t in rows]
+    return [serialize_tag(db, t) for t in rows]
 
 @router.post("/api/v1/businesses/{business_id}/tags", status_code=201)
 def create_tag(business_id: str, body: TagIn, m: Membership = Depends(require_permission("contacts.edit")), db: Session = Depends(get_db)):
-    if db.query(Tag).filter_by(business_id=business_id, name=body.name).first(): raise HTTPException(409, "Tag already exists")
-    t = Tag(business_id=business_id, **body.model_dump()); db.add(t); db.commit(); db.refresh(t)
-    return {"id": t.id, "name": t.name, "color": t.color, "contact_count": 0}
+    """Create a tag, or return the existing one (200) on a case-insensitive
+    name duplicate within this business (inline-create friendly)."""
+    existing = find_by_name_ci(db, Tag, business_id, body.name)
+    if existing:
+        return JSONResponse(serialize_tag(db, existing), status_code=200)
+    t = Tag(business_id=business_id, **body.model_dump()); db.add(t)
+    try:
+        db.commit()
+    except IntegrityError:  # concurrent create won the unique constraint
+        db.rollback()
+        existing = find_by_name_ci(db, Tag, business_id, body.name)
+        if existing:
+            return JSONResponse(serialize_tag(db, existing), status_code=200)
+        raise HTTPException(409, "Tag already exists")
+    db.refresh(t)
+    return serialize_tag(db, t)
 
 @router.delete("/api/v1/businesses/{business_id}/tags/{tag_id}")
 def delete_tag(business_id: str, tag_id: str, m: Membership = Depends(require_permission("contacts.edit")), db: Session = Depends(get_db)):
@@ -616,14 +695,26 @@ def delete_tag(business_id: str, tag_id: str, m: Membership = Depends(require_pe
 @router.get("/api/v1/businesses/{business_id}/lists")
 def list_lists(business_id: str, m: Membership = Depends(require_permission("contacts.view")), db: Session = Depends(get_db)):
     rows = db.query(ContactList).filter_by(business_id=business_id).order_by(ContactList.name).all()
-    return [{"id": l.id, "name": l.name, "description": l.description,
-             "contact_count": db.query(func.count(ContactListMember.id)).filter_by(list_id=l.id).scalar()} for l in rows]
+    return [serialize_list(db, l) for l in rows]
 
 @router.post("/api/v1/businesses/{business_id}/lists", status_code=201)
 def create_list(business_id: str, body: ListIn, m: Membership = Depends(require_permission("contacts.edit")), db: Session = Depends(get_db)):
-    if db.query(ContactList).filter_by(business_id=business_id, name=body.name).first(): raise HTTPException(409, "List already exists")
-    l = ContactList(business_id=business_id, **body.model_dump()); db.add(l); db.commit(); db.refresh(l)
-    return {"id": l.id, "name": l.name, "description": l.description, "contact_count": 0}
+    """Create a list, or return the existing one (200) on a case-insensitive
+    name duplicate within this business (inline-create friendly)."""
+    existing = find_by_name_ci(db, ContactList, business_id, body.name)
+    if existing:
+        return JSONResponse(serialize_list(db, existing), status_code=200)
+    l = ContactList(business_id=business_id, **body.model_dump()); db.add(l)
+    try:
+        db.commit()
+    except IntegrityError:  # concurrent create won the unique constraint
+        db.rollback()
+        existing = find_by_name_ci(db, ContactList, business_id, body.name)
+        if existing:
+            return JSONResponse(serialize_list(db, existing), status_code=200)
+        raise HTTPException(409, "List already exists")
+    db.refresh(l)
+    return serialize_list(db, l)
 
 @router.delete("/api/v1/businesses/{business_id}/lists/{list_id}")
 def delete_list(business_id: str, list_id: str, m: Membership = Depends(require_permission("contacts.edit")), db: Session = Depends(get_db)):

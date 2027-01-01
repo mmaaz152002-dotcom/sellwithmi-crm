@@ -119,6 +119,18 @@ Contact/Company → Deal (sales Kanban, product line items with prices)
 
 ## Current status
 
+- Contacts inline create (2027-01-01): New/Edit contact form can create
+  tags, lists and companies inline without leaving the modal
+  (components/ContactPickers.tsx: searchable comboboxes, chips,
+  Enter/click Create '<name>' creates + selects, company quick-create
+  with optional website/domain, role-in-company unchanged, sections
+  shown even when empty, errors inline, cache upsert + invalidate).
+  Backend create tag/list/company is now idempotent: case-insensitive
+  duplicate name (companies also normalized domain/website) within the
+  business returns the existing record with 200 instead of 409/duplicate;
+  name-vs-domain matching different companies still 409; names trimmed,
+  blank 422; contacts.edit + business scoping unchanged. Tests: backend
+  125 passed (124 + 1 dedupe/isolation/viewer), frontend build passed.
 - Email connections (backend, 2027-01-01): global Connection -> Identity ->
   Assignments (migration 0014, legacy SendingAccount/Mailbox backfilled
   idempotently, encrypted passwords copied as-is). Owner/admin-only

@@ -583,3 +583,16 @@ Management permission api_keys.manage (owner/admin only).
   rows and sends remain.
 - Inbound webhook routing by To: when no mailbox_id is given, the inbox
   identity matching a To address routes to its business/mailbox.
+
+## Contacts inline-create dedupe (2027-01-01)
+
+- `POST /businesses/{id}/tags|lists|companies` (contacts.edit,
+  business-scoped) is idempotent for inline create: names are trimmed
+  (blank = 422) and a case-insensitive duplicate name within the business
+  returns the existing record with 200 instead of 409/a duplicate row.
+  Companies also dedupe on normalized domain (lowercase host, scheme/
+  www/path stripped; derived from website when domain is absent and the
+  website contains a dot); name and domain matching two different
+  companies is still 409. Deleted companies do not block recreation.
+  Concurrent-create unique-constraint races resolve to the existing row.
+  Other fields in a duplicate create are ignored (existing record wins).

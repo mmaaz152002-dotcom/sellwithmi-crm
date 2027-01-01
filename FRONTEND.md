@@ -349,3 +349,18 @@ state until hidden; never persisted in frontend storage.
   inbox compose/reply pickers list inbox-assigned identities; sending
   account and mailbox credential forms are removed in favour of
   Settings -> Email / SMTP.
+
+## Contacts inline create (2027-01-01)
+
+- New/Edit contact form: company, tags and lists are searchable comboboxes
+  (`components/ContactPickers.tsx`), always shown even when empty. Typing
+  filters existing records; Enter or clicking Create '<name>' creates the
+  tag/list/company inline and selects it immediately (chips removable);
+  an exact case-insensitive match reuses/selects the existing record
+  instead of duplicating. Company quick-create takes name + optional
+  website/domain in an in-flow panel (never modal-in-modal); panels render
+  in-flow so modal scroll never clips them. Enter inside a picker never
+  submits the contact form; arrow keys + Escape work; create errors show
+  inline and preserve all form input; Save is disabled while an inline
+  create is in flight; created records are upserted into the TanStack
+  Query cache and the tags/lists/companies queries invalidated.

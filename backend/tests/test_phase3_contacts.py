@@ -155,3 +155,50 @@ def test_permissions_viewer_cannot_edit_contacts():
     assert c2.post(f"/api/v1/businesses/{KH}/contacts", json={"email": "x@y.example"}, headers=H).status_code == 403
     assert c2.get(f"/api/v1/businesses/{SW}/contacts").status_code == 404
     assert c2.delete(f"/api/v1/businesses/{KH}/contacts/whatever", headers=H).status_code == 403
+
+def test_inline_create_dedupe_tags_lists_companies():
+    # Tags: case-insensitive + whitespace duplicate returns existing (200), no new row.
+    r1 = client.post(f"/api/v1/businesses/{KH}/tags", json={"name": "InlineTag"}, headers=H)
+    assert r1.status_code == 201, r1.text
+    r2 = client.post(f"/api/v1/businesses/{KH}/tags", json={"name": "  inlinetag "}, headers=H)
+    assert r2.status_code == 200 and r2.json()["id"] == r1.json()["id"], r2.text
+    names = [t["name"].lower() for t in client.get(f"/api/v1/businesses/{KH}/tags").json()]
+    assert names.count("inlinetag") == 1
+    # Lists: same contract.
+    l1 = client.post(f"/api/v1/businesses/{KH}/lists", json={"name": "Inline List"}, headers=H)
+    assert l1.status_code == 201, l1.text
+    l2 = client.post(f"/api/v1/businesses/{KH}/lists", json={"name": "inline list"}, headers=H)
+    assert l2.status_code == 200 and l2.json()["id"] == l1.json()["id"], l2.text
+    # Companies: duplicate by case-insensitive name, and by normalized domain.
+    c1 = client.post(f"/api/v1/businesses/{KH}/companies",
+                     json={"name": "Inline Co", "website": "https://www.inline-co.example/about"}, headers=H)
+    assert c1.status_code == 201 and c1.json()["domain"] == "inline-co.example", c1.text
+    c2 = client.post(f"/api/v1/businesses/{KH}/companies", json={"name": " inline co "}, headers=H)
+    assert c2.status_code == 200 and c2.json()["id"] == c1.json()["id"], c2.text
+    c3 = client.post(f"/api/v1/businesses/{KH}/companies",
+                     json={"name": "Other Name", "domain": "INLINE-CO.example/"}, headers=H)
+    assert c3.status_code == 200 and c3.json()["id"] == c1.json()["id"], c3.text
+    # Name matching one company + domain matching another is a real conflict.
+    other = client.post(f"/api/v1/businesses/{KH}/companies",
+                        json={"name": "Second Co", "domain": "second-co.example"}, headers=H)
+    assert other.status_code == 201, other.text
+    conflict = client.post(f"/api/v1/businesses/{KH}/companies",
+                           json={"name": "Inline Co", "domain": "second-co.example"}, headers=H)
+    assert conflict.status_code == 409, conflict.text
+    # Same names in another business are separate records (isolation).
+    sw_tag = client.post(f"/api/v1/businesses/{SW}/tags", json={"name": "inlinetag"}, headers=H)
+    assert sw_tag.status_code == 201 and sw_tag.json()["id"] != r1.json()["id"]
+    sw_co = client.post(f"/api/v1/businesses/{SW}/companies", json={"name": "Inline Co"}, headers=H)
+    assert sw_co.status_code == 201 and sw_co.json()["id"] != c1.json()["id"]
+    # Blank names rejected after trimming.
+    assert client.post(f"/api/v1/businesses/{KH}/tags", json={"name": "   "}, headers=H).status_code == 422
+    assert client.post(f"/api/v1/businesses/{KH}/lists", json={"name": "  "}, headers=H).status_code == 422
+    assert client.post(f"/api/v1/businesses/{KH}/companies", json={"name": " "}, headers=H).status_code == 422
+    # Viewer (contacts.view only, from previous test) cannot inline-create.
+    viewer = TestClient(app)
+    assert viewer.post("/api/v1/auth/login",
+                       json={"email": "p3viewer@test.hu", "password": "Password123!"}).status_code == 200
+    assert viewer.post(f"/api/v1/businesses/{KH}/tags", json={"name": "ViewerTag"}, headers=H).status_code == 403
+    assert viewer.post(f"/api/v1/businesses/{KH}/lists", json={"name": "Viewer List"}, headers=H).status_code == 403
+    assert viewer.post(f"/api/v1/businesses/{KH}/companies", json={"name": "Viewer Co"}, headers=H).status_code == 403
+    assert viewer.post(f"/api/v1/businesses/{SW}/tags", json={"name": "ViewerTag"}, headers=H).status_code == 404
