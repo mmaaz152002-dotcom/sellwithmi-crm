@@ -36,6 +36,10 @@ class Settings(BaseSettings):
     ai_model_summary: str = "openai/gpt-4o-mini"
     ai_model_personalize: str = "openai/gpt-4o-mini"
     ai_model_copilot: str = "openai/gpt-4o-mini"
+    ai_model_briefing: str = "openai/gpt-4o-mini"
+    ai_model_lost_reasons: str = "openai/gpt-4o-mini"
+    ai_model_automation: str = "openai/gpt-4o-mini"
+    ai_model_campaign_copy: str = "openai/gpt-4o-mini"
     ai_timeout_seconds: float = 30.0
     ai_max_retries: int = 2
     ai_rate_limit_per_minute: int = 30

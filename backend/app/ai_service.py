@@ -21,18 +21,66 @@ from sqlalchemy.orm import Session
 
 from .config import get_settings
 from .system_log_service import log_system_event, log_warning
-from .models import (AiBusinessSettings, AiCache, AiUsageLog, Business,
-                     ContactBusiness, Conversation, Deal, InboxMessage,
-                     TimelineEvent)
+from .models import (AiBusinessSettings, AiCache, AiGlobalSettings,
+                     AiUsageLog, Business, ContactBusiness, Conversation,
+                     Deal, InboxMessage, TimelineEvent)
 
 PROMPT_VERSION = "v1"
-TASKS = ("classify", "reply", "summary", "personalize", "copilot")
+TASKS = ("classify", "reply", "summary", "personalize", "copilot",
+         "briefing", "lost_reasons", "automation", "campaign_copy")
+TASK_CONFIG_FIELDS = ("model", "fallback_model", "temperature",
+                      "max_tokens", "enabled")
+TASK_INFO = {
+    "classify": ("Classify replies", "Intent/objection classification of inbox replies"),
+    "reply": ("Draft replies", "Suggested inbox reply drafts"),
+    "summary": ("Summarize", "Thread, contact and deal summaries"),
+    "personalize": ("Personalize email", "Per-contact email personalization"),
+    "copilot": ("Copilot / chatbot", "In-CRM chatbot and copilot chat (tool-calling)"),
+    "briefing": ("Dashboard briefing", "Daily AI briefing on the dashboard"),
+    "lost_reasons": ("Lost-reason analysis", "Themes across lost-deal exit reasons"),
+    "automation": ("Automation AI step", "AI actions inside automations"),
+    "campaign_copy": ("Campaign copy", "Subject/body/preheader generation for campaigns"),
+}
+
+
+def task_catalog() -> list:
+    cfg = get_settings()
+    env = {"classify": cfg.ai_model_classify, "reply": cfg.ai_model_reply,
+           "summary": cfg.ai_model_summary,
+           "personalize": cfg.ai_model_personalize,
+           "copilot": cfg.ai_model_copilot,
+           "briefing": cfg.ai_model_briefing,
+           "lost_reasons": cfg.ai_model_lost_reasons,
+           "automation": cfg.ai_model_automation,
+           "campaign_copy": cfg.ai_model_campaign_copy}
+    return [{"id": t, "label": TASK_INFO[t][0],
+             "description": TASK_INFO[t][1], "env_default": env[t]}
+            for t in TASKS]
+DEFAULT_TEMPERATURE = 0.2
+DEFAULT_BUDGET_ALERT_PERCENT = 80
 _TRANSPORT = None  # callable(payload, headers, timeout) -> dict (tests inject)
+_GET_TRANSPORT = None  # callable(path, headers, timeout) -> dict (catalog/key)
+_CATALOG_CACHE = {"expires_at": 0.0, "models": None}
+CATALOG_CACHE_SECONDS = 3600
 
 
 def set_transport(fn):
     global _TRANSPORT
     _TRANSPORT = fn
+
+
+def set_catalog_transport(fn):
+    """Inject the GET transport used for /models and /auth/key (tests)."""
+    global _GET_TRANSPORT
+    _GET_TRANSPORT = fn
+    clear_catalog_cache()
+
+
+set_get_transport = set_catalog_transport
+
+
+def clear_catalog_cache():
+    _CATALOG_CACHE.update(expires_at=0.0, models=None)
 
 
 class AiError(Exception):
@@ -71,18 +119,164 @@ def get_ai_settings(db: Session, business_id: str) -> AiBusinessSettings:
     return row
 
 
-def model_for(db, business_id, task) -> str:
-    cfg = get_settings()
-    default = {"classify": cfg.ai_model_classify, "reply": cfg.ai_model_reply,
-               "summary": cfg.ai_model_summary,
-               "personalize": cfg.ai_model_personalize,
-               "copilot": cfg.ai_model_copilot}[task]
+def get_global_settings(db: Session) -> AiGlobalSettings:
+    row = db.query(AiGlobalSettings).filter_by(singleton_key="global").first()
+    if not row:
+        row = AiGlobalSettings(singleton_key="global")
+        db.add(row); db.flush()
+    return row
+
+
+def _loads_dict(raw) -> dict:
     try:
-        overrides = json.loads(get_ai_settings(db, business_id).model_overrides or "{}")
+        data = json.loads(raw or "{}")
     except (ValueError, TypeError):
-        overrides = {}
-    model = overrides.get(task)
-    return model if isinstance(model, str) and model.strip() else default
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def clean_task_configs(raw) -> dict:
+    """Validate/normalize a task_configs mapping; raises ValueError on bad
+    input. Unknown tasks/fields are dropped; empty model strings dropped."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError("task_configs must be an object")
+    cleaned = {}
+    for task, cfg in raw.items():
+        if task not in TASKS:
+            raise ValueError(f"Unknown AI task: {task}")
+        if cfg is None:
+            continue
+        if not isinstance(cfg, dict):
+            raise ValueError(f"task_configs.{task} must be an object")
+        out = {}
+        for field in ("model", "fallback_model"):
+            value = cfg.get(field)
+            if value is not None:
+                if not isinstance(value, str) or len(value.strip()) > 160:
+                    raise ValueError(f"task_configs.{task}.{field} is invalid")
+                if value.strip():
+                    out[field] = value.strip()
+        if cfg.get("temperature") is not None:
+            try:
+                temp = float(cfg["temperature"])
+            except (TypeError, ValueError):
+                raise ValueError(f"task_configs.{task}.temperature is invalid")
+            if not 0 <= temp <= 2:
+                raise ValueError(
+                    f"task_configs.{task}.temperature must be 0-2")
+            out["temperature"] = temp
+        if cfg.get("max_tokens") is not None:
+            value = cfg["max_tokens"]
+            if isinstance(value, bool) or not isinstance(value, int) \
+                    or not 1 <= value <= 200000:
+                raise ValueError(
+                    f"task_configs.{task}.max_tokens must be 1-200000")
+            out["max_tokens"] = value
+        if cfg.get("enabled") is not None:
+            if not isinstance(cfg["enabled"], bool):
+                raise ValueError(f"task_configs.{task}.enabled must be boolean")
+            out["enabled"] = cfg["enabled"]
+        if out:
+            cleaned[task] = out
+    return cleaned
+
+
+def parsed_task_configs(row) -> dict:
+    try:
+        return clean_task_configs(_loads_dict(getattr(row, "task_configs", None)))
+    except ValueError:
+        return {}
+
+
+def env_model_for(task) -> str:
+    cfg = get_settings()
+    return {"classify": cfg.ai_model_classify, "reply": cfg.ai_model_reply,
+            "summary": cfg.ai_model_summary,
+            "personalize": cfg.ai_model_personalize,
+            "copilot": cfg.ai_model_copilot,
+            "briefing": cfg.ai_model_briefing,
+            "lost_reasons": cfg.ai_model_lost_reasons,
+            "automation": cfg.ai_model_automation,
+            "campaign_copy": cfg.ai_model_campaign_copy}[task]
+
+
+def resolve_task_config(db, business_id, task) -> dict:
+    """Effective config for a task. Model precedence: business task config >
+    global task config > business model_overrides (legacy) > global
+    default_model > env default. Other fields merge business > global >
+    built-in default, so e.g. a business temperature combines with a
+    global model. business_id=None resolves the global-only view."""
+    if task not in TASKS:
+        raise ValueError(f"Unknown AI task: {task}")
+    global_row = get_global_settings(db)
+    global_cfg = parsed_task_configs(global_row).get(task, {})
+    business_cfg, overrides = {}, {}
+    if business_id:
+        row = get_ai_settings(db, business_id)
+        business_cfg = parsed_task_configs(row).get(task, {})
+        overrides = _loads_dict(row.model_overrides)
+    model, source = None, None
+    legacy = overrides.get(task)
+    for candidate, src in (
+            (business_cfg.get("model"), "business_task_config"),
+            (global_cfg.get("model"), "global_task_config"),
+            (legacy.strip() if isinstance(legacy, str) else None,
+             "business_model_override"),
+            ((global_row.default_model or "").strip() or None,
+             "global_default_model")):
+        if candidate:
+            model, source = candidate, src
+            break
+    if not model:
+        model, source = env_model_for(task), "env_default"
+
+    def pick(field, default=None):
+        if business_cfg.get(field) is not None:
+            return business_cfg[field]
+        if global_cfg.get(field) is not None:
+            return global_cfg[field]
+        return default
+
+    return {"task": task, "model": model, "model_source": source,
+            "fallback_model": pick("fallback_model"),
+            "temperature": pick("temperature", DEFAULT_TEMPERATURE),
+            "max_tokens": pick("max_tokens"),
+            "enabled": pick("enabled", True)}
+
+
+def effective_task_configs(db, business_id) -> dict:
+    return {task: resolve_task_config(db, business_id, task)
+            for task in TASKS}
+
+
+def model_for(db, business_id, task) -> str:
+    return resolve_task_config(db, business_id, task)["model"]
+
+
+def effective_budget_alert_percent(db, business_id) -> int:
+    if business_id:
+        value = get_ai_settings(db, business_id).budget_alert_percent
+        if value is not None:
+            return value
+    value = get_global_settings(db).budget_alert_percent
+    return DEFAULT_BUDGET_ALERT_PERCENT if value is None else value
+
+
+def budget_status(db, business_id) -> dict:
+    """Month usage vs cap as a percent + whether the alert threshold hit."""
+    row = get_ai_settings(db, business_id)
+    usage = month_usage_microusd(db, business_id)
+    budget = row.monthly_budget_microusd or 0
+    percent = round(usage * 100.0 / budget, 2) if budget > 0 else \
+        (100.0 if usage > 0 else 0.0)
+    alert_percent = effective_budget_alert_percent(db, business_id)
+    return {"month_usage_microusd": usage,
+            "monthly_budget_microusd": budget,
+            "budget_usage_percent": percent,
+            "budget_alert_percent": alert_percent,
+            "budget_alert": percent >= alert_percent}
 
 
 def month_usage_microusd(db, business_id) -> int:
@@ -117,6 +311,20 @@ def _default_transport(payload, headers, timeout):
                            json=payload, headers=headers)
         resp.raise_for_status()
         return resp.json()
+
+
+def _default_get_transport(path, headers, timeout):
+    cfg = get_settings()
+    with httpx.Client(timeout=timeout) as client:
+        resp = client.get(f"{cfg.openrouter_base_url.rstrip('/')}{path}",
+                          headers=headers)
+        resp.raise_for_status()
+        return resp.json()
+
+
+def _auth_headers():
+    return {"Authorization": f"Bearer {get_settings().openrouter_api_key}",
+            "Content-Type": "application/json", "X-Title": "Agency CRM"}
 
 
 def _log(db, business_id, user_id, task, model, usage, status, latency_ms,
@@ -161,21 +369,27 @@ def _extract_json(content: str):
         raise
 
 
-def call_ai(db, business_id, user_id, task, user_prompt, schema: type[BaseModel]):
-    """Structured call with retry/backoff + one repair retry. Returns schema."""
-    _check_limits(db, business_id, user_id)
+class _CallFailure(Exception):
+    """One model exhausted transport retries / repair retry."""
+    def __init__(self, kind, error):
+        super().__init__(kind)
+        self.kind, self.error = kind, error
+
+
+def _call_model(db, business_id, user_id, task, model, config, messages,
+                schema, meta):
+    """Initial call + one repair retry on a single model. Raises
+    _CallFailure('transport'|'invalid_output') when exhausted."""
     cfg = get_settings()
-    model = model_for(db, business_id, task)
-    messages = [{"role": "system", "content": SYSTEM_GUARD},
-                {"role": "user", "content": user_prompt}]
     transport = _TRANSPORT or _default_transport
-    headers = {"Authorization": f"Bearer {cfg.openrouter_api_key}",
-               "Content-Type": "application/json",
-               "X-Title": "Agency CRM"}
-    last_error = None
+    headers = _auth_headers()
+    msgs = list(messages)
     for attempt in range(2):  # initial + one repair retry
-        payload = {"model": model, "messages": messages, "temperature": 0.2,
+        payload = {"model": model, "messages": msgs,
+                   "temperature": config["temperature"],
                    "response_format": {"type": "json_object"}}
+        if config.get("max_tokens"):
+            payload["max_tokens"] = config["max_tokens"]
         started = time.monotonic()
         response, transport_error = None, None
         for retry in range(cfg.ai_max_retries + 1):
@@ -188,29 +402,24 @@ def call_ai(db, business_id, user_id, task, user_prompt, schema: type[BaseModel]
                 if retry < cfg.ai_max_retries:
                     time.sleep(min(0.5 * (2 ** retry), 2.0))
         latency = int((time.monotonic() - started) * 1000)
+        meta["latency_ms"] += latency
         if transport_error is not None:
-            _log(db, business_id, user_id, task, model, {}, "error", latency,
-                 type(transport_error).__name__)
-            log_system_event(db, level="error", source="ai",
-                             message=f"AI provider request failed "
-                                     f"(task={task}, model={model}): "
-                                     f"{transport_error}",
-                             exc=transport_error, business_id=business_id,
-                             user_id=user_id,
-                             context={"task": task, "model": model,
-                                      "latency_ms": latency})
-            raise AiError("AI provider request failed")
+            meta["cost_microusd"] += _log(
+                db, business_id, user_id, task, model, {}, "error", latency,
+                type(transport_error).__name__)
+            raise _CallFailure("transport", transport_error)
         usage = response.get("usage") if isinstance(response, dict) else {}
         try:
             content = response["choices"][0]["message"]["content"]
             data = _extract_json(content)
             result = schema.model_validate(data)
-        except (KeyError, IndexError, TypeError, ValueError, ValidationError) as exc:
-            last_error = exc
-            _log(db, business_id, user_id, task, model, usage,
-                 "invalid_output", latency, type(exc).__name__)
+        except (KeyError, IndexError, TypeError, ValueError,
+                ValidationError) as exc:
+            meta["cost_microusd"] += _log(
+                db, business_id, user_id, task, model, usage,
+                "invalid_output", latency, type(exc).__name__)
             if attempt == 0:
-                messages = messages + [
+                msgs = msgs + [
                     {"role": "assistant", "content": str(
                         (response.get("choices") or [{}])[0]
                         .get("message", {}).get("content", ""))[:2000]},
@@ -219,15 +428,9 @@ def call_ai(db, business_id, user_id, task, user_prompt, schema: type[BaseModel]
                      f"Reply with ONLY a JSON object matching: "
                      f"{json.dumps(schema.model_json_schema())[:3000]}"}]
                 continue
-            log_system_event(db, level="error", source="ai",
-                             message=f"AI returned invalid structured output "
-                                     f"(task={task}, model={model})",
-                             exc=exc, business_id=business_id,
-                             user_id=user_id,
-                             context={"task": task, "model": model,
-                                      "latency_ms": latency})
-            raise AiError("AI returned invalid structured output")
-        _log(db, business_id, user_id, task, model, usage, "ok", latency)
+            raise _CallFailure("invalid_output", exc)
+        meta["cost_microusd"] += _log(db, business_id, user_id, task, model,
+                                      usage, "ok", latency)
         if latency >= 10000:  # slow external call worth an admin warning
             log_warning(db, source="ai",
                         message=f"Slow AI call task={task} model={model} "
@@ -236,7 +439,146 @@ def call_ai(db, business_id, user_id, task, user_prompt, schema: type[BaseModel]
                         context={"task": task, "model": model,
                                  "latency_ms": latency})
         return result
-    raise AiError(str(last_error or "AI call failed"))
+    raise _CallFailure("invalid_output", AiError("AI call failed"))
+
+
+def call_ai_with_meta(db, business_id, user_id, task, user_prompt,
+                      schema: type[BaseModel]):
+    """Structured call honoring the resolved task config; on transport or
+    invalid-output failure the fallback model (if configured and different)
+    is tried once. Returns (schema_instance, meta dict)."""
+    _check_limits(db, business_id, user_id)
+    config = resolve_task_config(db, business_id, task)
+    if not config["enabled"]:
+        raise AiNotConfigured(
+            f"AI task '{task}' is disabled in LLM settings")
+    messages = [{"role": "system", "content": SYSTEM_GUARD},
+                {"role": "user", "content": user_prompt}]
+    meta = {"task": task, "model": config["model"], "latency_ms": 0,
+            "cost_microusd": 0, "fallback_used": False}
+    models = [config["model"]]
+    fallback = config.get("fallback_model")
+    if fallback and fallback != config["model"]:
+        models.append(fallback)
+    failure = None
+    for index, model in enumerate(models):
+        try:
+            result = _call_model(db, business_id, user_id, task, model,
+                                 config, messages, schema, meta)
+            meta["model"] = model
+            meta["fallback_used"] = index > 0
+            return result, meta
+        except _CallFailure as exc:
+            failure = exc
+            if index + 1 < len(models):
+                log_warning(db, source="ai",
+                            message=f"AI primary model failed "
+                                    f"(task={task}, model={model}, "
+                                    f"{exc.kind}); trying fallback "
+                                    f"{models[index + 1]}",
+                            business_id=business_id, user_id=user_id,
+                            context={"task": task, "model": model,
+                                     "fallback_model": models[index + 1],
+                                     "failure": exc.kind})
+    model = models[-1]
+    if failure.kind == "transport":
+        log_system_event(db, level="error", source="ai",
+                         message=f"AI provider request failed "
+                                 f"(task={task}, model={model}): "
+                                 f"{failure.error}",
+                         exc=failure.error, business_id=business_id,
+                         user_id=user_id,
+                         context={"task": task, "model": model,
+                                  "latency_ms": meta["latency_ms"]})
+        raise AiError("AI provider request failed")
+    log_system_event(db, level="error", source="ai",
+                     message=f"AI returned invalid structured output "
+                             f"(task={task}, model={model})",
+                     exc=failure.error, business_id=business_id,
+                     user_id=user_id,
+                     context={"task": task, "model": model,
+                              "latency_ms": meta["latency_ms"]})
+    raise AiError("AI returned invalid structured output")
+
+
+def call_ai(db, business_id, user_id, task, user_prompt, schema: type[BaseModel]):
+    """Structured call with retry/backoff + one repair retry. Returns schema."""
+    result, _meta = call_ai_with_meta(db, business_id, user_id, task,
+                                      user_prompt, schema)
+    return result
+
+
+# ------------------------------------------------- catalog / connection test
+def _per_1m_usd(value):
+    try:
+        return round(float(value) * 1_000_000, 6)
+    except (TypeError, ValueError):
+        return None
+
+
+def parse_model_catalog(payload) -> list[dict]:
+    rows = payload.get("data") if isinstance(payload, dict) else None
+    models = []
+    for row in rows or []:
+        if not isinstance(row, dict) or not row.get("id"):
+            continue
+        pricing = row.get("pricing") or {}
+        prompt = _per_1m_usd(pricing.get("prompt"))
+        completion = _per_1m_usd(pricing.get("completion"))
+        models.append({
+            "id": str(row["id"]),
+            "name": str(row.get("name") or row["id"]),
+            "context_length": row.get("context_length"),
+            "prompt_price_per_1m_usd": prompt,
+            "completion_price_per_1m_usd": completion,
+            "pricing": {"prompt_per_1m_usd": prompt,
+                        "completion_per_1m_usd": completion}})
+    return sorted(models, key=lambda m: m["id"])
+
+
+def list_models(force_refresh=False) -> list[dict]:
+    """OpenRouter /models catalog, cached in-memory for 1h."""
+    if not force_refresh and _CATALOG_CACHE["models"] is not None \
+            and time.monotonic() < _CATALOG_CACHE["expires_at"]:
+        return _CATALOG_CACHE["models"]
+    if not is_configured() and _GET_TRANSPORT is None:
+        raise AiNotConfigured(
+            "AI not configured: set OPENROUTER_API_KEY in backend .env")
+    transport = _GET_TRANSPORT or _default_get_transport
+    try:
+        payload = transport("/models", _auth_headers(),
+                            get_settings().ai_timeout_seconds)
+    except Exception as exc:
+        raise AiError(f"Could not fetch model catalog: "
+                      f"{type(exc).__name__}")
+    models = parse_model_catalog(payload)
+    _CATALOG_CACHE.update(
+        expires_at=time.monotonic() + CATALOG_CACHE_SECONDS, models=models)
+    return models
+
+
+def test_connection() -> dict:
+    """GET /auth/key; returns label/limit/usage only, never the key."""
+    if not is_configured() and _GET_TRANSPORT is None:
+        return {"configured": False, "ok": False,
+                "setup_hint": "Set OPENROUTER_API_KEY in backend .env "
+                              "and restart the backend."}
+    transport = _GET_TRANSPORT or _default_get_transport
+    try:
+        payload = transport("/auth/key", _auth_headers(),
+                            get_settings().ai_timeout_seconds)
+    except Exception as exc:
+        return {"configured": is_configured(), "ok": False,
+                "error": type(exc).__name__}
+    data = payload.get("data") if isinstance(payload, dict) else None
+    data = data if isinstance(data, dict) else {}
+    # Allowlist fields only: a key/secret in the payload can never leak.
+    return {"configured": is_configured(), "ok": True,
+            "label": data.get("label"),
+            "limit": data.get("limit"),
+            "limit_remaining": data.get("limit_remaining"),
+            "usage": data.get("usage"),
+            "is_free_tier": data.get("is_free_tier")}
 
 
 def untrusted(label: str, value, limit: int = 12000) -> str:
@@ -298,8 +640,20 @@ class CopilotAnswer(BaseModel):
     proposed_actions: list[str] = []
 
 
+class CampaignCopy(BaseModel):
+    subject_suggestions: list[str] = []
+    body_suggestions: list[str] = []
+    preheader_suggestions: list[str] = []
+    cta_suggestions: list[str] = []
+
+
+class TestTaskOutput(BaseModel):
+    output: str = ""
+
+
 # ------------------------------------------------------------------ features
-def classify_conversation(db, conv: Conversation, user_id=None) -> dict:
+def classify_conversation(db, conv: Conversation, user_id=None,
+                          task="classify") -> dict:
     """AI-classify latest inbound; caller commits. Raises AiNotConfigured."""
     msg = (db.query(InboxMessage).filter_by(conversation_id=conv.id,
                                             direction="inbound")
@@ -313,7 +667,7 @@ def classify_conversation(db, conv: Conversation, user_id=None) -> dict:
         "(string or null), summary (one sentence).\n"
         + untrusted("subject", msg.subject) + "\n"
         + untrusted("body", msg.body_text[:6000]))
-    result = call_ai(db, conv.business_id, user_id, "classify", prompt,
+    result = call_ai(db, conv.business_id, user_id, task, prompt,
                      Classification)
     conv.ai_classification = result.classification
     conv.ai_confidence = result.confidence
@@ -379,7 +733,7 @@ def suggested_reply(db, conv: Conversation, user_id, tone="friendly") -> dict:
 
 
 def personalize(db, business_id, user_id, cb, template_text="",
-                goal="cold outreach") -> dict:
+                goal="cold outreach", task="personalize") -> dict:
     business = db.get(Business, business_id)
     prompt = (
         f"Write a personalized first line and optional full variant for "
@@ -389,7 +743,7 @@ def personalize(db, business_id, user_id, cb, template_text="",
         "Return JSON first_line, body_text, subject.\n"
         + untrusted("contact_context", _contact_context(db, cb)) + "\n"
         + untrusted("template", template_text[:4000]))
-    return call_ai(db, business_id, user_id, "personalize", prompt,
+    return call_ai(db, business_id, user_id, task, prompt,
                    Personalization).model_dump()
 
 
@@ -409,7 +763,7 @@ def rejection_summary(db, business_id, user_id, payload: dict,
         "by_reason. Do not invent counts. Return JSON headline, themes[] "
         "(reason_name,count,percent,insight), recommendations[].\n"
         + untrusted("lost_reason_data", payload))
-    result = call_ai(db, business_id, user_id, "summary", prompt,
+    result = call_ai(db, business_id, user_id, "lost_reasons", prompt,
                      RejectionSummary)
     allowed = {(r["reason_name"], r["count"], float(r["percent"]))
                for r in payload.get("by_reason", [])}
@@ -433,7 +787,7 @@ def rejection_summary(db, business_id, user_id, payload: dict,
     return data
 
 
-def contact_summary(db, business_id, user_id, cb) -> dict:
+def contact_summary(db, business_id, user_id, cb, task="summary") -> dict:
     timeline = (db.query(TimelineEvent).filter_by(
         business_id=business_id, contact_business_id=cb.id)
         .order_by(TimelineEvent.created_at.desc()).limit(20).all())
@@ -443,7 +797,7 @@ def contact_summary(db, business_id, user_id, cb) -> dict:
         + untrusted("contact_context", _contact_context(db, cb)) + "\n"
         + untrusted("timeline", [{"type": t.event_type, "title": t.title}
                                  for t in timeline]))
-    result = call_ai(db, business_id, user_id, "summary", prompt,
+    result = call_ai(db, business_id, user_id, task, prompt,
                      ContactSummary)
     cache_key = f"contact_summary:{cb.id}"
     cached = db.query(AiCache).filter_by(business_id=business_id,
@@ -469,7 +823,7 @@ def daily_briefing(db, business_id, user_id, dashboard: dict) -> dict:
         "numbers exactly as provided (minor units are cents). Return JSON "
         "headline, bullets[], priorities[].\n"
         + untrusted("dashboard_data", slim))
-    result = call_ai(db, business_id, user_id, "summary", prompt, Briefing)
+    result = call_ai(db, business_id, user_id, "briefing", prompt, Briefing)
     data = {**result.model_dump(), "generated_at": now().isoformat()}
     cache_key = f"briefing:{now().date().isoformat()}"
     cached = db.query(AiCache).filter_by(business_id=business_id,
@@ -495,6 +849,40 @@ def copilot(db, business_id, user_id, question, data: dict) -> dict:
         + untrusted("crm_data", data, limit=40000))
     return call_ai(db, business_id, user_id, "copilot", prompt,
                    CopilotAnswer).model_dump()
+
+
+def campaign_copy(db, business_id, user_id, brief="", product="",
+                  audience="", tone="friendly", goal="") -> dict:
+    """Subject/body suggestions for a campaign; human edits and sends."""
+    business = db.get(Business, business_id)
+    prompt = (
+        f"Write email campaign copy suggestions for "
+        f"{business.name if business else 'our agency'} in a {tone} tone. "
+        "Return JSON subject_suggestions[] (3-5 short subjects), "
+        "body_suggestions[] (2-3 complete email bodies, plain text, "
+        "preserve {{variables}} exactly), preheader_suggestions[], "
+        "cta_suggestions[]. Use ONLY facts in the brief; invent no prices, "
+        "discounts, deadlines or claims.\n"
+        + untrusted("campaign_brief", {
+            "brief": brief[:4000], "product": product[:500],
+            "audience": audience[:500], "goal": goal[:500]}))
+    return call_ai(db, business_id, user_id, "campaign_copy", prompt,
+                   CampaignCopy).model_dump()
+
+
+def test_task(db, business_id, user_id, task, prompt) -> dict:
+    """Run one test call for a task's resolved config (settings UI)."""
+    if task not in TASKS:
+        raise ValueError(f"Unknown AI task: {task}")
+    full = ("Respond to the test prompt. Return JSON with a single "
+            "'output' string containing your reply.\n"
+            + untrusted("test_prompt", str(prompt)[:4000]))
+    result, meta = call_ai_with_meta(db, business_id, user_id, task, full,
+                                     TestTaskOutput)
+    return {"task": task, "output": result.output, "model": meta["model"],
+            "latency_ms": meta["latency_ms"],
+            "cost_microusd": meta["cost_microusd"],
+            "fallback_used": meta["fallback_used"]}
 
 
 # ------------------------------------------------------- inbox deal summary

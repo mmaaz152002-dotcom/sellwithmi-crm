@@ -3,15 +3,15 @@ graceful 503 with setup instructions, never fake AI output."""
 import json
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
 from .. import ai_service
 from ..audit import audit
 from ..db import get_db
-from ..deps import require_permission
+from ..deps import current_user, require_permission
 from ..models import (AiCache, AiUsageLog, ContactBusiness, Conversation,
-                      Deal, Membership, Pipeline)
+                      Deal, Membership, Pipeline, User)
 from ..permissions import has_permission
 from .analytics import (dashboard_data, forecast_data, funnel_data,
                         lost_reasons_data, parse_range)
@@ -30,12 +30,52 @@ def _run(db, fn):
     return out
 
 
+class TaskConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    model: str | None = Field(default=None, max_length=160)
+    fallback_model: str | None = Field(default=None, max_length=160)
+    temperature: float | None = Field(default=None, ge=0, le=2)
+    max_tokens: int | None = Field(default=None, ge=1, le=200000)
+    enabled: bool | None = None
+
+
 class SettingsPatch(BaseModel):
     enabled: bool | None = None
     monthly_budget_microusd: int | None = Field(default=None, ge=0)
     auto_classify: bool | None = None
     suggested_replies: bool | None = None
     model_overrides: dict[str, str] | None = None
+    task_configs: dict[str, TaskConfig] | None = None
+    budget_alert_percent: int | None = Field(default=None, ge=0, le=100)
+
+
+class GlobalSettingsPatch(BaseModel):
+    default_model: str | None = Field(default=None, max_length=160)
+    task_configs: dict[str, TaskConfig] | None = None
+    budget_alert_percent: int | None = Field(default=None, ge=0, le=100)
+
+
+class CampaignCopyBody(BaseModel):
+    brief: str = Field(default="", max_length=4000)
+    product: str = Field(default="", max_length=500)
+    audience: str = Field(default="", max_length=500)
+    tone: str = Field(default="friendly", max_length=60)
+    goal: str = Field(default="", max_length=500)
+
+
+class TestTaskBody(BaseModel):
+    task: str = Field(min_length=1, max_length=40)
+    prompt: str = Field(default="Say hello in one short sentence.",
+                        max_length=4000)
+
+
+def _clean_task_configs(body_configs):
+    raw = {task: cfg.model_dump(exclude_none=True)
+           for task, cfg in (body_configs or {}).items()}
+    try:
+        return ai_service.clean_task_configs(raw)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc))
 
 
 class ToneBody(BaseModel):
@@ -54,21 +94,120 @@ class CopilotBody(BaseModel):
 
 def _settings_out(db, business_id):
     row = ai_service.get_ai_settings(db, business_id)
+    budget = ai_service.budget_status(db, business_id)
     return {
         "business_id": business_id,
         "configured": ai_service.is_configured(),
         "key_present": ai_service.is_configured(),  # boolean only, never key
         "enabled": row.enabled,
         "monthly_budget_microusd": row.monthly_budget_microusd,
-        "month_usage_microusd": ai_service.month_usage_microusd(db, business_id),
+        "month_usage_microusd": budget["month_usage_microusd"],
+        "budget_usage_percent": budget["budget_usage_percent"],
+        "budget_alert_percent": row.budget_alert_percent,
+        "effective_budget_alert_percent": budget["budget_alert_percent"],
+        "budget_alert": budget["budget_alert"],
         "auto_classify": row.auto_classify,
         "suggested_replies": row.suggested_replies,
+        "tasks": ai_service.task_catalog(),
         "models": {task: ai_service.model_for(db, business_id, task)
                    for task in ai_service.TASKS},
         "model_overrides": json.loads(row.model_overrides or "{}"),
+        "task_configs": ai_service.parsed_task_configs(row),
+        "effective_task_configs":
+            ai_service.effective_task_configs(db, business_id),
+        "effective": {t: {**c, "source": c.get("model_source")}
+                      for t, c in ai_service.effective_task_configs(
+                          db, business_id).items()},
         "setup_hint": None if ai_service.is_configured() else
         "Set OPENROUTER_API_KEY in backend .env and restart the backend.",
     }
+
+
+def _global_settings_out(db):
+    row = ai_service.get_global_settings(db)
+    return {
+        "configured": ai_service.is_configured(),
+        "key_present": ai_service.is_configured(),  # boolean only, never key
+        "default_model": row.default_model,
+        "task_configs": ai_service.parsed_task_configs(row),
+        "budget_alert_percent": row.budget_alert_percent,
+        "tasks": ai_service.task_catalog(),
+        "effective_task_configs": ai_service.effective_task_configs(db, None),
+        "effective": {t: {**c, "source": c.get("model_source")}
+                      for t, c in ai_service.effective_task_configs(
+                          db, None).items()},
+        "setup_hint": None if ai_service.is_configured() else
+        "Set OPENROUTER_API_KEY in backend .env and restart the backend.",
+    }
+
+
+def _memberships(db, user):
+    return db.query(Membership).filter_by(user_id=user.id).all()
+
+
+def _require_global_read(db, user):
+    """ai.view in any business."""
+    if not any(has_permission(m.role, "ai.view")
+               for m in _memberships(db, user)):
+        raise HTTPException(403, "Missing permission: ai.view")
+
+
+def _require_global_admin(db, user):
+    """Owner/admin in any business (ai.manage is owner/admin-only)."""
+    if not any(m.role in ("owner", "admin")
+               for m in _memberships(db, user)):
+        raise HTTPException(403, "Missing permission: ai.manage")
+
+
+@router.get("/api/v1/ai/llm-settings")
+def get_global_settings(user: User = Depends(current_user),
+                        db: Session = Depends(get_db)):
+    _require_global_read(db, user)
+    out = _global_settings_out(db)
+    db.commit()
+    return out
+
+
+@router.patch("/api/v1/ai/llm-settings")
+def patch_global_settings(body: GlobalSettingsPatch,
+                          user: User = Depends(current_user),
+                          db: Session = Depends(get_db)):
+    _require_global_admin(db, user)
+    row = ai_service.get_global_settings(db)
+    changed = []
+    if "default_model" in body.model_fields_set:
+        row.default_model = (body.default_model or "").strip() or None
+        changed.append("default_model")
+    if "task_configs" in body.model_fields_set:
+        row.task_configs = json.dumps(_clean_task_configs(body.task_configs))
+        changed.append("task_configs")
+    if body.budget_alert_percent is not None:
+        row.budget_alert_percent = body.budget_alert_percent
+        changed.append("budget_alert_percent")
+    audit(db, business_id=None, actor_id=user.id,
+          action="ai.llm_settings_update", entity_type="ai_global_settings",
+          entity_id=row.id, details={"fields": changed})
+    db.commit()
+    return _global_settings_out(db)
+
+
+@router.get("/api/v1/ai/models")
+def list_models(user: User = Depends(current_user),
+                db: Session = Depends(get_db)):
+    _require_global_read(db, user)
+    try:
+        models = ai_service.list_models()
+    except ai_service.AiError as exc:
+        return {"configured": ai_service.is_configured(), "models": [],
+                "error": str(exc)}
+    return {"configured": ai_service.is_configured(), "models": models}
+
+
+@router.post("/api/v1/ai/test-connection")
+def test_connection(user: User = Depends(current_user),
+                    db: Session = Depends(get_db)):
+    _require_global_admin(db, user)
+    return ai_service.test_connection()
 
 
 @router.get("/api/v1/businesses/{business_id}/ai/settings")
@@ -90,13 +229,23 @@ def patch_settings(business_id: str, body: SettingsPatch,
         value = getattr(body, field)
         if value is not None:
             setattr(row, field, value)
+    changed = [f for f in ("enabled", "monthly_budget_microusd",
+                           "auto_classify", "suggested_replies")
+               if getattr(body, f) is not None]
     if body.model_overrides is not None:
         cleaned = {k: v.strip() for k, v in body.model_overrides.items()
                    if k in ai_service.TASKS and isinstance(v, str) and v.strip()}
         row.model_overrides = json.dumps(cleaned)
+        changed.append("model_overrides")
+    if "task_configs" in body.model_fields_set:
+        row.task_configs = json.dumps(_clean_task_configs(body.task_configs))
+        changed.append("task_configs")
+    if "budget_alert_percent" in body.model_fields_set:
+        row.budget_alert_percent = body.budget_alert_percent
+        changed.append("budget_alert_percent")
     audit(db, business_id=business_id, actor_id=m.user_id,
           action="ai.settings_update", entity_type="ai_settings",
-          entity_id=row.id)
+          entity_id=row.id, details={"fields": changed})
     db.commit()
     return _settings_out(db, business_id)
 
@@ -108,8 +257,36 @@ def usage(business_id: str, limit: int = 50,
     rows = (db.query(AiUsageLog).filter_by(business_id=business_id)
             .order_by(AiUsageLog.created_at.desc())
             .limit(max(1, min(limit, 200))).all())
-    return {"month_usage_microusd":
-            ai_service.month_usage_microusd(db, business_id),
+    month_start = ai_service.now().replace(
+        day=1, hour=0, minute=0, second=0, microsecond=0)
+    month_rows = [r for r in db.query(AiUsageLog).filter_by(
+        business_id=business_id).all()
+        if ai_service.aware(r.created_at) >= month_start]
+
+    def aggregate(key):
+        groups = {}
+        for r in month_rows:
+            name = getattr(r, key)
+            g = groups.setdefault(name, {
+                key: name, "calls": 0, "prompt_tokens": 0,
+                "completion_tokens": 0, "total_tokens": 0,
+                "cost_microusd": 0})
+            g["calls"] += 1
+            g["prompt_tokens"] += r.prompt_tokens or 0
+            g["completion_tokens"] += r.completion_tokens or 0
+            g["total_tokens"] += r.total_tokens or 0
+            g["cost_microusd"] += r.cost_microusd or 0
+        return sorted(groups.values(),
+                      key=lambda g: -g["cost_microusd"])
+
+    budget = ai_service.budget_status(db, business_id)
+    return {"month_usage_microusd": budget["month_usage_microusd"],
+            "monthly_budget_microusd": budget["monthly_budget_microusd"],
+            "budget_usage_percent": budget["budget_usage_percent"],
+            "budget_alert_percent": budget["budget_alert_percent"],
+            "budget_alert": budget["budget_alert"],
+            "by_task": aggregate("task"),
+            "by_model": aggregate("model"),
             "logs": [{"id": r.id, "task": r.task, "model": r.model,
                       "prompt_tokens": r.prompt_tokens,
                       "completion_tokens": r.completion_tokens,
@@ -158,6 +335,27 @@ def personalize(business_id: str, body: PersonalizeBody,
         raise HTTPException(404, "Contact not found in this business")
     return _run(db, lambda: ai_service.personalize(
         db, business_id, m.user_id, cb, body.template_text, body.goal))
+
+
+@router.post("/api/v1/businesses/{business_id}/ai/campaign-copy")
+def campaign_copy(business_id: str, body: CampaignCopyBody,
+                  m: Membership = Depends(require_permission("ai.use")),
+                  db: Session = Depends(get_db)):
+    tone = body.tone if body.tone in {
+        "friendly", "professional", "short", "warm", "direct"} else "friendly"
+    return _run(db, lambda: ai_service.campaign_copy(
+        db, business_id, m.user_id, brief=body.brief, product=body.product,
+        audience=body.audience, tone=tone, goal=body.goal))
+
+
+@router.post("/api/v1/businesses/{business_id}/ai/test-task")
+def test_task(business_id: str, body: TestTaskBody,
+              m: Membership = Depends(require_permission("ai.manage")),
+              db: Session = Depends(get_db)):
+    if body.task not in ai_service.TASKS:
+        raise HTTPException(422, f"Unknown AI task: {body.task}")
+    return _run(db, lambda: ai_service.test_task(
+        db, business_id, m.user_id, body.task, body.prompt))
 
 
 @router.post("/api/v1/businesses/{business_id}/ai/rejection-summary")

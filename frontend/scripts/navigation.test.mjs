@@ -128,10 +128,12 @@ test("mobile bottom nav fills gaps from visible items", () => {
 test("settings tabs: Email + Logs only Owner/Admin in All Businesses", () => {
   const admin = [m("a", "admin")];
   assert.deepEqual(visibleSettingsTabs("all", admin).map((t) => t.id),
-    ["general", "email", "logs"]);
+    ["general", "llm", "email", "logs"]);
   assert.deepEqual(visibleSettingsTabs("a", admin).map((t) => t.id),
-    ["general"]);
+    ["general", "llm"]);
   assert.deepEqual(visibleSettingsTabs("all", [m("a", "manager")])
+    .map((t) => t.id), ["general", "llm"]);
+  assert.deepEqual(visibleSettingsTabs("all", [m("a", "team")])
     .map((t) => t.id), ["general"]);
   assert.equal(canSeeSettingsTab("email", "all", [m("a", "owner")]), true);
   assert.equal(canSeeSettingsTab("logs", "a", [m("a", "owner")]), false);

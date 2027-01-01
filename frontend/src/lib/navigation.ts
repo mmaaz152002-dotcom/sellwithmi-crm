@@ -227,12 +227,15 @@ export const isAdminAnywhere = (
  * All Businesses context only, because both span every business.
  * Per-business sections inside General (team, AI, API, audit) render
  * only in a specific-business context — see Settings.tsx. */
-export type SettingsTab = "general" | "email" | "logs";
+export type SettingsTab = "general" | "email" | "logs" | "llm" | "mcp";
 export function visibleSettingsTabs(
   businessId: string, memberships: readonly MembershipLike[],
 ): { id: SettingsTab; label: string }[] {
   const tabs: { id: SettingsTab; label: string }[] =
     [{ id: "general", label: "General" }];
+  if (memberships.some((m) => hasPermission(m.role, "ai.view"))) {
+    tabs.push({ id: "llm", label: "LLM" });
+  }
   if (businessId === "all" && isAdminAnywhere(memberships)) {
     tabs.push({ id: "email", label: "Email" }, { id: "logs", label: "Logs" });
   }

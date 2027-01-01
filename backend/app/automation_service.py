@@ -1560,15 +1560,16 @@ def _execute_action(db, automation, run, step, context, actor_id, depth):
                 if not conv:
                     raise ActionError("AI classify needs a conversation in context")
                 return {"ai_action": action,
-                        **ai_service.classify_conversation(db, conv, actor_id)}
+                        **ai_service.classify_conversation(db, conv, actor_id, task="automation")}
             cb_req = _require_cb(db, business_id, context)
             if action == "draft":
                 return {"ai_action": action, **ai_service.personalize(
                     db, business_id, actor_id, cb_req,
                     str(cfg.get("template_text") or ""),
-                    str(cfg.get("goal") or "cold outreach"))}
+                    str(cfg.get("goal") or "cold outreach"),
+                    task="automation")}
             return {"ai_action": "summarize",
-                    **ai_service.contact_summary(db, business_id, actor_id, cb_req)}
+                    **ai_service.contact_summary(db, business_id, actor_id, cb_req, task="automation")}
         except ai_service.AiError as exc:
             raise ActionError(str(exc))
     raise ActionError(f"Unsupported action: {kind}")

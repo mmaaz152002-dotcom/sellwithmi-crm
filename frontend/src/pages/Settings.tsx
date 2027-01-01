@@ -7,7 +7,7 @@ import {
   canSeeSettingsTab, currentMembership, hasPermission, isAdminAnywhere,
   visibleSettingsTabs,
 } from "../lib/navigation";
-import { AiSettingsSection } from "../components/Ai";
+import LlmSettings from "../components/LlmSettings";
 import { ApiSettingsSection } from "../components/ApiSettings";
 import NotificationSettings from "../components/NotificationSettings";
 import SecuritySettings from "../components/SecuritySettings";
@@ -31,7 +31,8 @@ export default function Settings() {
   const [params, setParams] = useSearchParams();
   const tabParam = params.get("tab");
   const tab = tabParam === "email" ? "email"
-    : tabParam === "logs" ? "logs" : "general";
+    : tabParam === "logs" ? "logs"
+    : tabParam === "llm" ? "llm" : "general";
   const setTab = (t: string) => setParams(t === "general" ? {} : { tab: t });
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
@@ -45,6 +46,7 @@ export default function Settings() {
   const tabs = visibleSettingsTabs(businessId, memberships);
   const showEmailTab = canSeeSettingsTab("email", businessId, memberships);
   const showLogsTab = canSeeSettingsTab("logs", businessId, memberships);
+  const showLlmTab = canSeeSettingsTab("llm", businessId, memberships);
   const membership = currentMembership(businessId, memberships);
   const can = (permission: string) =>
     Boolean(membership && hasPermission(membership.role, permission));
@@ -90,6 +92,8 @@ export default function Settings() {
         ? "System email, campaign senders and personal inboxes for all businesses."
         : tab === "logs"
           ? "Admin error and warning logs across all businesses (Owner/Admin only)."
+        : tab === "llm"
+          ? "OpenRouter models per AI task — global defaults with per-business overrides."
           : isAll
             ? "Your profile, security and notifications — plus every business you can access."
             : `Your profile and security, plus ${active?.name ?? "this business"} team and integrations.`}</p></div>
@@ -109,6 +113,11 @@ export default function Settings() {
         ? (showLogsTab
             ? <AdminLogs businesses={businesses} />
             : hiddenTab("Logs"))
+      : tab === "llm"
+        ? (showLlmTab
+            ? <LlmSettings businessId={activeId} businesses={businesses}
+                isAll={isAll} canManage={isAdmin || can("ai.manage")} />
+            : hiddenTab("LLM"))
       : <>
     {msg && <p className="text-sm bg-[#E3FAF5] rounded-xl px-4 py-3">{msg}</p>}
     <div className="grid lg:grid-cols-2 gap-4">
@@ -197,7 +206,6 @@ export default function Settings() {
     </div>
     <SecuritySettings />
     <NotificationSettings />
-    {!isAll && can("ai.view") && <AiSettingsSection businessId={activeId} />}
     {!isAll && can("api_keys.manage") &&
       <ApiSettingsSection businessId={activeId} businessName={active?.name} />}
     {!isAll && can("audit.view") && <section className="card p-5">

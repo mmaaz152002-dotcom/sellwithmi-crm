@@ -1465,7 +1465,23 @@ class AiBusinessSettings(Base):
     monthly_budget_microusd: Mapped[int] = mapped_column(Integer, default=20000000)  # $20.00
     auto_classify: Mapped[bool] = mapped_column(Boolean, default=True)
     suggested_replies: Mapped[bool] = mapped_column(Boolean, default=True)
-    model_overrides: Mapped[str] = mapped_column(Text, default="{}")  # JSON task->model (non-secret)
+    model_overrides: Mapped[str] = mapped_column(Text, default="{}")  # JSON task->model (non-secret, legacy)
+    # JSON task->{model,fallback_model,temperature,max_tokens,enabled}
+    task_configs: Mapped[str] = mapped_column(Text, default="{}")
+    # Null = inherit global budget_alert_percent.
+    budget_alert_percent: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
+
+class AiGlobalSettings(Base):
+    """Singleton (singleton_key='global') LLM defaults for all businesses.
+    Holds no secrets: the OpenRouter key stays in backend env only."""
+    __tablename__ = "ai_global_settings"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    singleton_key: Mapped[str] = mapped_column(String(20), unique=True, default="global")
+    default_model: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    task_configs: Mapped[str] = mapped_column(Text, default="{}")  # JSON, see AiBusinessSettings
+    budget_alert_percent: Mapped[int] = mapped_column(Integer, default=80)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
 

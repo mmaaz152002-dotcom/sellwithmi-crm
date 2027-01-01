@@ -114,12 +114,28 @@ Contact/Company → Deal (sales Kanban, product line items with prices)
   Contacts, Pipeline (+Products/ContactDeals), Finance (+ContactFinance), Email, Inbox, Automations, Projects (+ContactProjects/TaskDrawer),
   Settings, AuthPages, Empty), `lib/api.ts`, `lib/auth.tsx`, `index.css` (tokens)
 - `docs/` — spec, sequential prompts, color theme, `ui/` mockups,
-  `PERMISSIONS.md`, `ARCHITECTURE.md`, `DECISIONS.md`, `PROGRESS.md`
+  `PERMISSIONS.md`, `ARCHITECTURE.md`, `DECISIONS.md`, `PROGRESS.md`,
+  `MCP.md` (living MCP + chatbot design/status tracker — update its status
+  table in the same commit whenever app features or MCP tools change) and
+  `MCP-PROMPTS.md` (sequential P0–P7 build prompts; one tool registry powers
+  external MCP clients and the in-CRM chatbot)
 - `docker-compose.yml`, `.env.example`, `README.md`
 - `AGENTS.md`, `BACKEND.md`, `FRONTEND.md` — instruction files (repo root)
 
 ## Current status
 
+- LLM configuration tab (2027-01-01): Settings → LLM (ai.view; manage
+  owner/admin) with OpenRouter connection status/test (key never shown),
+  cached /models catalog picker (context + pricing/1M, custom id allowed),
+  global default model + per-business overrides for 9 tasks (classify,
+  reply, summary, personalize, copilot, briefing, lost_reasons,
+  automation, campaign_copy) each with fallback model/temperature/
+  max_tokens/enabled, resolution business > global > legacy overrides >
+  global default > env, fallback tried once on provider/invalid-output
+  failure, per-task test runner, monthly budget cap + alert % + usage by
+  task/model. Migration 0021 (ai_global_settings + task_configs).
+  MCP design: docs/MCP.md (110-tool catalog, admin toggles/usage) +
+  docs/MCP-PROMPTS.md (P0–P7 sequential prompts); implementation follows.
 - Funnel ends at Won (2027-01-01): lost stages are not funnel segments
   (funnel truncates at first Won); separate Lost counter below the funnel
   shows current lost, lost in period, closed-outcome lost rate
