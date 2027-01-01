@@ -164,7 +164,7 @@ function funnelBoundaries(counts: number[]): number[] {
 
 /* ---------------- Pipeline funnel (continuous tapered funnel) --------
  * Hero variant: specific-business dashboard, current snapshot first.
- * Standard variant: All Businesses dashboard (lower) and Reports,
+ * Standard variant: All Businesses dashboard (lower),
  * entered-in-period first. Metrics sit in an aligned right-hand column
  * on desktop and as a compact list under the funnel on mobile; the
  * conversion chip sits on the seam between segments. Clicking a

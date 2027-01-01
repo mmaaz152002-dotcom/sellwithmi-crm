@@ -74,8 +74,9 @@ Define once as CSS variables + Tailwind theme. Never hard-code hex in components
 
 - Sidebar: charcoal, 240px expanded / 64px collapsed (tooltips), logo +
   business switcher at top, grouped nav, settings/account at bottom.
-  Nav: Dashboard, Contacts, Pipeline, Inbox, Projects, Automations, Finance,
-  Products, Reports, Settings. Active item: green background, white text.
+  Nav is context/permission-filtered per the navigation matrix at the end
+  of this file (grouped Overview/Sales/Marketing/Operations/Money/System;
+  no Reports item). Active item: green background, white text.
   Business switcher shows All Businesses / Khutbif AI / Sellwithmi / Agency
   Services / + Add; switching business clears tenant-scoped cache (see §9).
 - Top bar 56px: page title/breadcrumbs left; Cmd+K global search, notifications,
@@ -83,7 +84,7 @@ Define once as CSS variables + Tailwind theme. Never hard-code hex in components
 - Content: title left, main action right; full width for data views (tables,
   Kanban, inbox), comfortable max-width for forms/settings. No nested-card piles,
   no accidental horizontal page scroll.
-- Mobile/PWA: bottom nav (Dashboard, Inbox, Pipeline, Tasks, More), quick-add,
+- Mobile/PWA: bottom nav (visible items by priority + More), quick-add,
   swipe actions where natural, touch targets ~44px, installable, push-ready,
   offline read cache + queued actions with sync status.
 
@@ -123,8 +124,9 @@ Define once as CSS variables + Tailwind theme. Never hard-code hex in components
   avg days, MRR; clicking a stage opens that stage's deals. Lost-reason panel
   with AI summary (numbers from API, AI text clearly labeled). Implemented
   Phase 6: period picker (7/30/90/365d/custom), funnel bands are buttons that
-  open the board filtered to that stage (?pipeline_id=&stage_id=), Reports
-  page reuses funnel/lost/forecast sections with CSV export. Per-business
+  open the board filtered to that stage (?pipeline_id=&stage_id=), with CSV
+  export; Dashboard Insights is the single analytics home (see matrix
+  section). Per-business
   funnel hero: see "Per-business dashboard funnel" below.
 - Contacts/companies: name, company, email/phone, owner, tags, lifecycle,
   lead score first; profile tabs Overview / Finance / Deals / Projects /
@@ -272,7 +274,7 @@ Consistency > creativity. Usability > decoration. Every page must feel like the
 same application: fast, organized, predictable, refined, trustworthy.
 
 AI (Phase 11): shared components/Ai.tsx — dashboard AI Briefing card +
-AI rejection summary card (also Reports) with business picker in All view,
+AI rejection summary card (in Dashboard Insights) with business picker in All view,
 generate/regenerate, cached state, validated counts note; inbox AI panel
 (classify, confidence, tone, suggested reply insert/regenerate); contact
 profile AI summary/next action; Email Templates tab personalization box
@@ -319,7 +321,7 @@ state until hidden; never persisted in frontend storage.
 - Polish rules: routes lazy-loaded (keep new pages lazy), skeleton
   placeholders not spinners, dark mode via html.dark token overrides in
   index.css (persisted, respects prefers-color-scheme first visit),
-  mobile bottom nav Dashboard/Inbox/Pipeline/Projects/More sheet, visible
+  mobile bottom nav from visible nav items + More sheet, visible
   :focus-visible ring, aria-labels on icon-only buttons, error boundary +
   real 404 page, Hungarian accents (Ágnes, Béla, Pécs) must render — UTF-8
   everywhere, no mojibake.
@@ -445,7 +447,7 @@ state until hidden; never persisted in frontend storage.
   `hero`). Collected-revenue-by-business chart + revenue-share donut are
   All-Businesses-only; finance KPI cards and FinanceAnalytics cashflow
   graphs stay below the funnel. All Businesses keeps revenue hero + the
-  standard funnel lower down; Reports reuses the standard funnel + CSV.
+  standard funnel (with CSV export) lower down; no separate Reports page.
 - True funnel: one continuous connected shape — centered SVG trapezoid
   segments with shared boundary widths (each segment's top width equals
   the previous segment's bottom width, white seams, no gaps or detached
@@ -486,3 +488,70 @@ state until hidden; never persisted in frontend storage.
 - AI thread summary in the form: full thread or selected messages,
   fills editable description; not-configured state inserts excerpt.
   Deal cards/drawer show/edit description.
+
+## Navigation matrix + Dashboard Insights (2027-01-01)
+
+- One pure metadata source, `lib/navigation.ts` (no React): each nav item
+  has a group, a context (`all` = All Businesses only, `business` = one
+  selected business only, `both`) and an optional permission (string, or
+  any-of list). `ROLE_PERMISSIONS` mirrors `backend/app/permissions.py`
+  exactly (owner `*`, admin, manager, sales, team, finance, viewer);
+  membership roles already arrive on `/auth/me`, so no backend change.
+  Sidebar, mobile bottom nav, More sheet, Cmd+K actions/pages/recents
+  and the direct-URL guard (`components/NavGuard.tsx`) all filter
+  through it. UI filtering is UX only; backend checks are unchanged.
+  Matrix tests: `npm run test:nav` (Node built-in runner, no new deps).
+
+  | Group | Item | Context | Permission |
+  |---|---|---|---|
+  | Overview | Dashboard | both | always (backend-scoped/redacted) |
+  | Overview | Calendar | both | any of projects/deals/finance/email `.view` |
+  | Sales | Contacts | both (aggregate in All) | contacts.view |
+  | Sales | Pipeline | business | deals.view |
+  | Sales | Inbox | both (aggregate in All) | inbox.view |
+  | Sales | Products | business | products.view |
+  | Marketing | Email | business | email.view |
+  | Marketing | Automations | business | automations.view |
+  | Operations | Projects | both (aggregate in All) | projects.view |
+  | Money | Finance | both (aggregate in All) | finance.view |
+  | System | Settings | both | always (personal sections) |
+
+  In All Businesses a `both` item shows when ANY membership grants the
+  permission (aggregate APIs scope rows to those businesses); in a
+  specific business only that membership's role counts. Pipeline, Email,
+  Automations and Products are per-business pages (verified: no true
+  aggregate view), so they are hidden in All Businesses. Group labels
+  are subtle uppercase on the charcoal sidebar / More sheet. Mobile
+  bottom nav takes Dashboard/Inbox/Pipeline/Projects first and fills
+  gaps from the remaining visible items; More shows all visible items
+  grouped. Header primary action follows visibility (New Deal, else
+  New Contact); the AI copilot button needs ai.use in context.
+- Switching context while on a page hidden in the new context redirects
+  to the Dashboard with a small dismissible notice. A direct URL to a
+  hidden page shows a friendly state instead: select-a-business buttons
+  (only businesses where the item would be visible) for context, or a
+  no-permission explanation for role. A remembered business that is no
+  longer accessible falls back to All Businesses with a notice.
+- Settings submenus: General always (profile, 2FA/sessions,
+  notifications, businesses list in every context); Email and Logs tabs
+  only for Owner/Admin in All Businesses (`?tab=email|logs` elsewhere
+  gets the friendly hidden state; Email/Inbox banners switch context
+  first and hide their button for non-admins). Per-business General
+  sections (team, AI, API & webhooks, audit log) render only in a
+  specific-business context, filtered by users.manage (invite/role/
+  remove controls; list is read-only otherwise), ai.view,
+  api_keys.manage and audit.view respectively. All Businesses General
+  offers business buttons into those sections instead of silently using
+  the first business.
+- Reports is removed entirely (no sidebar/mobile/Cmd+K entry; Cmd+K
+  recents to /reports are dropped). `/reports` redirects to
+  `/#insights` with a "Reports now lives in Dashboard Insights" notice.
+  Dashboard is the single analytics home: its Insights section (own
+  period selector, default 90d) holds revenue by business (All
+  Businesses only), by salesperson and by product (all time) — hidden
+  behind a finance.view note when finance figures are redacted — plus
+  the full lost-reason breakdown (CSV export, all exit notes; needs
+  deals.view) and the AI rejection summary for the Insights period.
+  The All-Businesses funnel is non-compact again so its CSV export
+  survives; forecast stays on the dashboard. No duplicate compact
+  lost/AI cards elsewhere on the dashboard.

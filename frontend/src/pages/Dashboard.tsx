@@ -1,6 +1,6 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { useNavigate } from "react-router-dom";
+import { useLocation, useNavigate } from "react-router-dom";
 import {
   Area, AreaChart, Bar, BarChart, CartesianGrid, Cell, ComposedChart, Legend,
   Line, Pie, PieChart, ResponsiveContainer, Tooltip, XAxis, YAxis,
@@ -9,6 +9,7 @@ import { api } from "../lib/api";
 import { useAuth } from "../lib/auth";
 import { money, signedMoney } from "../lib/money";
 import { AiBriefingCard, AiRejectionCard } from "../components/Ai";
+import { hasPermission } from "../lib/navigation";
 import { FunnelSection, funnelPeriodQs, type FunnelPeriod } from "../components/PipelineFunnel";
 
 type Period = FunnelPeriod;
@@ -82,7 +83,7 @@ export function LostReasonsSection({ period, from, to, compact = false }: {
     <p className="text-xs text-[#777] mb-4">
       {q.data ? `${q.data.total_exits} exit(s) in period. ` : ""}
       AI summary of common rejection reasons (OpenRouter, when configured)
-      is computed from this exact data — see the AI card on the dashboard.</p>
+      is computed from this exact data — see the AI card in Insights.</p>
     <State loading={q.isLoading} error={q.error}
       empty={q.data && q.data.total_exits === 0
         ? "No lost/exited deals in this period." : undefined}>
@@ -397,10 +398,105 @@ export function FinanceAnalyticsSection({ data, primaryCurrency }: {
   </section>;
 }
 
+/* ---------------- Insights (former Reports) ----------------
+ * Dashboard is the single analytics home. Everything that was unique
+ * to the removed Reports page lives here: revenue by business (All
+ * Businesses only), by salesperson and by product (all time), plus the
+ * full lost-reason breakdown (CSV + all exit notes) and the AI
+ * rejection summary, driven by this section's own period selector. */
+function InsightsSection() {
+  const { me, businessId } = useAuth();
+  const isAll = businessId === "all";
+  /* Lost-reason endpoints require deals.view; don't render error cards
+   * for roles without it (e.g. team). Revenue tables self-redact via
+   * finance_access above. */
+  const memberships = me?.memberships ?? [];
+  const canSeeLost = isAll
+    ? memberships.some((m) => hasPermission(m.role, "deals.view"))
+    : hasPermission(
+        memberships.find((m) => m.business_id === businessId)?.role ?? "",
+        "deals.view");
+  const [period, setPeriod] = useState<Period>("90d");
+  const [from, setFrom] = useState("");
+  const [to, setTo] = useState("");
+  const qs = periodQs(period, from, to);
+  const path = isAll ? `/api/v1/analytics/dashboard?${qs}`
+    : `/api/v1/businesses/${businessId}/analytics/dashboard?${qs}`;
+  const q = useQuery({ queryKey: ["analytics", "dashboard", businessId, qs],
+    queryFn: () => api.get<any>(path) });
+  const d = q.data;
+  const tables: [string, [string, string, string][]][] = d ? [
+    ...(isAll ? [["Revenue by business",
+      (d.revenue_by_business || []).map((r: any) => [
+        r.business_name, money(r.amount_minor, r.currency),
+        `MRR ${money(r.mrr_minor, r.currency)}`])] as
+        [string, [string, string, string][]]] : []),
+    ["Revenue by salesperson",
+      (d.revenue_by_person || []).map((r: any) => [
+        r.name, money(r.amount_minor, r.currency), ""])],
+    ["Revenue by product (all time)",
+      (d.revenue_by_product_all_time || []).map((r: any) => [
+        r.name, money(r.amount_minor, r.currency), ""])],
+  ] : [];
+  return <section id="insights" aria-label="Insights"
+    className="space-y-4 scroll-mt-24">
+    <div className="flex flex-wrap items-end gap-3">
+      <div className="flex-1 min-w-[220px]">
+        <h2 className="text-lg font-semibold">Insights</h2>
+        <p className="text-xs text-[#777]">
+          Revenue breakdowns, lost reasons and AI rejection analysis from
+          real CRM history. The period selector here drives this section;
+          product revenue is all time.</p>
+      </div>
+      <PeriodPicker period={period} setPeriod={setPeriod} from={from}
+        setFrom={setFrom} to={to} setTo={setTo} />
+    </div>
+    <section className="card p-5" aria-label="Revenue breakdowns">
+      <State loading={q.isLoading} error={q.error}>
+        {d && (d.finance_access === false
+          ? <p className="text-sm text-[#777]">
+              Revenue breakdowns need the finance.view permission.</p>
+          : <div className={`grid gap-6 ${isAll ? "md:grid-cols-3" : "md:grid-cols-2"}`}>
+              {tables.map(([title, rows]) => <div key={title}>
+                <h3 className="text-sm font-semibold mb-2">{title}</h3>
+                {rows.length === 0
+                  ? <p className="text-sm text-[#777]">
+                      No collected revenue yet.</p>
+                  : <ul className="space-y-1.5">{rows.map((row, i) =>
+                      <li key={i} className="flex justify-between gap-2 text-sm">
+                        <span className="truncate">{row[0]}</span>
+                        <span className="font-semibold tabular-nums shrink-0">
+                          {row[1]}{row[2] ? <span className="text-[#777] font-normal">
+                            {" "}· {row[2]}</span> : ""}</span></li>)}</ul>}
+              </div>)}
+            </div>)}
+      </State>
+    </section>
+    {canSeeLost
+      ? <>
+          <LostReasonsSection period={period} from={from} to={to} />
+          <AiRejectionCard period={period === "custom" ? "90d" : period} />
+        </>
+      : <p className="text-sm text-[#777]">
+          Lost-reason analysis needs the deals.view permission.</p>}
+  </section>;
+}
+
 /* ---------------- Dashboard ---------------- */
 export default function Dashboard() {
   const { me, businessId } = useAuth();
   const navigate = useNavigate();
+  const { hash } = useLocation();
+  /* /reports redirects to /#insights; scroll once the section exists
+   * (it renders immediately, but retry after data layout settles). */
+  useEffect(() => {
+    if (hash !== "#insights") return;
+    const scroll = () => document.getElementById("insights")
+      ?.scrollIntoView({ behavior: "smooth", block: "start" });
+    scroll();
+    const t = setTimeout(scroll, 600);
+    return () => clearTimeout(t);
+  }, [hash]);
   const [period, setPeriod] = useState<Period>("30d");
   const [from, setFrom] = useState("");
   const [to, setTo] = useState("");
@@ -526,12 +622,10 @@ export default function Dashboard() {
 
         <FinanceAnalyticsSection data={d} primaryCurrency={cur} />
 
+        {/* Non-compact: keeps the funnel CSV export Reports used to have. */}
         {isAll && <FunnelSection key="standard-funnel" period={period}
-          from={from} to={to} compact />}
-        <div className="grid lg:grid-cols-2 gap-4">
-          <LostReasonsSection period={period} from={from} to={to} compact />
-          <ForecastSection />
-        </div>
+          from={from} to={to} />}
+        <ForecastSection />
 
         <div className="grid lg:grid-cols-3 gap-4">
           <section className="card p-5">
@@ -600,64 +694,10 @@ export default function Dashboard() {
                         {t.due_at ? dateText(t.due_at) : "—"}</span></li>)}</ul>}
             </section>
             <AiBriefingCard />
-            <AiRejectionCard />
           </div>
         </div>
       </>}
     </State>
-  </div>;
-}
-
-/* ---------------- Reports ---------------- */
-export function ReportsPage() {
-  const { businessId } = useAuth();
-  const [period, setPeriod] = useState<Period>("90d");
-  const [from, setFrom] = useState("");
-  const [to, setTo] = useState("");
-  const qs = periodQs(period, from, to);
-  const path = businessId === "all" ? `/api/v1/analytics/dashboard?${qs}`
-    : `/api/v1/businesses/${businessId}/analytics/dashboard?${qs}`;
-  const q = useQuery({ queryKey: ["analytics", "dashboard", businessId, qs],
-    queryFn: () => api.get<any>(path) });
-  const d = q.data;
-  return <div className="space-y-4">
-    <div className="flex flex-wrap items-end gap-3">
-      <div className="flex-1 min-w-[220px]">
-        <h1 className="text-[26px] font-semibold">Reports</h1>
-        <p className="text-sm text-[#555]">
-          Funnel, lost-reason and revenue reports from real CRM history.</p>
-      </div>
-      <PeriodPicker period={period} setPeriod={setPeriod} from={from} setFrom={setFrom}
-        to={to} setTo={setTo} />
-    </div>
-    <FunnelSection period={period} from={from} to={to} />
-    <LostReasonsSection period={period} from={from} to={to} />
-    <AiRejectionCard period={period === "custom" ? "90d" : period} />
-    <ForecastSection />
-    <section className="card p-5">
-      <h2 className="font-semibold mb-3">Revenue reports</h2>
-      <State loading={q.isLoading} error={q.error}>
-        {d && <div className="grid md:grid-cols-3 gap-6">
-          {([["By business", d.revenue_by_business.map((r: any) => [
-              r.business_name, money(r.amount_minor, r.currency),
-              `MRR ${money(r.mrr_minor, r.currency)}`])],
-            ["By salesperson", d.revenue_by_person.map((r: any) => [
-              r.name, money(r.amount_minor, r.currency), ""])],
-            ["By product (all time)", d.revenue_by_product_all_time.map((r: any) => [
-              r.name, money(r.amount_minor, r.currency), ""])]] as const)
-            .map(([title, rows]) => <div key={title}>
-              <h3 className="text-sm font-semibold mb-2">{title}</h3>
-              {rows.length === 0
-                ? <p className="text-sm text-[#777]">No collected revenue yet.</p>
-                : <ul className="space-y-1.5">{rows.map((row: any, i: number) =>
-                    <li key={i} className="flex justify-between gap-2 text-sm">
-                      <span className="truncate">{row[0]}</span>
-                      <span className="font-semibold tabular-nums shrink-0">
-                        {row[1]}{row[2] ? <span className="text-[#777] font-normal">
-                          {" "}· {row[2]}</span> : ""}</span></li>)}</ul>}
-            </div>)}
-        </div>}
-      </State>
-    </section>
+    <InsightsSection />
   </div>;
 }

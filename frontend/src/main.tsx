@@ -1,15 +1,14 @@
 import React, { Suspense, lazy } from "react";
 import { createRoot } from "react-dom/client";
-import { BrowserRouter, Routes, Route, Navigate, Link } from "react-router-dom";
+import { BrowserRouter, Routes, Route, Navigate, Link, useNavigate } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import "./index.css";
 import { AuthProvider, useAuth } from "./lib/auth";
 import { registerPwa } from "./lib/pwa";
 import Shell from "./components/Shell";
+import NavGuard from "./components/NavGuard";
 
 const Dashboard = lazy(() => import("./pages/Dashboard"));
-const ReportsPage = lazy(() =>
-  import("./pages/Dashboard").then((m) => ({ default: m.ReportsPage })));
 const Settings = lazy(() => import("./pages/Settings"));
 const Contacts = lazy(() => import("./pages/Contacts"));
 const ContactProfile = lazy(() =>
@@ -74,6 +73,17 @@ function NotFound() {
   </section>;
 }
 
+/* Reports was removed: Dashboard (with its Insights section) is the
+ * single analytics home. Old links/bookmarks land on the anchor. */
+function ReportsRedirect() {
+  const navigate = useNavigate();
+  React.useEffect(() => {
+    navigate("/#insights", { replace: true,
+      state: { notice: "Reports now lives in Dashboard Insights." } });
+  }, [navigate]);
+  return <Skeleton label="Opening Dashboard Insights" />;
+}
+
 function Protected() {
   const { me, loading } = useAuth();
   if (loading) return <main className="min-h-screen p-6 max-w-5xl mx-auto">
@@ -101,20 +111,23 @@ createRoot(document.getElementById("root")!).render(
                 <Route path="/book/:slug" element={<BookingPublicPage />} />
                 <Route path="/book/manage/:token" element={<BookingManagePage />} />
                 <Route element={<Protected />}>
-                  <Route path="/" element={<Dashboard />} />
-                  <Route path="/contacts" element={<Contacts />} />
+                  {/* NavGuard: hidden-in-this-context nav routes get a
+                      friendly select-business / no-permission state on
+                      direct URL; record pages pass through untouched. */}
+                  <Route path="/" element={<NavGuard><Dashboard /></NavGuard>} />
+                  <Route path="/contacts" element={<NavGuard><Contacts /></NavGuard>} />
                   <Route path="/contacts/:businessId/:id" element={<ContactProfile />} />
                   <Route path="/companies/:businessId/:id" element={<CompanyProfile />} />
-                  <Route path="/pipeline" element={<PipelinePage />} />
-                  <Route path="/email" element={<EmailPage />} />
-                  <Route path="/inbox" element={<InboxPage />} />
-                  <Route path="/calendar" element={<CalendarPage />} />
-                  <Route path="/projects" element={<ProjectsPage />} />
-                  <Route path="/automations" element={<AutomationsPage />} />
-                  <Route path="/finance" element={<FinancePage />} />
-                  <Route path="/products" element={<ProductsPage />} />
-                  <Route path="/reports" element={<ReportsPage />} />
-                  <Route path="/settings" element={<Settings />} />
+                  <Route path="/pipeline" element={<NavGuard><PipelinePage /></NavGuard>} />
+                  <Route path="/email" element={<NavGuard><EmailPage /></NavGuard>} />
+                  <Route path="/inbox" element={<NavGuard><InboxPage /></NavGuard>} />
+                  <Route path="/calendar" element={<NavGuard><CalendarPage /></NavGuard>} />
+                  <Route path="/projects" element={<NavGuard><ProjectsPage /></NavGuard>} />
+                  <Route path="/automations" element={<NavGuard><AutomationsPage /></NavGuard>} />
+                  <Route path="/finance" element={<NavGuard><FinancePage /></NavGuard>} />
+                  <Route path="/products" element={<NavGuard><ProductsPage /></NavGuard>} />
+                  <Route path="/reports" element={<ReportsRedirect />} />
+                  <Route path="/settings" element={<NavGuard><Settings /></NavGuard>} />
                   <Route path="*" element={<NotFound />} />
                 </Route>
               </Routes>

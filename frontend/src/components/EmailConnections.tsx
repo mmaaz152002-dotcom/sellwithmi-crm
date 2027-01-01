@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link } from "react-router-dom";
+import { useNavigate } from "react-router-dom";
 import {
   AlertTriangle, CheckCircle2, Inbox, KeyRound, Mail, Megaphone, Pencil,
   Plus, Search, Send, ShieldCheck, Trash2,
@@ -775,12 +775,18 @@ function TestSendModal({ account, currentUserEmail, onClose, onSent }:
   </Modal>;
 }
 
-/* Small banner reused by Email / Inbox to point at this settings section. */
+/* Small banner reused by Email / Inbox to point at this settings section.
+ * Settings -> Email is Owner/Admin in All Businesses only, so the button
+ * switches context first and is hidden for everyone else. */
 export function EmailSettingsBanner({ text }: { text: string }) {
+  const { me, setBusinessId } = useAuth();
+  const navigate = useNavigate();
+  const isAdmin = hasAdminRole(me?.memberships);
   return <div className="card p-4 flex flex-wrap items-center gap-3 bg-[#E3FAF5]">
     <Mail size={18} className="text-[#007A38] shrink-0" />
     <p className="text-sm flex-1 min-w-[240px]">{text}</p>
-    <Link to="/settings?tab=email" className="btn-primary text-sm shrink-0">
-      Settings → Email</Link>
+    {isAdmin && <button className="btn-primary text-sm shrink-0"
+      onClick={() => { setBusinessId("all"); navigate("/settings?tab=email"); }}>
+      Settings → Email</button>}
   </div>;
 }

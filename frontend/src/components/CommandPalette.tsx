@@ -2,15 +2,17 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import { Building2, CalendarDays, FileText, FolderKanban, Inbox, KanbanSquare,
-         Package, Plus, Search, SquareCheck, Users } from "lucide-react";
+         LayoutDashboard, Package, Plus, Search, SquareCheck, Users } from "lucide-react";
 import { api } from "../lib/api";
 import { useAuth } from "../lib/auth";
+import { navAccessForPath, visibleNavItems } from "../lib/navigation";
 
 type Item = { id: string; business_id: string; business_name?: string;
               title: string; subtitle?: string; url: string };
 type SearchResult = { groups: Record<string, Item[]>; total: number };
 
 const GROUP_META: Record<string, { label: string; Icon: any }> = {
+  pages: { label: "Pages", Icon: LayoutDashboard },
   contacts: { label: "Contacts", Icon: Users },
   companies: { label: "Companies", Icon: Building2 },
   deals: { label: "Deals", Icon: KanbanSquare },
@@ -21,12 +23,20 @@ const GROUP_META: Record<string, { label: string; Icon: any }> = {
   invoices: { label: "Invoices", Icon: FileText },
 };
 
+/* Quick actions are gated by the same nav visibility as the sidebar:
+ * e.g. "New deal" disappears in All Businesses (Pipeline is per
+ * business) and for roles without deals.view. */
 const ACTIONS = [
-  { title: "New deal", subtitle: "Open pipeline", url: "/pipeline?new=1" },
-  { title: "New contact", subtitle: "Open contacts", url: "/contacts" },
-  { title: "Open inbox", subtitle: "Replies and conversations", url: "/inbox" },
-  { title: "Open calendar", subtitle: "Tasks, meetings, renewals", url: "/calendar" },
-  { title: "Open projects", subtitle: "Boards and My Tasks", url: "/projects" },
+  { navId: "pipeline", title: "New deal", subtitle: "Open pipeline",
+    url: "/pipeline?new=1" },
+  { navId: "contacts", title: "New contact", subtitle: "Open contacts",
+    url: "/contacts" },
+  { navId: "inbox", title: "Open inbox",
+    subtitle: "Replies and conversations", url: "/inbox" },
+  { navId: "calendar", title: "Open calendar",
+    subtitle: "Tasks, meetings, renewals", url: "/calendar" },
+  { navId: "projects", title: "Open projects",
+    subtitle: "Boards and My Tasks", url: "/projects" },
 ];
 
 function loadRecent(): Item[] {
@@ -65,16 +75,39 @@ export default function CommandPalette({ open, onClose }:
 
   const flat: { group: string; item: Item }[] = useMemo(() => {
     if (debounced.length < 2) {
-      const recent = loadRecent().map((item) => ({ group: "recent", item }));
-      const actions = ACTIONS.map((a, i) => ({
-        group: "actions",
-        item: { id: `action-${i}`, business_id: businessId, ...a } }));
-      const businesses = (me?.memberships ?? []).map((m) => ({
-        group: "businesses",
-        item: { id: m.business_id, business_id: m.business_id,
-                title: `Switch to ${m.business_name}`, subtitle: m.role,
-                url: `switch:${m.business_id}` } }));
-      return [...recent, ...actions, ...businesses];
+      const memberships = me?.memberships ?? [];
+      const visible = visibleNavItems(businessId, memberships);
+      const visibleIds = new Set(visible.map((i) => i.id));
+      /* Recents pointing at pages hidden in their stored context (or at
+       * the removed /reports) are dropped, not offered. */
+      const recent = loadRecent().filter((item) => {
+        const path = item.url.split(/[?#]/)[0];
+        if (path === "/reports") return false;
+        const access = navAccessForPath(
+          path, item.business_id || businessId, memberships);
+        return !access || access.allowed;
+      }).map((item) => ({ group: "recent", item }));
+      const actions = ACTIONS.filter((a) => visibleIds.has(a.navId))
+        .map((a, i) => ({
+          group: "actions",
+          item: { id: `action-${i}`, business_id: businessId,
+                  title: a.title, subtitle: a.subtitle, url: a.url } }));
+      const pages = visible.map((item) => ({
+        group: "pages",
+        item: { id: `page-${item.id}`, business_id: businessId,
+                title: item.label, subtitle: item.group, url: item.path } }));
+      const businesses = [
+        ...(businessId !== "all" ? [{
+          group: "businesses",
+          item: { id: "all", business_id: "all",
+                  title: "Switch to All Businesses",
+                  subtitle: "Aggregate view", url: "switch:all" } }] : []),
+        ...memberships.map((m) => ({
+          group: "businesses",
+          item: { id: m.business_id, business_id: m.business_id,
+                  title: `Switch to ${m.business_name}`, subtitle: m.role,
+                  url: `switch:${m.business_id}` } }))];
+      return [...recent, ...actions, ...pages, ...businesses];
     }
     return Object.entries(search.data?.groups ?? {})
       .flatMap(([group, items]) => items.map((item) => ({ group, item })));

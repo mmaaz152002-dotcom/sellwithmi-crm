@@ -110,7 +110,7 @@ Contact/Company → Deal (sales Kanban, product line items with prices)
   `routers/businesses.py`, `routers/contacts.py`, `routers/deals.py`,
   `routers/finance.py` (+ `finance_ledger.py` ledger/categories/analytics aggregates, `finance_import.py` CSV/XLSX parser), `routers/analytics.py`, `routers/email.py`, `routers/email_connections.py` (+ `email_connections_service.py`), `routers/inbox.py`, `routers/automations.py`, `routers/projects.py`, `email_service.py`, `inbox_service.py`, `automation_service.py`, `project_service.py` (templates/tasks/recurring/overdue scan), `seed.py`, `worker.py` (email queue + replies + mailbox sync + automations + overdue tasks)
 - `backend/alembic/` migrations; `backend/tests/` pytest suite
-- `frontend/src/` — `main.tsx`, `components/Shell.tsx`, `pages/` (Dashboard (+Reports/funnel/lost/forecast),
+- `frontend/src/` — `main.tsx`, `components/Shell.tsx` (+NavGuard, `lib/navigation.ts` nav matrix), `pages/` (Dashboard (+Insights/funnel/lost/forecast),
   Contacts, Pipeline (+Products/ContactDeals), Finance (+ContactFinance), Email, Inbox, Automations, Projects (+ContactProjects/TaskDrawer),
   Settings, AuthPages, Empty), `lib/api.ts`, `lib/auth.tsx`, `index.css` (tokens)
 - `docs/` — spec, sequential prompts, color theme, `ui/` mockups,
@@ -120,6 +120,34 @@ Contact/Company → Deal (sales Kanban, product line items with prices)
 
 ## Current status
 
+- Context/permission-aware navigation + Reports removal (frontend,
+  2027-01-01): pure `lib/navigation.ts` is the single nav metadata
+  source (group Overview/Sales/Marketing/Operations/Money/System,
+  context all|business|both, permission/any-of; ROLE_PERMISSIONS
+  mirrors backend/app/permissions.py, roles already on /auth/me so
+  backend unchanged). Sidebar, mobile bottom nav (priority-filled),
+  More sheet, Cmd+K actions/pages/recents and the NavGuard direct-URL
+  state all filter through it. All Businesses shows Dashboard,
+  Calendar, Contacts/Inbox/Projects/Finance aggregates and Settings
+  (permission permitting, any-membership); Pipeline, Email,
+  Automations, Products are business-only and hidden in All (verified
+  no aggregate view). Specific-business menus use that membership's
+  role (e.g. Finance needs finance.view there). Switching context on a
+  hidden page redirects to Dashboard with a notice; direct URL gets a
+  friendly select-business/no-permission state; stale remembered
+  business falls back to All. Settings: General always (profile,
+  2FA/sessions, notifications, businesses); Email + Logs tabs only
+  Owner/Admin in All Businesses; per-business sections (team controls
+  users.manage, AI ai.view, API api_keys.manage, audit audit.view)
+  only in specific-business context. Reports removed entirely:
+  /reports redirects to /#insights with notice; Dashboard Insights
+  (own period selector, 90d default) holds revenue by business
+  (All only)/salesperson/product all-time, full lost-reason breakdown
+  (CSV + notes, deals.view) and AI rejection summary; All funnel CSV
+  export kept. Matrix documented in FRONTEND.md. Verified: nav matrix
+  tests 11 passed (`npm run test:nav`, Node built-in runner — no
+  Vitest in frontend), frontend build passed (strict TS; pre-existing
+  chunk-size warning only). Not pushed.
 - Pipeline funnel visual polish (frontend, 2027-01-01): PipelineFunnel
   rebuilt as one continuous connected funnel — shared boundary widths
   (each segment's top = previous segment's bottom, no gaps/detached

@@ -21,7 +21,7 @@ Docker Compose, PWA.
   contact finance (LTV/MRR), revenue per product/person/business, renewals,
   unified all-business ledger (manual income/expenses, categories,
   CSV/XLSX import with Hungarian amount/date parsing, paid-only profit)
-- **Dashboards/reports:** global + per-business KPIs, funnel chart
+- **Dashboard (single analytics home, incl. Insights):** global + per-business KPIs, funnel chart
   (entered/current/conversion/lost/avg-days/MRR per stage), lost-reason
   analysis, weighted forecast, CSV export
 - **Email in-app:** All-Businesses Email/SMTP connections (SMTP/SES SMTP/SES API + IMAP) with identities assigned per business/user, system identity for reset/invite mail, SPF/DKIM/DMARC check,

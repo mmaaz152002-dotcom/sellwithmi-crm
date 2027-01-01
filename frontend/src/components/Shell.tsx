@@ -1,24 +1,28 @@
-import { NavLink, Outlet, useNavigate } from "react-router-dom";
-import { useEffect, useState } from "react";
+import { NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
+import { useEffect, useRef, useState } from "react";
 import { LayoutDashboard, Users, KanbanSquare, Inbox, Mail, FolderKanban, Zap,
-         Wallet, Package, BarChart3, Settings, Search, Plus, LogOut, Sparkles,
-         CalendarDays, Moon, Sun, Download, RefreshCw, Ellipsis } from "lucide-react";
+         Wallet, Package, Settings, Search, Plus, LogOut, Sparkles,
+         CalendarDays, Moon, Sun, Download, RefreshCw, Ellipsis,
+         type LucideIcon } from "lucide-react";
 import { useAuth } from "../lib/auth";
 import { api } from "../lib/api";
+import {
+  groupedNavItems, hasPermission, mobileNavItems, navAccessForPath,
+  visibleNavItems,
+} from "../lib/navigation";
 import { InboxUnreadBadge, NotificationsBell } from "./NotificationsBell";
 import { CopilotDrawer } from "./Ai";
 import CommandPalette from "./CommandPalette";
 import { applyUpdate, canInstall, hasUpdate, onPwaChange, promptInstall } from "../lib/pwa";
 
-const NAV = [
-  ["/", "Dashboard", LayoutDashboard], ["/contacts", "Contacts", Users],
-  ["/pipeline", "Pipeline", KanbanSquare], ["/email", "Email", Mail],
-  ["/inbox", "Inbox", Inbox], ["/calendar", "Calendar", CalendarDays],
-  ["/projects", "Projects", FolderKanban], ["/automations", "Automations", Zap],
-  ["/finance", "Finance", Wallet], ["/products", "Products", Package],
-  ["/reports", "Reports", BarChart3], ["/settings", "Settings", Settings],
-] as const;
-const MOBILE_NAV = [NAV[0], NAV[4], NAV[2], NAV[6]] as const;
+/* Nav structure/context/permission rules live in lib/navigation.ts;
+ * Shell only maps item ids to icons and renders the filtered result. */
+const NAV_ICONS: Record<string, LucideIcon> = {
+  dashboard: LayoutDashboard, calendar: CalendarDays, contacts: Users,
+  pipeline: KanbanSquare, inbox: Inbox, products: Package, email: Mail,
+  automations: Zap, projects: FolderKanban, finance: Wallet,
+  settings: Settings,
+};
 
 export function useDarkMode() {
   const [dark, setDark] = useState(() =>
@@ -36,12 +40,74 @@ export function useDarkMode() {
 export default function Shell() {
   const { me, setMe, businessId, setBusinessId } = useAuth();
   const nav = useNavigate();
+  const location = useLocation();
   const [copilot, setCopilot] = useState(false);
   const [palette, setPalette] = useState(false);
   const [more, setMore] = useState(false);
+  const [notice, setNotice] = useState("");
   const [, setTick] = useState(0);
   const { dark, toggle } = useDarkMode();
   useEffect(() => onPwaChange(() => setTick((t) => t + 1)), []);
+  useEffect(() => {
+    if (!notice) return;
+    const t = setTimeout(() => setNotice(""), 6000);
+    return () => clearTimeout(t);
+  }, [notice]);
+  /* One-off notice handed over by a redirect (e.g. /reports -> Insights). */
+  useEffect(() => {
+    const handed = (location.state as { notice?: string } | null)?.notice;
+    if (handed) {
+      setNotice(handed);
+      nav(location.pathname + location.hash, { replace: true, state: null });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [location.state]);
+
+  const memberships = me?.memberships ?? [];
+  const visible = visibleNavItems(businessId, memberships);
+  const grouped = groupedNavItems(businessId, memberships);
+  const mobile = mobileNavItems(visible);
+  const can = (id: string) => visible.some((i) => i.id === id);
+  const showCopilot = businessId === "all"
+    ? memberships.some((m) => hasPermission(m.role, "ai.use"))
+    : hasPermission(
+        memberships.find((m) => m.business_id === businessId)?.role ?? "",
+        "ai.use");
+
+  /* Switching context while on a page that is hidden in the new context
+   * lands on the Dashboard with a small notice. Landing on a hidden
+   * page by direct URL is different: NavGuard explains instead. */
+  const prevBusinessId = useRef(businessId);
+  useEffect(() => {
+    const previous = prevBusinessId.current;
+    prevBusinessId.current = businessId;
+    if (previous === businessId || !me) return;
+    const access = navAccessForPath(location.pathname, businessId, memberships);
+    if (access && !access.allowed) {
+      const where = businessId === "all" ? "All Businesses"
+        : memberships.find((m) => m.business_id === businessId)
+            ?.business_name ?? "that business";
+      setNotice(access.reason === "context"
+        ? `${access.item.label} isn't part of the ${where} view — `
+          + "showing your Dashboard instead."
+        : `You don't have ${access.item.label} access in ${where} — `
+          + "showing your Dashboard instead.");
+      nav("/", { replace: true });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [businessId]);
+
+  /* A remembered business that is no longer accessible falls back to
+   * All Businesses instead of leaving every page permission-denied. */
+  useEffect(() => {
+    if (me && businessId !== "all"
+        && !memberships.some((m) => m.business_id === businessId)) {
+      setNotice("That business is no longer in your workspace — "
+        + "showing All Businesses.");
+      setBusinessId("all");
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [me, businessId]);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
@@ -69,14 +135,24 @@ export default function Shell() {
           <span className="block text-xs font-medium text-[#A3A3A3] tracking-widest">CRM</span></div>
         {switcher("mt-5 w-full rounded-xl bg-[#3D3D3D] border border-white/10 px-3 py-2.5 text-sm font-semibold",
                   "Business switcher")}
-        <nav className="mt-5 space-y-1 flex-1" aria-label="Main">
-          {NAV.map(([to, label, Icon]) => (
-            <NavLink key={to} to={to} end={to === "/"}
-              className={({ isActive }) =>
-                `flex items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-medium ${isActive ? "bg-[#00B14F] text-white" : "hover:bg-[#3D3D3D]"}`}>
-              <Icon size={18} aria-hidden />{label}
-              {to === "/inbox" && <InboxUnreadBadge />}
-            </NavLink>))}
+        <nav className="mt-4 flex-1" aria-label="Main">
+          {grouped.map(({ group, items }) => (
+            <div key={group} className="mb-3">
+              <p className="px-3 pb-1 text-[11px] font-semibold uppercase
+                            tracking-widest text-[#8A8A8A]">{group}</p>
+              <div className="space-y-1">
+                {items.map((item) => {
+                  const Icon = NAV_ICONS[item.id];
+                  return <NavLink key={item.id} to={item.path}
+                    end={item.path === "/"}
+                    className={({ isActive }) =>
+                      `flex items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-medium ${isActive ? "bg-[#00B14F] text-white" : "hover:bg-[#3D3D3D]"}`}>
+                    <Icon size={18} aria-hidden />{item.label}
+                    {item.id === "inbox" && <InboxUnreadBadge />}
+                  </NavLink>;
+                })}
+              </div>
+            </div>))}
         </nav>
         <div className="border-t border-white/10 pt-3 px-2">
           <div className="text-sm font-semibold">{me?.user.name}</div>
@@ -99,26 +175,33 @@ export default function Shell() {
           <button onClick={() => setPalette(true)} aria-label="Open global search"
             className="sm:hidden p-2"><Search size={20} aria-hidden /></button>
           <div className="flex-1 sm:hidden" />
-          <button className="btn-ghost flex items-center gap-1 text-sm"
+          {showCopilot && <button className="btn-ghost flex items-center gap-1 text-sm"
             onClick={() => setCopilot(true)}>
-            <Sparkles size={16} aria-hidden /> AI</button>
+            <Sparkles size={16} aria-hidden /> AI</button>}
           <button aria-label={dark ? "Switch to light mode" : "Switch to dark mode"}
             aria-pressed={dark} className="btn-ghost !px-2.5" onClick={toggle}>
             {dark ? <Sun size={16} aria-hidden /> : <Moon size={16} aria-hidden />}</button>
           <NotificationsBell />
-          <button className="btn-primary flex items-center gap-1 text-sm"
-            onClick={() => nav("/pipeline?new=1")}>
-            <Plus size={16} aria-hidden /> New Deal</button>
+          {can("pipeline")
+            ? <button className="btn-primary flex items-center gap-1 text-sm"
+                onClick={() => nav("/pipeline?new=1")}>
+                <Plus size={16} aria-hidden /> New Deal</button>
+            : can("contacts") && <button
+                className="btn-primary flex items-center gap-1 text-sm"
+                onClick={() => nav("/contacts")}>
+                <Plus size={16} aria-hidden /> New Contact</button>}
         </header>
         <main className="p-4 md:p-6 max-w-[1500px] mx-auto"><Outlet /></main>
       </div>
       <nav className="md:hidden fixed bottom-0 inset-x-0 bg-[#2E2E2E] text-[#E8E8E8] grid grid-cols-5 py-2 z-20"
            aria-label="Mobile">
-        {MOBILE_NAV.map(([to, label, Icon]) => (
-          <NavLink key={to} to={to} end={to === "/"}
+        {mobile.map((item) => {
+          const Icon = NAV_ICONS[item.id];
+          return <NavLink key={item.id} to={item.path} end={item.path === "/"}
             className={({ isActive }) =>
               `flex flex-col items-center gap-0.5 text-[11px] py-1 ${isActive ? "text-[#00B14F]" : ""}`}>
-            <Icon size={20} aria-hidden />{label}</NavLink>))}
+            <Icon size={20} aria-hidden />{item.label}</NavLink>;
+        })}
         <button aria-label="More navigation" aria-expanded={more}
           className="flex flex-col items-center gap-0.5 text-[11px] py-1"
           onClick={() => setMore(true)}>
@@ -127,18 +210,35 @@ export default function Shell() {
       {more && <div className="md:hidden fixed inset-0 z-30 bg-black/40"
                     role="dialog" aria-modal="true" aria-label="More navigation"
                     onClick={() => setMore(false)}>
-        <nav className="absolute bottom-0 inset-x-0 bg-[#2E2E2E] text-[#E8E8E8] rounded-t-3xl p-4 grid grid-cols-3 gap-2"
+        <nav className="absolute bottom-0 inset-x-0 max-h-[85dvh] overflow-y-auto bg-[#2E2E2E] text-[#E8E8E8] rounded-t-3xl p-4"
              onClick={(e) => e.stopPropagation()}>
-          {NAV.map(([to, label, Icon]) => (
-            <NavLink key={to} to={to} end={to === "/"} onClick={() => setMore(false)}
-              className={({ isActive }) =>
-                `flex flex-col items-center gap-1 rounded-xl px-2 py-3 text-xs ${isActive ? "bg-[#00B14F] text-white" : "hover:bg-[#3D3D3D]"}`}>
-              <Icon size={20} aria-hidden />{label}</NavLink>))}
+          {grouped.map(({ group, items }) => (
+            <div key={group} className="mb-3">
+              <p className="px-1 pb-1.5 text-[11px] font-semibold uppercase
+                            tracking-widest text-[#8A8A8A]">{group}</p>
+              <div className="grid grid-cols-3 gap-2">
+                {items.map((item) => {
+                  const Icon = NAV_ICONS[item.id];
+                  return <NavLink key={item.id} to={item.path}
+                    end={item.path === "/"} onClick={() => setMore(false)}
+                    className={({ isActive }) =>
+                      `flex flex-col items-center gap-1 rounded-xl px-2 py-3 text-xs ${isActive ? "bg-[#00B14F] text-white" : "hover:bg-[#3D3D3D]"}`}>
+                    <Icon size={20} aria-hidden />{item.label}</NavLink>;
+                })}
+              </div>
+            </div>))}
           <button onClick={logout}
-            className="flex flex-col items-center gap-1 rounded-xl px-2 py-3 text-xs hover:bg-[#3D3D3D]">
+            className="flex w-full items-center justify-center gap-2 rounded-xl px-2 py-3 text-xs hover:bg-[#3D3D3D]">
             <LogOut size={20} aria-hidden />Log out</button>
         </nav>
       </div>}
+      {notice && <div role="status"
+          className="fixed bottom-20 md:bottom-4 left-4 right-4 sm:right-auto z-40 card shadow-lg px-4 py-3 text-sm max-w-sm">
+          {notice}
+          <button aria-label="Dismiss notice"
+            className="ml-3 font-semibold text-[#007A38]"
+            onClick={() => setNotice("")}>Dismiss</button>
+        </div>}
       {(canInstall() || hasUpdate()) &&
         <div className="fixed bottom-20 md:bottom-4 right-4 z-40 card shadow-lg p-3 flex items-center gap-3"
              role="status">
