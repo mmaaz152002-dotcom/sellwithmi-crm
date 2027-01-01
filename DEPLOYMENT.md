@@ -12,8 +12,10 @@ notepad .env   # set SECRET_KEY (long random), SEED_OWNER_EMAIL, SEED_OWNER_PASS
 docker compose up --build
 ```
 
-First start builds images, waits for Postgres, runs migrations, seeds owner +
-Khutbif AI / Sellwithmi / Agency Services + labeled sample data. Then open
+First start builds images, waits for Postgres, runs migrations. Deployment
+never seeds or deletes data. First run only, create owner + businesses +
+defaults (no sample data): `docker compose exec backend python -m app.bootstrap`.
+Then open
 **http://localhost:5173** and log in with your seed email/password.
 Mailpit (captured email): http://localhost:8025 · API docs: http://localhost:8000/docs
 
@@ -41,7 +43,7 @@ python -m venv .venv
 .venv\Scripts\pip install -r requirements.txt
 $env:DATABASE_URL="sqlite:///./agency_crm.db"
 .venv\Scripts\alembic upgrade head
-.venv\Scripts\python -m app.seed
+.venv\Scripts\python -m app.bootstrap
 .venv\Scripts\uvicorn app.main:app --reload --port 8000
 # second terminal:
 cd frontend; npm install; npm run dev
@@ -65,13 +67,14 @@ cd frontend; npm install; npm run dev
    strong `SECRET_KEY`, `POSTGRES_PASSWORD`, `SEED_OWNER_*`,
    `COOKIE_SECURE=true`, `FRONTEND_URL=https://crm.yourdomain.com`,
    `CORS_ORIGINS=https://crm.yourdomain.com`,
-   `PUBLIC_BASE_URL=https://crm.yourdomain.com`, `RUN_SEED=true` (first boot only),
+   `PUBLIC_BASE_URL=https://crm.yourdomain.com`,
    `EMAIL_CREDENTIAL_ENCRYPTION_KEY`, `EMAIL_WEBHOOK_SECRET`,
    `OPENROUTER_API_KEY`, VAPID keys.
 5. Start: `docker compose -f docker-compose.prod.yml up -d --build`
    Caddy obtains Let's Encrypt HTTPS automatically. Open https://crm.yourdomain.com
-6. After first login: set `RUN_SEED=false`, change owner password, enable 2FA
-   (Settings → Security), remove sample data (below), invite team.
+6. First run only: `docker compose -f docker-compose.prod.yml exec backend python -m app.bootstrap`
+   (owner + businesses + defaults, no sample data). After first login:
+   change owner password, enable 2FA (Settings → Security), invite team.
 
 ### Updates
 ```bash
@@ -99,14 +102,14 @@ docker compose restart backend worker
 Restore SQLite: stop backend, replace the `.db` file with the backup copy, start.
 **Test a restore before launch** and monthly after.
 
-## Remove sample data
-Seed creates labeled sample contacts/deals/finance/inbox/project so you can
-click around. When ready for real data:
+## Fresh-start reset (manual, one-time)
+Deployment never seeds or deletes data. To wipe ALL business data for a
+fresh start (keeps owner login, businesses, memberships, pipelines/stages,
+exit reasons, finance categories):
 ```bash
-docker compose exec backend python -m app.remove_sample_data        # dry run
-docker compose exec backend python -m app.remove_sample_data --yes  # delete
+docker compose exec backend python -m app.reset_fresh        # dry run, counts only
+docker compose exec backend python -m app.reset_fresh --yes  # delete
 ```
-Businesses, owner, pipelines, products, templates are kept.
 
 ## Health & logs
 - `GET /health` liveness · `GET /health/ready` DB + integration status
@@ -141,14 +144,14 @@ Easypanel settings:
 - Docker Compose File: `docker-compose.easypanel.yml`
 - Enable **Create .env file** and paste the template below (fill secrets).
 - Domain: add your domain, route to service `frontend`, port `5173`, HTTPS on.
-- First deploy with `RUN_SEED=true` (creates owner + sample data), log in,
-  then set `RUN_SEED=false` and redeploy. Remove sample data when ready:
-  run `python -m app.remove_sample_data --yes` in the backend container.
+- Deployment never seeds or deletes data. First run only, in the backend
+  container console: `python -m app.bootstrap` (owner + businesses +
+  defaults, no sample data), then log in. One-time fresh wipe of an
+  existing DB: `python -m app.reset_fresh --yes` (manual only).
 - Redeploys run Alembic migrations automatically on backend startup
-  (entrypoint `alembic upgrade head`), including 0013 finance ledger;
-  keep `RUN_SEED=false` after first boot. Default finance categories
-  are lazy-seeded per business on first ledger/category use and are
-  kept when sample data is removed.
+  (entrypoint `alembic upgrade head` only — no seeding, no deletion).
+  Default finance categories are lazy-seeded per business on first
+  ledger/category use.
 
 ```env
 DOMAIN=crm.yourdomain.com
@@ -159,7 +162,6 @@ SECRET_KEY=<48+ char random>
 SEED_OWNER_EMAIL=you@yourdomain.com
 SEED_OWNER_PASSWORD=<strong-unique-password>
 SEED_OWNER_NAME=Your Name
-RUN_SEED=true
 EMAIL_CREDENTIAL_ENCRYPTION_KEY=<fernet-key>
 EMAIL_WEBHOOK_SECRET=<32+ char random>
 SMTP_HOST=

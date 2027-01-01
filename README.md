@@ -49,7 +49,9 @@ copy .env.example .env   # PowerShell; cp on Mac/Linux. Edit SECRET_KEY + seed p
 docker compose up --build
 # open http://localhost:5173  (Mailpit http://localhost:8025, API docs http://localhost:8000/docs)
 ```
-Migrations + seed run automatically first start. Log in with
+Migrations run automatically; deployment never seeds or deletes data.
+First run only: `docker compose exec backend python -m app.bootstrap`
+(owner + businesses + defaults, no sample data), then log in with
 `SEED_OWNER_EMAIL` / `SEED_OWNER_PASSWORD` from `.env`.
 Full guide + troubleshooting: `DEPLOYMENT.md`.
 
@@ -57,7 +59,7 @@ Full guide + troubleshooting: `DEPLOYMENT.md`.
 ```bash
 cd backend && python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 DATABASE_URL=sqlite:///./agency_crm.db .venv/bin/alembic upgrade head
-DATABASE_URL=sqlite:///./agency_crm.db .venv/bin/python -m app.seed
+DATABASE_URL=sqlite:///./agency_crm.db .venv/bin/python -m app.bootstrap
 DATABASE_URL=sqlite:///./agency_crm.db .venv/bin/uvicorn app.main:app --reload --port 8000
 # second terminal: cd frontend && npm install && npm run dev
 ```
@@ -107,7 +109,7 @@ cd backend && .venv/bin/python -m pytest -q        # 93 tests
 cd frontend && npm run build                        # typecheck + production build
 CRM_URL=http://localhost:8000 CRM_EMAIL=owner@example.com CRM_PASSWORD=... python scripts/e2e_smoke.py
 python scripts/backup.py backups                    # DB backup (pg_dump / SQLite copy)
-docker compose exec backend python -m app.remove_sample_data --yes   # remove sample data
+docker compose exec backend python -m app.reset_fresh --yes   # MANUAL one-time wipe of all business data (keeps login/businesses/defaults)
 ```
 
 ## Architecture

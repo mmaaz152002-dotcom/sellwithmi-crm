@@ -4,7 +4,7 @@
 - [ ] Strong unique `SECRET_KEY`, `POSTGRES_PASSWORD`, seed owner password in `.env` (never committed)
 - [ ] Production: `ENVIRONMENT=production`, `COOKIE_SECURE=true`, HTTPS domain working (Caddy)
 - [ ] Owner password changed after first login; 2FA enabled (Settings → Security); recovery codes saved
-- [ ] Sample data removed (`python -m app.remove_sample_data --yes`) or kept knowingly for training
+- [ ] No sample data exists (deployment never seeds); if resetting an old DB, `python -m app.reset_fresh --yes` run manually once
 - [ ] Team invited with least-privilege roles; finance access only where needed
 - [ ] Backup scheduled + one restore tested; `.env` backed up securely
 

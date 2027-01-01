@@ -5,7 +5,6 @@
 # In Easypanel: Compose service -> Git source -> this repo, branch main,
 # Build Path /, Docker Compose File: docker-compose.easypanel.yml
 # Enable "Create .env file" and paste the variables from DEPLOYMENT.md
-# (Easypanel section). First boot: RUN_SEED=true, then set false + redeploy.
 name: sellwithmi-crm
 
 x-backend-env: &backend-env
@@ -65,7 +64,6 @@ services:
     environment:
       <<: *backend-env
       RUN_MIGRATIONS: "true"
-      RUN_SEED: ${RUN_SEED:-false}
     expose:
       - "8000"
     volumes:
@@ -82,7 +80,6 @@ services:
     environment:
       <<: *backend-env
       RUN_MIGRATIONS: "false"
-      RUN_SEED: "false"
     volumes:
       - uploads:/app/data/uploads
     depends_on:

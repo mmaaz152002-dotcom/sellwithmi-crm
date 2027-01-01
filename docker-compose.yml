@@ -2,7 +2,6 @@
 #   copy .env.example .env   (PowerShell)  /  cp .env.example .env
 #   docker compose up --build
 #   open http://localhost:5173
-# Migrations + seed run automatically on first backend start (RUN_SEED=true).
 # Change SEED_OWNER_PASSWORD + SECRET_KEY in .env before real use.
 name: agency-crm
 services:
@@ -48,7 +47,6 @@ services:
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-crm}:${POSTGRES_PASSWORD:-crm-local-only}@postgres:5432/${POSTGRES_DB:-crm}
       SMTP_HOST: ${SMTP_HOST:-mailpit}
       RUN_MIGRATIONS: "true"
-      RUN_SEED: ${RUN_SEED:-true}
       UPLOAD_DATA_DIR: /app/data/uploads
     ports: ["${BACKEND_PORT:-8000}:8000"]
     volumes: [uploads:/app/data/uploads]
@@ -64,7 +62,6 @@ services:
     environment:
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-crm}:${POSTGRES_PASSWORD:-crm-local-only}@postgres:5432/${POSTGRES_DB:-crm}
       RUN_MIGRATIONS: "false"
-      RUN_SEED: "false"
       UPLOAD_DATA_DIR: /app/data/uploads
     volumes: [uploads:/app/data/uploads]
     depends_on:

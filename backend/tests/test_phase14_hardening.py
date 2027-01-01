@@ -93,9 +93,9 @@ def test_login_rate_limit():
     assert 429 in codes
     from app.main import _hits; _hits.clear()  # don't poison later phase files
 
-def test_remove_sample_data_dry_run():
+def test_reset_fresh_dry_run():
     import subprocess, sys
-    r = subprocess.run([sys.executable, "-m", "app.remove_sample_data"],
+    r = subprocess.run([sys.executable, "-m", "app.reset_fresh"],
                        capture_output=True, text=True, cwd=os.path.join(os.path.dirname(__file__), ".."),
                        env={**os.environ})
     assert r.returncode == 0, r.stderr

@@ -19,8 +19,6 @@ if [ "$RUN_MIGRATIONS" = "true" ]; then
   echo "Running migrations..."
   alembic upgrade head
 fi
-if [ "$RUN_SEED" = "true" ]; then
-  echo "Seeding owner + businesses + sample data (idempotent)..."
-  python -m app.seed
-fi
+# Deployment NEVER seeds or deletes data. First run only, manually:
+#   python -m app.bootstrap   (owner + businesses + defaults, no samples)
 exec "$@"

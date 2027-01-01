@@ -58,7 +58,6 @@ services:
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-crm}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-crm}
       ENVIRONMENT: production
       RUN_MIGRATIONS: "true"
-      RUN_SEED: ${RUN_SEED:-false}
       UPLOAD_DATA_DIR: /app/data/uploads
     volumes: [uploads:/app/data/uploads]
     depends_on:
@@ -72,7 +71,6 @@ services:
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-crm}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-crm}
       ENVIRONMENT: production
       RUN_MIGRATIONS: "false"
-      RUN_SEED: "false"
       UPLOAD_DATA_DIR: /app/data/uploads
     volumes: [uploads:/app/data/uploads]
     depends_on:

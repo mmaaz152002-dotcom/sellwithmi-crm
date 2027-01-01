@@ -100,7 +100,7 @@ Contact/Company → Deal (sales Kanban, product line items with prices)
 - Backend tests: `cd backend && .venv/bin/python -m pytest -q`
 - Frontend build/typecheck: `cd frontend && npm run build`
 - Migrations: `cd backend && DATABASE_URL=<url> .venv/bin/alembic upgrade head`
-- Seed data: `cd backend && DATABASE_URL=<url> .venv/bin/python -m app.seed`
+- Bootstrap (manual first run only, never on deploy): `cd backend && DATABASE_URL=<url> .venv/bin/python -m app.bootstrap` (owner + businesses + defaults, no samples). One-time fresh wipe: `python -m app.reset_fresh --yes` (manual only).
 
 ## Repo map
 
@@ -108,7 +108,7 @@ Contact/Company → Deal (sales Kanban, product line items with prices)
   `permissions.py`, `security.py`, `schemas.py`, `deps.py`, `audit.py`,
   `routers/auth.py`, `routers/admin_logs.py` (+ `system_log_service.py` capture/redaction/retention),
   `routers/businesses.py`, `routers/contacts.py`, `routers/deals.py`,
-  `routers/finance.py` (+ `finance_ledger.py` ledger/categories/analytics aggregates, `finance_import.py` CSV/XLSX parser), `routers/analytics.py`, `routers/email.py`, `routers/email_connections.py` (+ `email_connections_service.py`), `routers/inbox.py`, `routers/automations.py`, `routers/projects.py`, `email_service.py`, `inbox_service.py`, `automation_service.py`, `project_service.py` (templates/tasks/recurring/overdue scan), `seed.py`, `worker.py` (email queue + replies + mailbox sync + automations + overdue tasks)
+  `routers/finance.py` (+ `finance_ledger.py` ledger/categories/analytics aggregates, `finance_import.py` CSV/XLSX parser), `routers/analytics.py`, `routers/email.py`, `routers/email_connections.py` (+ `email_connections_service.py`), `routers/inbox.py`, `routers/automations.py`, `routers/projects.py`, `email_service.py`, `inbox_service.py`, `automation_service.py`, `project_service.py` (templates/tasks/recurring/overdue scan), `bootstrap.py` (manual), `reset_fresh.py` (manual wipe), `worker.py` (email queue + replies + mailbox sync + automations + overdue tasks)
 - `backend/alembic/` migrations; `backend/tests/` pytest suite
 - `frontend/src/` — `main.tsx`, `components/Shell.tsx` (+NavGuard, `lib/navigation.ts` nav matrix), `pages/` (Dashboard (+Insights/funnel/lost/forecast),
   Contacts, Pipeline (+Products/ContactDeals), Finance (+ContactFinance), Email, Inbox, Automations, Projects (+ContactProjects/TaskDrawer),
@@ -120,6 +120,19 @@ Contact/Company → Deal (sales Kanban, product line items with prices)
 
 ## Current status
 
+- Fresh-start / no auto-seed (2027-01-01): deployment NEVER seeds or
+  deletes data — entrypoint = wait DB + migrations only, RUN_SEED removed
+  from entrypoint/compose/.env.example, app.seed + sample generation +
+  app.remove_sample_data deleted. Manual first run: `python -m
+  app.bootstrap` (owner from SEED_OWNER_* + 3 businesses + memberships +
+  default pipelines/stages, exit reasons, finance categories; no sample
+  records). One-time wipe of existing DB: `python -m app.reset_fresh`
+  dry-run counts, `--yes` deletes ALL business data in one transaction
+  (child-first FK order, self-refs nulled) keeping users/login,
+  businesses, memberships, pipelines/stages, exit reasons, finance
+  categories, log settings, sessions. Verify: redeploy (no data change),
+  backend console reset dry-run then --yes, refresh -> empty CRM,
+  dashboard zeros, pipelines present.
 - Professional campaign UI + paced sending (2027-01-01, not pushed):
   wizard Audience -> Content (block editor) -> Schedule -> Review in
   components/Campaigns.tsx; audience builder lists/tags/segments/
