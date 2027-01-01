@@ -325,6 +325,51 @@ must exist, stop_sequence blank = all, empty branch conditions and
 zero wait are publish errors). Draft/paused saves keep structural-only
 validation so the canvas can autosave work-in-progress; create/PATCH with
 status=active (publish, incl. list toggle) is blocked 422 until valid.
+Visual builder Phase B: new actions send_custom_email (subject+body
+required, same queued automation_email job/suppression/caps path as
+send_email, never a template), mark_deal_won (configured Won stage or the
+deal pipeline's first is_won stage via the normal move/history/events),
+mark_deal_lost (exit_reason_id/name or exit_category required and
+business-validated; writes DealExit + deal fields + deal_lost event; the
+move_deal-to-Lost ban is unchanged), goal, end. Conditions gain nested
+AND/OR groups ({match, conditions[], groups[]}, group-as-row also accepted)
+and fields tag/list (+ids), lifecycle, score, custom.<key> (scalar JSON
+values parse correctly), deal_stage/stage_name, deal_value_minor,
+subscription_status (contact subscriptions), email_activity
+(sent/opened/clicked/replied/bounced) + open/click/reply counts,
+reply_classification (context, else latest conversation), product_owned
+(live subscription or won-deal line item; product/product_id include it).
+Wait config modes: delay (legacy days/hours), until (ISO datetime; past =
+continue immediately at runtime, publish error), event
+({event: reply|open|click|tag, tag_id/tag_name?, classification?,
+timeout_days/hours, event_steps[], timeout_steps[]}); waiting state is
+enrollment/run context _wait + enrollment.due_at=timeout (no migration,
+legacy waits unchanged). emit_event resumes matching waiting enrollments
+(same business + contact/deal + tag/classification filters, paused
+automations skipped) running event_steps then the steps after the wait,
+before fresh triggers fire; process_due_automations runs timeout_steps
+then merges back. Goal nodes anywhere in the steps tree are global exit
+conditions checked before every step and at queue end: run status
+goal_met, enrollment completed, context _exit_reason=goal_met (stats
+goal_met); empty goal conditions never fire and block publish. End stops
+the run completed/_exit_reason=ended. Multi-trigger: API triggers[]
+[{trigger_type, trigger_config}] any-of, stored in trigger_config JSON
+under "triggers" (no migration); trigger_type/trigger_config columns
+mirror the first trigger, serialize strips the stored key and exposes
+triggers[] (legacy single -> one item; status-only PATCH preserves the
+list; replacing trigger_type/config without triggers resets to single).
+emit_event, scheduled scans (per scheduled trigger entry) and the public
+webhook endpoint match any-of; trigger config id checks are authoritative
+over stored picker names (contexts often carry ids only). Publish
+validation additionally blocks: unreachable steps after End in a column,
+empty branch (both columns empty; one empty column merging back is
+valid), missing trigger/condition references (tag/list/form/pipeline/
+stage/product/custom-field/classification/subscription/email-activity
+values), self-trigger loops (tag/list/lifecycle/stage re-fire; runtime
+depth/step guards remain), wait-event without timeout, past wait-until,
+goal without conditions, send_custom_email without subject/body,
+mark_deal_lost without exit reason. All errors node-pinned via step_path
+(event/timeout columns included); drafts keep structural-only autosave.
 
 Projects & tasks (Phase 10): project_service.py + routers/projects.py,
 migration 0008. Projects business-scoped (projects.view/edit), linked
@@ -715,6 +760,134 @@ Management permission api_keys.manage (owner/admin only).
   do not get the business footer/signature.
 
 
+## Email block editor (2027-01-01, migration 0019)
+
+- Design JSON (version 1, `app/email_design.py`) is the source of truth;
+  `body_html`/`body_text` remain the compiled output so sending is
+  unchanged. `design_json`+`preheader` on `email_templates`,
+  `email_campaigns`, `sequence_steps` (+`design_json_b`);
+  `design_json` (lite) on `business_email_footers`/
+  `user_business_signatures`; automation send-email/send_custom_email
+  carry `design_json` in step config JSON. Every save endpoint
+  re-compiles server-side (client HTML never trusted); invalid design
+  (incl. image without alt) = 422.
+- Blocks: section 1/2/3 columns, heading, rich text, image, button,
+  divider, spacer, social, product/deal card, raw HTML, locked footer
+  (auto-appended in full mode; signed unsubscribe still added exactly
+  once by apply_tracking after it). Style per block/section:
+  background/border color+width/radius/padding/alignment/width.
+  Conditional blocks {kind:tag|lifecycle,value,negate} compile to
+  `<!--crm-cond:...-->` / `[[crm-cond:...]]` markers evaluated per
+  recipient in `email_service.evaluate_conditionals` (render_email, so
+  preview and send agree); markers never reach the inbox. Variables
+  `{{name|fallback}}` pass through compilation.
+- Compiler: full HTML document, table layout, inline CSS, Outlook VML
+  buttons (`v:roundrect` + mso-hide fallback), responsive stacking
+  (`.crm-col` @media 620px), dark-mode meta + media query, hidden
+  preheader, auto plain text. Lite mode = fragment, no footer/preheader
+  (inbox footer/signature). Signature/business-footer/unsubscribe are
+  inserted before `</body>` (signature above the locked design footer).
+- Sanitizer extended for email documents: html/head/meta/body, table
+  attrs, class, style property allowlist (no url()/expression), inert
+  `<style>` only (no @import/url), generated VML/cond comments only.
+  Scripts/forms/iframes/handlers/javascript: never survive.
+- API (`routers/email_design.py`, business-scoped): POST
+  `.../email/design/compile` {design|design_json,subject,lite} ->
+  compiled html/text/preheader + checks (subject length/spam/caps,
+  link syntax/placeholder — never fetched, SSRF — image alt/width,
+  HTML size vs Gmail ~102KB clip, contrast, heading order);
+  GET `.../email/design/starters` (announcement/newsletter/product
+  launch/cold plain); GET/PUT `.../email/brand-kit` (one per business:
+  logo/colors/font/button defaults; PUT settings.edit or
+  email.accounts.manage); CRUD `.../email/saved-blocks` (creator or
+  manager deletes); GET/POST/DELETE `.../email/media`; GET
+  `.../email/design-versions?entity_type=&entity_id=` + POST
+  `.../design-versions/{id}/restore` (returns payload, editor applies).
+  View = email/inbox viewers; create = email.edit or inbox.send/edit.
+  Preview/test-send accept `design_json` and compile server-side.
+- Media: upload requires alt_text, max 5MB, content-validated raster
+  only (PNG/JPEG/WebP/GIF; SVG rejected), Pillow resize to max 1600px
+  wide + recompress + metadata strip (Pillow==13.0.0 pinned), generated
+  storage key under UPLOAD_DATA_DIR/email-media/<business>/ (uploads
+  volume in compose), business-scoped list/delete, public serving at
+  `/api/v1/public/email-media/{id}.{ext}?t=<HMAC>` (unguessable id +
+  token, nosniff + CSP sandbox + immutable cache) so email clients can
+  load images. Public URL uses PUBLIC_BASE_URL — must be the real
+  public domain in production or images break in inboxes.
+- Versions: `email_design_versions` snapshot on template/campaign/
+  sequence/footer/signature save, capped 20 per entity (pruned).
+  Sequence snapshot stores the steps' design list as JSON.
+
+## Professional campaigns + paced sending (2027-01-01, migration 0020)
+
+- Schema: `email_campaigns` + audience_json (full builder; legacy
+  audience_type/id/exclude_* kept as mirror), audience_mode
+  snapshot|dynamic, audience_count/snapshot_at, send_mode
+  immediate|scheduled|paced, pace_per_day/start_date (local YYYY-MM-DD)/
+  time (HH:MM)/timezone (default Europe/Budapest, else business tz)/
+  weekdays_only/spread_hours (0=burst)/ramp_amount/ramp_percent/cap,
+  launched_at/completed_at/archived_at/test_sent_at/to.
+  `campaign_recipients` queue: business/campaign/contact, lowercased
+  email+name snapshot, status pending|sending|sent|delivered|bounced|
+  complained|failed|skipped_suppressed|skipped_status|cancelled,
+  scheduled_for, position, variant, email_send_id, attempts/claimed_at/
+  sent_at; unique campaign+contact and campaign+email (idempotent
+  launch/dynamic refresh). `email_events` open/click with url +
+  UA-derived device/client for reports. `email_suppressions.campaign_id`
+  attribution (unsubscribe/bounce/complaint). `email_sends` +
+  scheduled_for/delivered_at/bounced_at.
+- Pace math (`app/campaign_service.py`, mirrored in frontend
+  lib/campaignPace.ts): cap(day)=round(base*(1+ramp%/100)^day)+ramp_amount
+  *day clamped to pace_cap; weekdays-only skips Sat/Sun in plan tz;
+  spread distributes the day batch evenly over N hours from start time;
+  wall-clock start preserved across DST (zoneinfo per-date, offsets in
+  UTC). 20k@1k/day = 20 sending days. Account daily/warmup cap
+  (effective_daily_cap forecast per date) is a second ceiling — lower
+  wins in estimate, snapshot schedule and worker.
+- Audience builder: include union of all-subscribed/lists/tags/segments,
+  then lifecycle + custom filter AND (segment-style fields to SQL,
+  custom:<key> over custom-field values, match all/any); exclusions
+  tags/lists/segments/lifecycle/already-sent campaigns; suppressed +
+  non-subscribed always removed. Breakdown buckets mutually exclusive
+  (matched, duplicates_removed, excluded_by_rules, already_sent,
+  unsubscribed, suppressed, ineligible_status, duplicate_email, final).
+  All refs validated business-scoped (422). Snapshot freezes recipients
+  at launch; dynamic re-resolves on each worker run while sending (new
+  matches join, pending leavers cancelled, pace caps still apply).
+- Engine (`process_campaign_job`, injectable `at` for tests): backfills
+  recipient rows for legacy queued sends; recovers stale claims (>15m,
+  already-sent sends never resent); due = pending + scheduled_for<=now,
+  batch 1000, atomic pending->sending claim (parallel/restarted workers
+  cannot double-send; EmailSend dedupe_key is the second guard);
+  suppression (contact + snapshot email)/bad status rechecked at send
+  time -> skipped_*; campaign pace cap today (plan tz day) AND account
+  cap today both enforced, overflow deferred to next eligible day start
+  (never exceeded); job rescheduled to next batch; status
+  scheduled->sending->sent (+completed_at), pause (worker skips),
+  resume (job re-queued), cancel remaining (pending -> cancelled, sent
+  kept), edit pace recomputes unsent scheduled_for honoring sent-today
+  (future start dates are not charged today's cap). Completion creates a
+  deduped in-app notification for the creator; send failures log to
+  Admin Logs via _deliver plus a completion warning summary.
+- API (business-scoped; view=email.view, create/edit/duplicate/archive=
+  email.edit, launch/pause/resume/cancel/pace/test-send=email.send):
+  GET campaigns?search=&status=&archived= (rates + progress
+  sent/remaining/next_batch_at/eta_finish_at/caps), GET campaigns/{id},
+  POST campaigns/audience-preview|audience-count (count+breakdown),
+  POST campaigns/pace-preview (sending_days/finish/batches/account cap),
+  POST campaigns/{id}/send (launch snapshot; 409 if already launched),
+  pause|resume|cancel, PATCH campaigns/{id}/pace, duplicate, archive|
+  unarchive (409 while sending), POST campaigns/{id}/test-send (records
+  test_sent_at/to), GET campaigns/{id}/review (identity/audience/pace/
+  subject+preheader/spam/link/image/content/test/DNS checklist, blocking
+  flags, ready), GET campaigns/{id}/report (funnel audience->sent->
+  delivered->opened->clicked, per-day cohort sent/delivered/opened/
+  clicked/bounced in plan tz, top links + unique recipients,
+  device/client, failures), GET campaigns/{id}/recipients paginated
+  (page/page_size 25|50|100, status+search). Open/click tracking records
+  email_events with UA; unsubscribe attributes to the latest campaign
+  send; bounce/delivered webhooks sync recipient status + timestamps.
+
 ## Admin system logs (2027-01-01, migration 0016)
 
 - `system_logs` is the diagnostic error/warning store for owner/admin;
@@ -848,3 +1021,112 @@ Management permission api_keys.manage (owner/admin only).
   fallback_excerpt:<chosen messages excerpt>, ...}` — never fake AI
   text; budget/rate/provider failures keep the usual 402/429/502.
   Audited as `inbox.ai_summary` (mode/counts only, no content).
+
+## Scalability hardening (2027-01-01, migration 0018)
+
+- Pagination contract (clean break, all internal callers updated):
+  `?page>=1&page_size=25|50|100` (default 25, other sizes 422) ->
+  `{items,total,page,page_size}` for contacts (business + all),
+  companies (business + all), deals list, inbox conversations
+  (business + all; also keeps `conversations` alias + aggregate
+  `unread_count`), segment contacts. Finance ledger keeps its
+  existing limit/offset. Public API cursor contract unchanged.
+  Helpers in `app/pagination.py`.
+- Pipeline board is paginated per stage: each column returns one page
+  of cards plus full filtered stage `count`/`total`, full-stage
+  MRR/one-time totals, `page`, `page_size`, `has_more`;
+  `?stage_id=&page=` fetches the next page for one column.
+- Bulk contacts accept `{ids:[...]}` (max 500) OR
+  `{select_all_matching:true, filter:{search,tag_id,list_id,lifecycle,
+  segment_id}}`; the filter is resolved server-side, business-scoped,
+  processed in chunks of 500. Same payload shape for
+  `contacts-export-selected`.
+- Serializers batch-preload (constant queries per page, guarded by a
+  query-count test): contacts tags/lists/custom fields/company,
+  companies contact counts, deals contact/company/owner/stage/tags/
+  line items, inbox contact/deal/assignee + latest-message snippet
+  via `row_number()`. Tag/list/segment/audience filters compile to
+  SQL (`EXISTS`/`NOT EXISTS`, segment conditions to SQL); campaign
+  audience-count is a SQL count, suppression is an anti-join.
+- Indexes: 34 composite indexes for hot filters declared in
+  `app.models.COMPOSITE_INDEXES` (so `create_all` matches migrated
+  DBs) and created by Alembic `0018`. Postgres-only, dialect-guarded:
+  `pg_trgm` extension + GIN trigram indexes on lowercased contact
+  name/email, company name/domain, deal title/description,
+  conversation subject/participant. Search uses escaped
+  `lower(col) LIKE` so trigram applies on Postgres and LIKE is the
+  SQLite fallback.
+- CSV import is a background job (`import_jobs`, migration 0018):
+  upload streams to disk (50 MB cap, no row cap), returns 202;
+  FastAPI BackgroundTasks processes it, worker picks up queued jobs;
+  claim via `queued->running` update prevents double-processing.
+  Streaming `csv.DictReader` parse, 500-row chunks, batched duplicate
+  lookup (external id -> email -> phone, incl. soft-deleted restore),
+  per-chunk progress/counts commit, capped stored errors +
+  `GET .../contacts/import/{job_id}/errors.csv` report. Poll
+  `GET .../contacts/import/{job_id}`. Export streams CSV in
+  500-row batches (own session), never materializes the full file.
+- Dashboard/funnel: column-only rows instead of ORM hydration,
+  display names preloaded once (was a `db.get` per payment/deal row),
+  finance summary/analytics reuse dashboard-loaded rows via
+  `preloaded=`, single-pass month bucketing, funnel history grouped
+  in one pass. No dashboard cache: after these fixes only the
+  all-businesses dashboard exceeds ~500 ms p95 on SQLite (see
+  AGENTS.md load numbers); revisit cache if Postgres numbers demand.
+- Load test: `scripts/load_test.py` (not in pytest suite). Seeds
+  20k contacts/3 businesses, 5k deals, 50k sends, 50k conversations,
+  100k timeline events via bulk inserts; measures p50/p95 through the
+  real app. Postgres via `LOAD_TEST_DATABASE_URL` +
+  `LOAD_TEST_ALLOW_RESET=1` (drops tables; creates trigram indexes),
+  else temporary SQLite with caveat. Numbers in AGENTS.md.
+
+## Contacts bulk operations (2027-01-01)
+
+- Endpoints: `POST /api/v1/businesses/{id}/contacts/bulk` (strict:
+  permission/target/confirm errors are HTTP errors) and
+  `POST /api/v1/contacts/bulk` (all-businesses: selection grouped by
+  business, action applied per group under that business's membership;
+  one group failing never blocks the others). Export mirrors this:
+  `contacts-export-selected` per business and
+  `POST /api/v1/contacts-export-selected` for All (businesses without
+  `contacts.view` excluded, CSV gains a `business_name` column, each
+  exported business audited with its count).
+- Payload: `{ids | selections:[{id,business_id}] | groups:[{business_id,
+  ids}] | select_all_matching+filter, action, params,
+  params_by_business?}`; legacy flat `tag_id/list_id/owner_user_id/
+  confirm_count` still accepted (params wins). Filter mode
+  `{filter, action, params}` resolves server-side in 500-row chunks;
+  explicit ids capped at 5000. `params_by_business` overrides params per
+  business for business-specific targets (owner/pipeline/automation/
+  sequence) in an All selection.
+- Actions: `add_tag/remove_tag/add_list/remove_list` (by id or name;
+  name inline-creates on add, per business), `set_lifecycle`,
+  `assign_owner` (+`clear_owner`), `set_email_status`, `set_consent`,
+  `add_to_pipeline` (pipeline+open stage, `skip_existing_open` default
+  true, deal + stage history + timeline), `enroll_automation`
+  (skips active/waiting enrollment, respects re-entry policy),
+  `enroll_sequence` (active sequence only; customer/suppressed/
+  already-enrolled skipped), `stop_sequence` (optional sequence_id,
+  absent = all), `delete` (soft; stops sequences/automations).
+- Permissions per business per action: contacts.edit (organize),
+  email.edit (email status/consent), deals.edit (pipeline),
+  automations.edit, email.send (sequences), contacts.delete.
+- Partial report always: `{ok, action, count=succeeded, requested,
+  succeeded, skipped, failed, reasons{reason:count}, groups[per-business
+  report incl. capped errors], succeeded_ids (cap 5000)}`. Skipped =
+  idempotent no-op/guardrail (already_tagged, existing_open_deal,
+  cannot_resubscribe, ...); failed = not_found/no_access/permission/
+  invalid target for that group. One `contact.bulk.<action>` audit per
+  business with requested/succeeded/skipped/failed + reasons.
+- Guardrails: bulk email status only subscribed/pending/unsubscribed/
+  suppressed (bounced/complained are system outcomes); a bad status is
+  never bulk-resubscribed; unsubscribe/suppress writes a suppression and
+  stops sequences. Consent granted requires `consent_source` and a
+  sendable contact; withdrawn/denied unsubscribes + suppresses.
+- Large delete confirm: delete with select-all-matching or >50 contacts
+  requires `params.confirm_count` exactly equal to the total requested
+  (across all groups in All mode), else 422 `confirm_count_required`.
+- Automation events without flooding: tag/list/lifecycle/deal events are
+  emitted per changed contact only when an active automation triggers on
+  that event (or a waiting enrollment could resume on tag_added),
+  checked once per bulk call; timeline entries are always written.

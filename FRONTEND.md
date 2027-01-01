@@ -224,7 +224,7 @@ key chart data.
   native HTML is insufficient, keyboard support for dialogs/menus/Kanban
   alternative, reduced-motion respected.
 
-Automations (Phase 9 + visual builder Phase A): /automations is
+Automations (Phase 9 + visual builder Phase A+B): /automations is
 single-business only (business switcher prompt in All view). Tabs:
 Automations list (trigger/steps/stats, status badge, publish/pause, clone,
 delete with confirm), Template gallery (7 templates; clone opens the canvas
@@ -235,14 +235,25 @@ lib/automationGraph.ts steps<->graph conversion — steps JSON stays the
 storage/execution format, round-trip lossless incl. unknown config keys,
 covered by scripts/automation-graph.test.mjs via `npm run test:graph`):
 dotted background, pan/zoom, minimap, fit-view, top-down auto-layout,
-trigger node, entry-condition gate, color-coded step cards (icon/title/
-summary), branch Yes-green/No-red columns merging back, "+" insert palette
-on every connector. Click a node for the config drawer with real form
+trigger node (any-of multi-trigger summary), entry-condition gate,
+color-coded step cards (icon/title/summary), branch Yes-green/No-red and
+wait-for-event Event-green/Timeout-red columns merging back, "+" grouped
+insert palette on every connector (Email template/custom/enroll-stop
+sequence, Contact tag/list/lifecycle/score/owner/custom, Deal
+create/move/won/lost/next action, Task create/notify, Flow
+wait/condition/goal-exit/end, Integrations webhook/AI; ACTION_GROUPS in
+lib/automationGraph.ts). Click a node for the config drawer with real form
 fields per type (tag/list picker with inline create, shared-template picker
-+ preview or custom email, pipeline/stage, sequence, owner/assignee,
-custom field, wait presets+duration, condition rows match all/any, webhook,
-AI) — no raw JSON anywhere; trigger drawer holds trigger config pickers,
-entry conditions, re-entry/cooldown, webhook secret (shown once/regenerate).
++ preview, custom email subject/body, pipeline/stage, exit-reason picker
+for mark-lost, sequence, owner/assignee, custom field, wait fixed/until
+datetime/wait-for-event reply-open-click-tag with timeout, condition
+builder AND/OR rows + nested groups with value pickers for
+tag/list/lifecycle/deal stage/product owned/classification/subscription
+status/email activity, goal conditions, webhook, AI) — no raw JSON
+anywhere; trigger drawer holds the any-of trigger list (add/remove, each
+with tag/form/pipeline-stage/classification/list/lifecycle config
+pickers), entry conditions, re-entry/cooldown, webhook secret (shown
+once/regenerate). List cards show multi-triggers and goal-met counts.
 Drag reorders within a column (move up/down buttons too), duplicate/delete,
 undo/redo (Ctrl+Z/Y), debounced autosave draft with status indicator
 (autosave never changes publish status; pause always allowed first),
@@ -448,6 +459,67 @@ state until hidden; never persisted in frontend storage.
   signature then footer appended exactly once, campaign unsubscribe
   automatic and never duplicated.
 
+## Email block editor (2027-01-01)
+
+- Shared `components/EmailBlockEditor.tsx` (+ pure `lib/emailDesign.ts`,
+  node tests `npm run test:email-design`): used by campaign form,
+  sequence steps, template form, automation send-email/custom-email
+  drawer (full mode) and business footer + my signature (lite mode:
+  no footer/preheader/starters). Inbox reply/compose stays plain text;
+  templates inserted there render from the same compiled bodies.
+- Canvas: palette (section 1/2/3 col, heading, text, image, button,
+  divider, spacer, social, product/deal card with product picker, HTML
+  block), drag reorder + up/down, duplicate/delete (footer locked),
+  save-as-saved-block, per-block/section settings (background/border/
+  radius/padding/alignment/width), conditional show-if (tag/lifecycle,
+  invert), image upload/media library (alt required) or URL + link
+  wrap, UTM builder on links.
+- Rich text: contentEditable + toolbar (email-safe fonts, size, H1-H3/
+  paragraph/quote, bold/italic/underline/strike, color/highlight,
+  lists, alignment, line height, link+UTM, clear formatting,
+  undo/redo; paste as plain text). No new dependency; server sanitizes.
+- Subject helper (length/spam/caps warnings), variable picker with
+  fallback, preheader + email settings, brand kit apply/edit + logo
+  insert, saved blocks insert/delete, starter templates, raw-HTML mode
+  toggle + HTML import as block, preview desktop/mobile/dark (dark
+  forces the compiled media query) + plain text + send test, checks
+  tab (warnings, link checker, HTML size).
+- Design compiles server-side (debounced) — preview/checks match sent
+  mail; parent forms persist design_json + compiled html/text.
+  Undo/redo history, autosave draft for existing template/campaign
+  (PATCH, status untouched), localStorage draft for new template/
+  campaign, version history restore when entity id is known.
+
+## Professional campaigns + paced sending (2027-01-01)
+
+- `components/Campaigns.tsx` (Email -> Campaigns): list with search,
+  status filter chips, archived toggle, status chips, audience +
+  sent/open/click/bounce/unsubscribe counts+rates, progress bar
+  (sent/remaining/next batch/ETA), Report/Edit/Pause/Resume/Edit pace/
+  Cancel remaining/Duplicate/Archive actions.
+- Wizard Audience -> Content -> Schedule -> Review: name + sender
+  identity; audience builder (all subscribed, list/tag/segment chips,
+  lifecycle, custom-filter rows incl. custom fields, exclusions
+  tags/lists/lifecycle/already-sent campaigns, always-on suppression
+  note) with live count + breakdown panel and snapshot/dynamic choice;
+  content step is the shared block editor + recipient preview + A/B
+  subject; schedule Immediate/Scheduled/Paced daily (per-day, start
+  date/time, timezone default Europe/Budapest/business, weekdays-only,
+  burst vs spread hours, ramp +N/+% + cap) with live finish estimate
+  (lib/campaignPace.ts mirrors server rules, node tests
+  `npm run test:campaign-pace`; pace-preview API confirms account-cap
+  lower-wins); review checklist (identity/audience/pace/subject+
+  preheader/spam/links/images/test email/DNS) with test-send, then an
+  exact launch confirmation modal (recipients, removals, sender,
+  subject, pace, finish date). Draft save at any step; editor autosave
+  for existing drafts.
+- Detail/report: KPI cards, progress + caps today, funnel bars,
+  per-day sent/opened/clicked chart, top links, device/client (empty
+  state until events exist), recent failures (full detail in Logs),
+  paginated recipient activity with status/search. Edit-pace modal for
+  launched/paused campaigns reuses the schedule fields with remaining
+  count. Report/list poll while sending (15-20s).
+
 ## Admin Logs UI (2027-01-01)
 
 - Settings -> Logs tab, owner/admin in All Businesses only: counts,
@@ -570,3 +642,56 @@ state until hidden; never persisted in frontend storage.
   The All-Businesses funnel is non-compact again so its CSV export
   survives; forecast stays on the dashboard. No duplicate compact
   lost/AI cards elsewhere on the dashboard.
+
+## Scalability hardening (2027-01-01)
+
+- Shared `components/Pagination.tsx` (Logs pattern: showing range,
+  25/50/100 per-page select, Previous/Next, page x of y) +
+  `Paginated<T>` in `lib/api.ts`. Contacts (business + all),
+  companies, inbox thread list use server pagination; page resets on
+  business/filter/search change.
+- Contacts selection: header checkbox selects the page; when the page
+  is fully selected and total is larger, "Select all N matching"
+  switches to `selectAllMatching` with the captured filter payload
+  `{search,lifecycle,tag_id,list_id,segment_id}` sent to bulk/export
+  endpoints. Selection clears on filter/business change, survives
+  page changes.
+- Pipeline board loads page 1 per stage; each column has
+  "Load more (x of total)" fetching that stage's next page and
+  appending de-duplicated cards. List view shows loaded board cards.
+- CSV import modal: reads only the first 64 KB to guess headers,
+  uploads, then polls the import job every 1s showing
+  processed/total + created/updated/skipped/error counts, first
+  errors, and an error-report CSV download. No row limit copy.
+- Known limitation: contact/company pickers (deal form, finance,
+  automations, projects, email, inbox compose, templates, AI) fetch
+  the first 100 (`page_size=100`); searchable server pickers are a
+  follow-up if a business outgrows that.
+
+## Contacts bulk operations (2027-01-01)
+
+- Selection works in a single business and in All Businesses: header
+  checkbox selects the page (indeterminate state, keeps other pages'
+  selections), row click toggles, shift-click applies the toggle to the
+  range from the last clicked row, "Select all N matching" switches to
+  the captured filter, Clear resets. Selection survives page changes,
+  clears on filter/business change; in select-all-matching mode clicking
+  a row materializes the visible page as an explicit selection.
+- Sticky bulk bar (`components/ContactBulkBar.tsx`) with count (plus
+  per-business breakdown in All) and grouped menus Organize / Engage /
+  Danger. Organize: add/remove tags + lists (searchable picker, inline
+  create on add; by name so All mode creates per business), lifecycle,
+  owner, export selected/filtered CSV. Engage: add to pipeline
+  (pipeline + open stage, skip-existing-open checkbox, optional title),
+  enroll automation, enroll/stop sequence, email status, consent
+  (source required when granting). Danger: soft delete with count;
+  type-the-count confirmation when select-all-matching or >50.
+- Owner/pipeline/automation/sequence targets are business-specific: in
+  All mode those menu items enable only when the explicit selection is
+  from one business (explained in the menu otherwise); universal
+  actions run grouped per business server-side.
+- Progress spinner while the bulk call runs; result toast shows
+  succeeded/skipped/failed with humanized reasons and per-business
+  breakdown (auto-dismisses only on clean success). Selection is
+  preserved after actions so they can be chained; after delete, deleted
+  contacts drop out (select-all-matching clears when fully deleted).

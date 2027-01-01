@@ -1,15 +1,17 @@
 import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Mail, Pause, Play, Plus, Send, ShieldCheck, Trash2, X } from "lucide-react";
-import { api } from "../lib/api";
+import { api, type Paginated } from "../lib/api";
 import { useAuth } from "../lib/auth";
 import { PersonalizeBox } from "../components/Ai";
 import { EmailSettingsBanner } from "../components/EmailConnections";
 import { AvailableIdentity, useAvailableIdentities } from "../lib/email";
 import {
   EmailPreviewPanel, FooterSignatureSettings, TemplatePurpose,
-  TemplatesManager, VariableChips, insertIntoField,
+  TemplatesManager,
 } from "../components/EmailTemplates";
+import { EmailBlockEditor, type EditorValue } from "../components/EmailBlockEditor";
+import { CampaignsTab } from "../components/Campaigns";
 
 type Account = { id: string; name: string; host: string; port: number; username?: string;
   has_password: boolean; use_tls: boolean; use_ssl: boolean; from_name: string;
@@ -22,13 +24,10 @@ type Domain = { id: string; domain: string; dkim_selector: string; spf_status: s
   last_checked_at?: string };
 type Stats = { total: number; sent: number; delivered: number; opened: number;
   clicked: number; replied: number; bounced: number; failed: number; skipped: number };
-type Campaign = { id: string; name: string; status: string; sending_account_id?: string;
-  subject: string; subject_b?: string; body_html: string; body_text: string;
-  audience_type: string; audience_id?: string; scheduled_at?: string; source?: string;
-  stats: Stats & { unsubscribed: number } };
 type Step = { id: string; delay_days: number; delay_hours: number; subject: string;
   body_html: string; body_text: string; subject_b?: string; body_html_b?: string;
-  body_text_b?: string; ab_split_percent: number; stats: Stats;
+  body_text_b?: string; design_json?: string | null; preheader?: string | null;
+  ab_split_percent: number; stats: Stats;
   variant_a: Stats; variant_b: Stats };
 type Sequence = { id: string; name: string; status: string; sending_account_ids: string[];
   window_start_hour: number; window_end_hour: number; window_timezone: string;
@@ -71,7 +70,7 @@ function Modal({ title, onClose, children }: { title: string; onClose: () => voi
   children: React.ReactNode }) {
   return <div className="fixed inset-0 z-30 bg-black/45 grid place-items-center p-4"
     role="dialog" aria-modal="true" aria-label={title}>
-    <div className="bg-white rounded-[20px] w-full max-w-3xl max-h-[90dvh] overflow-y-auto p-6">
+    <div className="bg-white rounded-[20px] w-full max-w-5xl max-h-[92dvh] overflow-y-auto p-6">
       <div className="flex items-center justify-between mb-4">
         <h2 className="text-lg font-semibold">{title}</h2>
         <button onClick={onClose} aria-label="Close" className="p-1 hover:bg-[#F0F2F1] rounded-full">
@@ -80,44 +79,27 @@ function Modal({ title, onClose, children }: { title: string; onClose: () => voi
     </div></div>;
 }
 
-function BodyEditor({ subject, setSubject, html, setHtml, text, setText, businessId,
+function BodyEditor({ subject, setSubject, html, text, businessId,
   purpose = "general", sendingAccountId, identityId, previewNote,
-  previewDefaultOpen = true }: {
-  subject: string; setSubject: (v: string) => void; html: string; setHtml: (v: string) => void;
-  text: string; setText: (v: string) => void; businessId: string;
+  previewDefaultOpen = true, initialDesignJson, onEditorValue,
+  entityType, entityId, draftKey, onAutosave }: {
+  subject: string; setSubject: (v: string) => void; html: string;
+  text: string; businessId: string;
   purpose?: TemplatePurpose; sendingAccountId?: string | null;
   identityId?: string | null; previewNote?: string;
-  previewDefaultOpen?: boolean }) {
-  const subjectRef = useRef<HTMLInputElement>(null);
-  const htmlRef = useRef<HTMLTextAreaElement>(null);
-  const textRef = useRef<HTMLTextAreaElement>(null);
-  const active = useRef<"subject" | "html" | "text">("html");
+  previewDefaultOpen?: boolean;
+  initialDesignJson?: string | null;
+  onEditorValue: (value: EditorValue) => void;
+  entityType?: string; entityId?: string | null; draftKey?: string;
+  onAutosave?: (value: EditorValue) => Promise<void> | void }) {
   const [showPreview, setShowPreview] = useState(previewDefaultOpen);
-  const insertVariable = (token: string) => {
-    if (active.current === "subject")
-      insertIntoField(subjectRef.current, subject, token, setSubject);
-    else if (active.current === "text")
-      insertIntoField(textRef.current, text, token, setText);
-    else insertIntoField(htmlRef.current, html, token, setHtml);
-  };
   return <div className="space-y-3">
-    <Field label="Subject">
-      <input ref={subjectRef} className="input" value={subject}
-        onFocus={() => { active.current = "subject"; }}
-        onChange={e => setSubject(e.target.value)}
-        placeholder="Assalamu alaikum {{first_name|there}}" /></Field>
-    <div className="flex flex-wrap items-center gap-2">
-      <VariableChips onInsert={insertVariable} />
-      <span className="text-xs text-[#777]">Spintax: {"{Hello|Assalamu alaikum}"}</span>
-    </div>
-    <Field label="HTML body">
-      <textarea ref={htmlRef} className="input !h-36 py-2 font-mono text-[13px]" value={html}
-        onFocus={() => { active.current = "html"; }}
-        onChange={e => setHtml(e.target.value)} placeholder="<p>Hi {{first_name}},</p>" /></Field>
-    <Field label="Plain-text body">
-      <textarea ref={textRef} className="input !h-20 py-2" value={text}
-        onFocus={() => { active.current = "text"; }}
-        onChange={e => setText(e.target.value)} placeholder="Hi {{first_name}}," /></Field>
+    <EmailBlockEditor businessId={businessId}
+      initialDesignJson={initialDesignJson} initialHtml={html}
+      subject={subject} onSubjectChange={setSubject}
+      onChange={onEditorValue} entityType={entityType} entityId={entityId}
+      draftKey={draftKey} onAutosave={onAutosave}
+      purpose={purpose === "reply" ? "reply" : "campaign"} />
     <button type="button" className="btn-ghost text-sm" aria-expanded={showPreview}
       onClick={() => setShowPreview(!showPreview)}>
       {showPreview ? "Hide recipient preview" : "Recipient preview"}</button>
@@ -172,7 +154,7 @@ export default function EmailPage() {
     <div className="flex gap-1 mb-4 overflow-x-auto">{tabs.map(([id, label]) =>
       <button key={id} onClick={() => setTab(id)}
         className={`px-4 py-2 rounded-full text-sm font-semibold whitespace-nowrap ${activeTab === id ? "bg-[#2E2E2E] text-white" : "bg-white border border-[#E5E7EB]"}`}>{label}</button>)}</div>
-    {activeTab === "campaigns" && <Campaigns businessId={effectiveId} />}
+    {activeTab === "campaigns" && <CampaignsTab businessId={effectiveId} />}
     {activeTab === "sequences" && <Sequences businessId={effectiveId} />}
     {activeTab === "templates" && <div className="space-y-4">
       <PersonalizeBox businessId={effectiveId} />
@@ -207,153 +189,6 @@ function StatsLine({ s }: { s: Stats }) {
   return <span className="text-xs text-[#555] tabular-nums">
     sent {s.sent} · opened {s.opened} · clicked {s.clicked} · replied {s.replied} ·
     bounced {s.bounced} · skipped {s.skipped}</span>;
-}
-
-/* ---------------- Campaigns ---------------- */
-function Campaigns({ businessId }: { businessId: string }) {
-  const qc = useQueryClient();
-  const campaigns = useEmail<Campaign[]>(businessId, "campaigns", "campaigns");
-  const available = useAvailableIdentities(businessId, "campaign");
-  const lists = useQuery({ queryKey: ["lists", businessId],
-    queryFn: () => api.get<Named[]>(`/api/v1/businesses/${businessId}/lists`) });
-  const tags = useQuery({ queryKey: ["tags", businessId],
-    queryFn: () => api.get<Named[]>(`/api/v1/businesses/${businessId}/tags`) });
-  const segments = useQuery({ queryKey: ["segments", businessId],
-    queryFn: () => api.get<Named[]>(`/api/v1/businesses/${businessId}/segments`) });
-  const [editing, setEditing] = useState<Campaign | "new" | null>(null);
-  const [msg, setMsg] = useState("");
-  const act = useMutation({
-    mutationFn: ({ id, action }: { id: string; action: string }) =>
-      api.post(`/api/v1/businesses/${businessId}/email/campaigns/${id}/${action}`),
-    onSuccess: () => { qc.invalidateQueries({ queryKey: ["email"] }); setMsg(""); },
-    onError: e => setMsg(e instanceof Error ? e.message : "Failed") });
-  return <div>
-    <div className="flex justify-between items-center mb-3">
-      <p className="text-sm text-[#555]">Broadcasts to subscribed contacts only.
-        Suppression is always honored.</p>
-      <button className="btn-primary text-sm flex items-center gap-1"
-        onClick={() => setEditing("new")}><Plus size={16} /> New campaign</button></div>
-    {msg && <div className="card p-3 mb-3 text-sm text-[#B91C1C]">{msg}</div>}
-    {campaigns.isLoading ? <div className="card p-8 text-center text-sm text-[#777]">Loading…</div>
-    : campaigns.error ? <div className="card p-8 text-center text-sm text-[#B91C1C]">
-        {(campaigns.error as Error).message}</div>
-    : !campaigns.data?.length ? <div className="card p-10 text-center text-sm text-[#555]">
-        No campaigns yet. Create one, pick an audience, preview, then send or schedule.</div>
-    : <div className="space-y-3">{campaigns.data.map(c =>
-      <div key={c.id} className="card p-4 flex flex-wrap gap-3 items-center">
-        <div className="flex-1 min-w-[220px]">
-          <div className="font-semibold">{c.name} {c.source === "sample_seed" &&
-            <span className="text-xs text-[#777]">(sample)</span>}</div>
-          <div className="text-sm text-[#555]">{c.subject || "—"}</div>
-          <StatsLine s={c.stats} />
-        </div>
-        <Badge s={c.status} />
-        {["draft", "scheduled"].includes(c.status) && <>
-          <button className="btn-ghost text-sm" onClick={() => setEditing(c)}>Edit</button>
-          <button className="btn-primary text-sm flex items-center gap-1"
-            disabled={act.isPending}
-            onClick={() => { if (confirm(`Queue "${c.name}" for sending?`))
-              act.mutate({ id: c.id, action: "send" }); }}>
-            <Send size={15} /> Send</button></>}
-        {["scheduled", "sending"].includes(c.status) &&
-          <button className="btn-ghost text-sm" onClick={() => act.mutate({ id: c.id, action: "pause" })}>
-            Pause</button>}
-      </div>)}</div>}
-    {editing && <CampaignForm businessId={businessId}
-      initial={editing === "new" ? undefined : editing}
-      accounts={toSenderOptions(available.data?.items)} lists={lists.data || []} tags={tags.data || []}
-      segments={segments.data || []} onClose={() => setEditing(null)} />}
-  </div>;
-}
-
-function CampaignForm({ businessId, initial, accounts, lists, tags, segments, onClose }: {
-  businessId: string; initial?: Campaign; accounts: SenderOption[]; lists: Named[];
-  tags: Named[]; segments: Named[]; onClose: () => void }) {
-  const qc = useQueryClient();
-  const [name, setName] = useState(initial?.name || "");
-  const [accountId, setAccountId] = useState(initial?.sending_account_id || "");
-  const accountsKey = accounts.map(a => a.id).join(",");
-  useEffect(() => { // preselect default campaign identity once loaded
-    if (accounts.length && !accounts.some(a => a.id === accountId))
-      setAccountId((accounts.find(a => a.is_default) ?? accounts[0]).id);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [accountsKey]);
-  const [subject, setSubject] = useState(initial?.subject || "");
-  const [subjectB, setSubjectB] = useState(initial?.subject_b || "");
-  const [html, setHtml] = useState(initial?.body_html || "<p>Hi {{first_name|there}},</p>");
-  const [text, setText] = useState(initial?.body_text || "");
-  const [audienceType, setAudienceType] = useState(initial?.audience_type || "all_subscribed");
-  const [audienceId, setAudienceId] = useState(initial?.audience_id || "");
-  const [schedule, setSchedule] = useState("");
-  const [count, setCount] = useState<number | null>(null);
-  const [err, setErr] = useState("");
-  const payload = () => ({ name, sending_account_id: accountId || null, subject,
-    subject_b: subjectB || null, body_html: html, body_text: text,
-    audience_type: audienceType, audience_id: audienceId || null,
-    scheduled_at: schedule ? new Date(schedule).toISOString() : null });
-  const save = useMutation({
-    mutationFn: () => initial
-      ? api.patch(`/api/v1/businesses/${businessId}/email/campaigns/${initial.id}`, payload())
-      : api.post(`/api/v1/businesses/${businessId}/email/campaigns`, payload()),
-    onSuccess: () => { qc.invalidateQueries({ queryKey: ["email"] }); onClose(); },
-    onError: e => setErr(e instanceof Error ? e.message : "Save failed") });
-  const checkCount = async () => {
-    try {
-      const r = await api.post<{ count: number }>(
-        `/api/v1/businesses/${businessId}/email/campaigns/audience-count`, payload());
-      setCount(r.count); setErr("");
-    } catch (e) { setErr(e instanceof Error ? e.message : "Count failed"); }
-  };
-  const audienceOptions = audienceType === "list" ? lists
-    : audienceType === "tag" ? tags : audienceType === "segment" ? segments : [];
-  return <Modal title={initial ? "Edit campaign" : "New campaign"} onClose={onClose}>
-    <div className="space-y-3">
-      <div className="grid sm:grid-cols-2 gap-3">
-        <Field label="Campaign name"><input className="input" value={name}
-          onChange={e => setName(e.target.value)} /></Field>
-        <Field label="Sending identity"><select className="input" value={accountId}
-          onChange={e => setAccountId(e.target.value)}>
-          <option value="">Select identity…</option>
-          {accounts.map(a => <option key={a.id} value={a.id}>
-            {a.name} ({a.from_email}){a.is_default ? " — default" : ""}</option>)}</select>
-          {!accounts.length && <span className="block text-xs text-[#B91C1C] mt-1">
-            No campaign identity assigned to you for this business — an
-            Owner/Admin can assign one in Settings → Email.</span>}</Field>
-        <Field label="Audience"><select className="input" value={audienceType}
-          onChange={e => { setAudienceType(e.target.value); setAudienceId(""); }}>
-          <option value="all_subscribed">All subscribed</option>
-          <option value="list">List</option><option value="tag">Tag</option>
-          <option value="segment">Segment</option></select></Field>
-        {audienceType !== "all_subscribed" &&
-          <Field label="Audience item"><select className="input" value={audienceId}
-            onChange={e => setAudienceId(e.target.value)}>
-            <option value="">Select…</option>
-            {audienceOptions.map(o => <option key={o.id} value={o.id}>{o.name}</option>)}
-          </select></Field>}
-        <Field label="Schedule (optional)"><input type="datetime-local" className="input"
-          value={schedule} onChange={e => setSchedule(e.target.value)} /></Field>
-      </div>
-      <BodyEditor subject={subject} setSubject={setSubject} html={html} setHtml={setHtml}
-        text={text} setText={setText} businessId={businessId} purpose="campaign"
-        sendingAccountId={accountId || null}
-        identityId={accounts.find(a => a.id === accountId)?.identity_id ?? null}
-        previewNote={"As the recipient sees it: your signature and the business " +
-          "footer are added, and the campaign unsubscribe link is added " +
-          "automatically — don't add unsubscribe wording to the body or footer."} />
-      <Field label="A/B subject B (optional)">
-        <input className="input" value={subjectB} onChange={e => setSubjectB(e.target.value)}
-          placeholder="Alternative subject, 50% of recipients" /></Field>
-      <div className="flex flex-wrap items-center gap-2">
-        <button className="btn-ghost text-sm" onClick={checkCount}>Check audience</button>
-        {count !== null && <span className="text-sm font-semibold">{count} recipient(s)
-          after suppression/status filters</span>}
-        <div className="flex-1" />
-        <button className="btn-ghost text-sm" onClick={onClose}>Cancel</button>
-        <button className="btn-primary text-sm" disabled={!name.trim() || save.isPending}
-          onClick={() => save.mutate()}>Save campaign</button>
-      </div>
-      {err && <div className="text-sm text-[#B91C1C]">{err}</div>}
-    </div></Modal>;
 }
 
 /* ---------------- Sequences ---------------- */
@@ -423,7 +258,8 @@ function Sequences({ businessId }: { businessId: string }) {
 }
 
 type StepDraft = { delay_days: number; delay_hours: number; subject: string;
-  body_html: string; body_text: string; subject_b: string };
+  body_html: string; body_text: string; subject_b: string;
+  design_json: string | null; preheader: string | null; draft_key: string };
 function SequenceForm({ businessId, initial, accounts, onClose }: {
   businessId: string; initial?: Sequence; accounts: SenderOption[]; onClose: () => void }) {
   const qc = useQueryClient();
@@ -450,9 +286,11 @@ function SequenceForm({ businessId, initial, accounts, onClose }: {
   const [steps, setSteps] = useState<StepDraft[]>(initial?.steps.length
     ? initial.steps.map(s => ({ delay_days: s.delay_days, delay_hours: s.delay_hours,
         subject: s.subject, body_html: s.body_html, body_text: s.body_text,
-        subject_b: s.subject_b || "" }))
-    : [{ delay_days: 0, delay_hours: 0, subject: "", body_html: "<p>Hi {{first_name|there}},</p>",
-         body_text: "", subject_b: "" }]);
+        subject_b: s.subject_b || "", design_json: s.design_json ?? null,
+        preheader: s.preheader ?? null, draft_key: s.id }))
+    : [{ delay_days: 0, delay_hours: 0, subject: "", body_html: "",
+         body_text: "", subject_b: "", design_json: null, preheader: null,
+         draft_key: "new-0" }]);
   const [err, setErr] = useState("");
   const save = useMutation({
     mutationFn: () => {
@@ -460,7 +298,7 @@ function SequenceForm({ businessId, initial, accounts, onClose }: {
         window_start_hour: startHour, window_end_hour: endHour,
         daily_cap: dailyCap ? parseInt(dailyCap) : null,
         exclude_customers: excludeCustomers,
-        steps: steps.map(s => ({ ...s, subject_b: s.subject_b || null })) };
+        steps: steps.map(({ draft_key: _draftKey, ...s }) => ({ ...s, subject_b: s.subject_b || null })) };
       return initial
         ? api.patch(`/api/v1/businesses/${businessId}/email/sequences/${initial.id}`, payload)
         : api.post(`/api/v1/businesses/${businessId}/email/sequences`, payload);
@@ -495,7 +333,7 @@ function SequenceForm({ businessId, initial, accounts, onClose }: {
             onChange={e => setExcludeCustomers(e.target.checked)} />
           Exclude existing customers</label>
       </div>
-      {steps.map((s, i) => <div key={i} className="border border-[#E5E7EB] rounded-2xl p-4 space-y-3">
+      {steps.map((s, i) => <div key={s.draft_key} className="border border-[#E5E7EB] rounded-2xl p-4 space-y-3">
         <div className="flex items-center gap-3">
           <span className="font-semibold">Step {i + 1}</span>
           <label className="text-sm">Wait <input type="number" min={0} className="input !w-20 inline-block"
@@ -507,8 +345,11 @@ function SequenceForm({ businessId, initial, accounts, onClose }: {
             onClick={() => setSteps(steps.filter((_, j) => j !== i))}><Trash2 size={17} /></button>}
         </div>
         <BodyEditor subject={s.subject} setSubject={v => setStep(i, { subject: v })}
-          html={s.body_html} setHtml={v => setStep(i, { body_html: v })}
-          text={s.body_text} setText={v => setStep(i, { body_text: v })} businessId={businessId}
+          html={s.body_html} text={s.body_text} businessId={businessId}
+          initialDesignJson={s.design_json}
+          onEditorValue={value => setStep(i, { body_html: value.bodyHtml,
+            body_text: value.bodyText, design_json: value.designJson,
+            preheader: value.preheader || null })}
           purpose="campaign" sendingAccountId={accountIds[0] ?? null}
           identityId={accounts.find(a => a.id === accountIds[0])?.identity_id ?? null}
           previewDefaultOpen={false} />
@@ -516,8 +357,9 @@ function SequenceForm({ businessId, initial, accounts, onClose }: {
           onChange={e => setStep(i, { subject_b: e.target.value })} /></Field>
       </div>)}
       <button className="btn-ghost text-sm" onClick={() => setSteps([...steps,
-        { delay_days: 3, delay_hours: 0, subject: "", body_html: "<p>Following up…</p>",
-          body_text: "", subject_b: "" }])}>+ Add step</button>
+        { delay_days: 3, delay_hours: 0, subject: "", body_html: "",
+          body_text: "", subject_b: "", design_json: null, preheader: null,
+          draft_key: `new-${Date.now()}` }])}>+ Add step</button>
       {err && <div className="text-sm text-[#B91C1C]">{err}</div>}
       <div className="flex justify-end gap-2">
         <button className="btn-ghost text-sm" onClick={onClose}>Cancel</button>
@@ -530,7 +372,7 @@ function EnrollForm({ businessId, sequence, onClose }: {
   businessId: string; sequence: Sequence; onClose: () => void }) {
   const qc = useQueryClient();
   const contacts = useQuery({ queryKey: ["contacts", businessId],
-    queryFn: () => api.get<ContactOpt[]>(`/api/v1/businesses/${businessId}/contacts`) });
+    queryFn: async () => (await api.get<Paginated<ContactOpt>>(`/api/v1/businesses/${businessId}/contacts?page_size=100`)).items });
   const lists = useQuery({ queryKey: ["lists", businessId],
     queryFn: () => api.get<Named[]>(`/api/v1/businesses/${businessId}/lists`) });
   const [selected, setSelected] = useState<string[]>([]);

@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime, timezone
 from sqlalchemy import (Boolean, CheckConstraint, DateTime, Float, ForeignKey,
-                        Integer, JSON, String, Text, UniqueConstraint)
+                        Index, Integer, JSON, String, Text, UniqueConstraint)
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from .db import Base
 
@@ -679,6 +679,8 @@ class EmailTemplate(Base):
     visibility: Mapped[str] = mapped_column(String(20), default="shared", index=True)  # private|shared
     purpose: Mapped[str] = mapped_column(String(20), default="general", index=True)  # reply|campaign|general
     variables: Mapped[str] = mapped_column(Text, default="[]")  # JSON list of {{variable}} names used
+    design_json: Mapped[str | None] = mapped_column(Text, nullable=True)  # block-editor design; body_html/text are its compiled output
+    preheader: Mapped[str | None] = mapped_column(String(200), nullable=True)
     created_by_user_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
     source: Mapped[str | None] = mapped_column(String(60), index=True, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
@@ -701,6 +703,7 @@ class BusinessEmailFooter(Base):
     address: Mapped[str | None] = mapped_column(Text, nullable=True)
     links: Mapped[str] = mapped_column(Text, default="[]")  # JSON [{label,url}]
     legal_text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    design_json: Mapped[str | None] = mapped_column(Text, nullable=True)  # lite block-editor design
     updated_by_user_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
@@ -718,6 +721,7 @@ class UserBusinessSignature(Base):
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     body_html: Mapped[str] = mapped_column(Text, default="")
     body_text: Mapped[str] = mapped_column(Text, default="")
+    design_json: Mapped[str | None] = mapped_column(Text, nullable=True)  # lite block-editor design
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
 
@@ -731,6 +735,7 @@ class Suppression(Base):
     reason: Mapped[str] = mapped_column(String(30), index=True)  # unsubscribe|bounce|complaint|manual
     details: Mapped[str | None] = mapped_column(String(500), nullable=True)
     contact_business_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
+    campaign_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 
 class EmailCampaign(Base):
@@ -747,6 +752,8 @@ class EmailCampaign(Base):
     ab_split_percent: Mapped[int] = mapped_column(Integer, default=50)  # % receiving variant B
     body_html: Mapped[str] = mapped_column(Text, default="")
     body_text: Mapped[str] = mapped_column(Text, default="")
+    design_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    preheader: Mapped[str | None] = mapped_column(String(200), nullable=True)
     audience_type: Mapped[str] = mapped_column(String(20), default="all_subscribed")  # all_subscribed|list|tag|segment
     audience_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     exclude_tag_ids: Mapped[str] = mapped_column(Text, default="[]")  # JSON
@@ -755,11 +762,64 @@ class EmailCampaign(Base):
     track_clicks: Mapped[bool] = mapped_column(Boolean, default=True)
     scheduled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Professional campaign wizard + paced sending (migration 0020).
+    # audience_json is the full builder; audience_type/id/exclude_* stay as
+    # the legacy mirror. Snapshot freezes recipients at launch; dynamic
+    # re-resolves while sending.
+    audience_json: Mapped[str] = mapped_column(Text, default="{}")
+    audience_mode: Mapped[str] = mapped_column(String(20), default="snapshot")  # snapshot|dynamic
+    audience_count: Mapped[int] = mapped_column(Integer, default=0)
+    audience_snapshot_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    send_mode: Mapped[str] = mapped_column(String(20), default="immediate")  # immediate|scheduled|paced
+    pace_per_day: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    pace_start_date: Mapped[str | None] = mapped_column(String(10), nullable=True)  # YYYY-MM-DD local
+    pace_time: Mapped[str] = mapped_column(String(5), default="09:00")  # HH:MM local
+    pace_timezone: Mapped[str] = mapped_column(String(64), default="Europe/Budapest")
+    pace_weekdays_only: Mapped[bool] = mapped_column(Boolean, default=False)
+    pace_spread_hours: Mapped[float] = mapped_column(Float, default=0)  # 0 = burst
+    pace_ramp_amount: Mapped[int] = mapped_column(Integer, default=0)
+    pace_ramp_percent: Mapped[int] = mapped_column(Integer, default=0)
+    pace_cap: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    launched_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    archived_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    test_sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    test_sent_to: Mapped[str | None] = mapped_column(String(320), nullable=True)
     created_by_user_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     source: Mapped[str | None] = mapped_column(String(60), index=True, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+class CampaignRecipient(Base):
+    """Paced campaign queue: one row per snapshotted recipient with its
+    computed scheduled_for. Unique campaign+contact and campaign+email make
+    launch/dynamic refresh/worker restarts idempotent (no double-send)."""
+    __tablename__ = "campaign_recipients"
+    __table_args__ = (
+        UniqueConstraint("campaign_id", "contact_business_id",
+                         name="uq_campaign_recipient_contact"),
+        UniqueConstraint("campaign_id", "email",
+                         name="uq_campaign_recipient_email"))
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(String(36), index=True)
+    campaign_id: Mapped[str] = mapped_column(ForeignKey("email_campaigns.id", ondelete="CASCADE"), index=True)
+    contact_business_id: Mapped[str | None] = mapped_column(ForeignKey("contact_businesses.id", ondelete="SET NULL"), index=True, nullable=True)
+    email: Mapped[str] = mapped_column(String(320), index=True)  # lowercased snapshot
+    name: Mapped[str] = mapped_column(String(240), default="")
+    status: Mapped[str] = mapped_column(String(30), default="pending", index=True)
+    # pending|sending|sent|delivered|bounced|complained|failed|
+    # skipped_suppressed|skipped_status|cancelled
+    scheduled_for: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    position: Mapped[int] = mapped_column(Integer, default=0, index=True)
+    variant: Mapped[str] = mapped_column(String(1), default="A")
+    email_send_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    last_error: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
 
 class EmailSequence(Base):
     __tablename__ = "email_sequences"
@@ -801,6 +861,9 @@ class SequenceStep(Base):
     subject_b: Mapped[str | None] = mapped_column(String(500), nullable=True)
     body_html_b: Mapped[str | None] = mapped_column(Text, nullable=True)
     body_text_b: Mapped[str | None] = mapped_column(Text, nullable=True)
+    design_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    design_json_b: Mapped[str | None] = mapped_column(Text, nullable=True)
+    preheader: Mapped[str | None] = mapped_column(String(200), nullable=True)
     ab_split_percent: Mapped[int] = mapped_column(Integer, default=50)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
     sequence = relationship("EmailSequence", back_populates="steps")
@@ -849,7 +912,26 @@ class EmailSend(Base):
     reply_count: Mapped[int] = mapped_column(Integer, default=0)
     queued_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
     sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True, nullable=True)
+    scheduled_for: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True, nullable=True)
+    delivered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    bounced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+class EmailEvent(Base):
+    """Open/click events with link + user-agent derived device/client, for
+    campaign reports (top links, device/client)."""
+    __tablename__ = "email_events"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(String(36), index=True)
+    campaign_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
+    email_send_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
+    contact_business_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
+    event_type: Mapped[str] = mapped_column(String(20), index=True)  # open|click
+    url: Mapped[str | None] = mapped_column(String(2000), nullable=True)
+    user_agent: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    device: Mapped[str] = mapped_column(String(30), default="unknown", index=True)
+    client: Mapped[str] = mapped_column(String(60), default="unknown", index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, index=True)
 
 class EmailJob(Base):
     """DB-backed job queue (worker polls; Redis/ARQ can replace transport later)."""
@@ -866,6 +948,73 @@ class EmailJob(Base):
     last_error: Mapped[str | None] = mapped_column(String(500), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
+
+# ---- Email block editor: media library, brand kit, saved blocks, versions ----
+class EmailMedia(Base):
+    """Business-scoped email image. File lives under UPLOAD_DATA_DIR/
+    email-media/<business_id>/<uuid>.<ext> (generated name, never the
+    client filename); served publicly only via HMAC-token URL so email
+    clients can fetch it without auth."""
+    __tablename__ = "email_media"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), index=True)
+    filename: Mapped[str] = mapped_column(String(300), default="")
+    storage_key: Mapped[str] = mapped_column(String(500))
+    content_type: Mapped[str] = mapped_column(String(60))
+    size_bytes: Mapped[int] = mapped_column(Integer, default=0)
+    width: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    height: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    alt_text: Mapped[str] = mapped_column(String(300), default="")
+    uploaded_by_user_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+class BusinessBrandKit(Base):
+    """One brand kit per business: logo/colors/fonts/button defaults the
+    block editor applies to new designs."""
+    __tablename__ = "business_brand_kits"
+    __table_args__ = (UniqueConstraint("business_id", name="uq_business_brand_kit_business"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), index=True)
+    logo_url: Mapped[str | None] = mapped_column(String(1000), nullable=True)
+    logo_alt: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    primary_color: Mapped[str] = mapped_column(String(7), default="#007A38")
+    secondary_color: Mapped[str] = mapped_column(String(7), default="#2E2E2E")
+    background_color: Mapped[str] = mapped_column(String(7), default="#F7F7F7")
+    text_color: Mapped[str] = mapped_column(String(7), default="#2E2E2E")
+    link_color: Mapped[str] = mapped_column(String(7), default="#007A38")
+    font_family: Mapped[str] = mapped_column(String(40), default="arial")
+    button_background: Mapped[str] = mapped_column(String(7), default="#007A38")
+    button_color: Mapped[str] = mapped_column(String(7), default="#ffffff")
+    button_radius: Mapped[int] = mapped_column(Integer, default=8)
+    updated_by_user_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
+
+class EmailSavedBlock(Base):
+    """Reusable saved section/block (design JSON fragment), business-scoped."""
+    __tablename__ = "email_saved_blocks"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), index=True)
+    name: Mapped[str] = mapped_column(String(200))
+    block_json: Mapped[str] = mapped_column(Text, default="{}")
+    created_by_user_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+class EmailDesignVersion(Base):
+    """Capped (20/entity) design history snapshot taken on save."""
+    __tablename__ = "email_design_versions"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(String(36), index=True)
+    entity_type: Mapped[str] = mapped_column(String(40), index=True)  # template|campaign|sequence|footer|signature
+    entity_id: Mapped[str] = mapped_column(String(36), index=True)
+    subject: Mapped[str] = mapped_column(String(500), default="")
+    design_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    body_html: Mapped[str] = mapped_column(Text, default="")
+    body_text: Mapped[str] = mapped_column(Text, default="")
+    created_by_user_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, index=True)
 
 # ---- Phase 8: unified inbox + reply sync ----
 class Mailbox(Base):
@@ -1545,3 +1694,78 @@ class SystemLogSettings(Base):
     max_rows: Mapped[int] = mapped_column(Integer, default=10000)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
+
+
+# ---- CSV import jobs (migration 0018, 20k scalability) ----
+class ImportJob(Base):
+    """Background CSV contact import: uploaded file is stored under
+    UPLOAD_DATA_DIR/imports, parsed streaming in chunks by
+    app.import_service (BackgroundTasks + worker pickup), progress and
+    per-row errors recorded here for UI polling. No row cap."""
+    __tablename__ = "import_jobs"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), index=True)
+    actor_user_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    kind: Mapped[str] = mapped_column(String(30), default="contacts_csv")
+    status: Mapped[str] = mapped_column(String(20), default="queued", index=True)  # queued|running|done|failed
+    file_path: Mapped[str] = mapped_column(String(500))
+    options: Mapped[str] = mapped_column(Text, default="{}")  # JSON {mapping,duplicate,tag_ids,list_ids,preset}
+    total_rows: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    processed_rows: Mapped[int] = mapped_column(Integer, default=0)
+    created_count: Mapped[int] = mapped_column(Integer, default=0)
+    updated_count: Mapped[int] = mapped_column(Integer, default=0)
+    skipped_count: Mapped[int] = mapped_column(Integer, default=0)
+    error_count: Mapped[int] = mapped_column(Integer, default=0)
+    errors: Mapped[str] = mapped_column(Text, default="[]")  # JSON list[str], capped
+    last_error: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, index=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+# ---- Composite indexes for hot business-scoped filters (migration 0018) ----
+# Declared here so create_all (tests/load test) matches migrated Postgres.
+# Keep in sync with alembic 0018; Postgres-only pg_trgm GIN indexes live
+# only in the migration (guarded by dialect).
+def _ix(name, table, *cols):
+    return Index(name, *[table.c[c] for c in cols])
+
+COMPOSITE_INDEXES = [
+    _ix("ix_cb_business_deleted_created", ContactBusiness.__table__, "business_id", "deleted_at", "created_at"),
+    _ix("ix_cb_business_lifecycle_deleted", ContactBusiness.__table__, "business_id", "lifecycle_stage", "deleted_at"),
+    _ix("ix_cb_business_email_status_deleted", ContactBusiness.__table__, "business_id", "email_status", "deleted_at"),
+    _ix("ix_cb_business_owner_deleted", ContactBusiness.__table__, "business_id", "owner_user_id", "deleted_at"),
+    _ix("ix_cb_business_company_deleted", ContactBusiness.__table__, "business_id", "company_id", "deleted_at"),
+    _ix("ix_companies_business_deleted_name", Company.__table__, "business_id", "deleted_at", "name"),
+    _ix("ix_contact_tags_business_tag_cb", ContactTag.__table__, "business_id", "tag_id", "contact_business_id"),
+    _ix("ix_contact_list_members_business_list_cb", ContactListMember.__table__, "business_id", "list_id", "contact_business_id"),
+    _ix("ix_deals_business_pipeline_stage_created", Deal.__table__, "business_id", "pipeline_id", "stage_id", "deleted_at", "created_at"),
+    _ix("ix_deals_business_status_next_action", Deal.__table__, "business_id", "status", "deleted_at", "next_action_date"),
+    _ix("ix_deals_business_owner_status", Deal.__table__, "business_id", "owner_user_id", "status", "deleted_at"),
+    _ix("ix_deals_business_contact_deleted", Deal.__table__, "business_id", "contact_business_id", "deleted_at"),
+    _ix("ix_deal_history_business_pipeline_stage_created", DealStageHistory.__table__, "business_id", "pipeline_id", "to_stage_id", "created_at"),
+    _ix("ix_deal_history_deal_created", DealStageHistory.__table__, "deal_id", "created_at"),
+    _ix("ix_deal_exits_business_created_type", DealExit.__table__, "business_id", "created_at", "exit_type"),
+    _ix("ix_conversations_business_status_last", Conversation.__table__, "business_id", "status", "deleted_at", "last_message_at"),
+    _ix("ix_conversations_business_class_last", Conversation.__table__, "business_id", "classification", "last_message_at"),
+    _ix("ix_conversations_business_assigned_last", Conversation.__table__, "business_id", "assigned_user_id", "last_message_at"),
+    _ix("ix_conversations_business_needs_reply_last", Conversation.__table__, "business_id", "needs_reply", "last_message_at"),
+    _ix("ix_inbox_messages_conv_direction_created", InboxMessage.__table__, "conversation_id", "direction", "created_at"),
+    _ix("ix_email_sends_business_status_sent", EmailSend.__table__, "business_id", "status", "sent_at"),
+    _ix("ix_email_sends_campaign_status", EmailSend.__table__, "campaign_id", "status"),
+    _ix("ix_timeline_business_contact_created", TimelineEvent.__table__, "business_id", "contact_business_id", "created_at"),
+    _ix("ix_timeline_business_created", TimelineEvent.__table__, "business_id", "created_at"),
+    _ix("ix_payments_business_status_paid", Payment.__table__, "business_id", "status", "deleted_at", "paid_at"),
+    _ix("ix_expenses_business_status_date", Expense.__table__, "business_id", "status", "deleted_at", "expense_date"),
+    _ix("ix_subscriptions_business_status_deleted", Subscription.__table__, "business_id", "status", "deleted_at"),
+    _ix("ix_invoices_business_status_deleted", Invoice.__table__, "business_id", "status", "deleted_at"),
+    _ix("ix_suppressions_business_email", Suppression.__table__, "business_id", "email"),
+    _ix("ix_automations_business_status_trigger", Automation.__table__, "business_id", "status", "trigger_type", "deleted_at"),
+    _ix("ix_automation_enrollments_business_status_due", AutomationEnrollment.__table__, "business_id", "status", "due_at"),
+    _ix("ix_email_jobs_status_run_at", EmailJob.__table__, "status", "run_at"),
+    _ix("ix_import_jobs_business_status_created", ImportJob.__table__, "business_id", "status", "created_at"),
+    _ix("ix_tasks_business_status_due", Task.__table__, "business_id", "status", "deleted_at", "due_at"),
+    _ix("ix_campaign_recipients_campaign_status_sched", CampaignRecipient.__table__, "campaign_id", "status", "scheduled_for"),
+    _ix("ix_campaign_recipients_business_status_sched", CampaignRecipient.__table__, "business_id", "status", "scheduled_for"),
+    _ix("ix_email_events_campaign_type_created", EmailEvent.__table__, "campaign_id", "event_type", "created_at"),
+]

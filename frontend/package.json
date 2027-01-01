@@ -10,7 +10,9 @@
     "test:nav": "node --test scripts/navigation.test.mjs",
     "preview": "vite preview",
     "test:graph": "node --test scripts/automation-graph.test.mjs",
-    "test": "node --test scripts/navigation.test.mjs scripts/automation-graph.test.mjs"
+    "test": "node --test scripts/navigation.test.mjs scripts/automation-graph.test.mjs scripts/email-design.test.mjs scripts/campaign-pace.test.mjs",
+    "test:email-design": "node --test scripts/email-design.test.mjs",
+    "test:campaign-pace": "node --test scripts/campaign-pace.test.mjs"
   },
   "dependencies": {
     "@tanstack/react-query": "^5.62.0",

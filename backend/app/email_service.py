@@ -17,7 +17,8 @@ from sqlalchemy.orm import Session
 
 from .config import get_settings
 from .system_log_service import log_system_event
-from .models import (Business, BusinessEmailFooter, ContactBusiness, CustomField,
+from .models import (Business, BusinessEmailFooter, CampaignRecipient,
+                     ContactBusiness, CustomField,
                      CustomFieldValue, EmailCampaign, EmailIdentity,
                      EmailIdentityAssignment, EmailJob, EmailSend, EmailSequence,
                      EmailTemplate, SendingAccount, SequenceEnrollment,
@@ -183,38 +184,116 @@ def ses_test_connection(account: SendingAccount) -> None:
     _ses_request(account, "GET", "/v2/email/account")
 
 # ---------- HTML sanitization (allowlist) ----------
-ALLOWED_TAGS = {"p","br","div","span","a","strong","b","em","i","u","ul","ol","li",
-                "h1","h2","h3","h4","blockquote","table","thead","tbody","tr","td","th","img","hr"}
-ALLOWED_ATTRS = {"a": {"href","title"}, "img": {"src","alt","width","height"},
-                 "td": {"align"}, "th": {"align"}, "p": {"align","data-crm-unsubscribe"},
-                 # data-crm-* markers make signature/footer appends idempotent
-                 # even when preview HTML is pasted back into a composer.
-                 "div": {"align","data-crm-footer","data-crm-signature"}, "span": {"style"}}
-SAFE_STYLE = re.compile(r"^(color|font-size|font-weight|text-align|line-height|margin|padding)\s*:\s*[a-zA-Z0-9#\s\.,%\-]+$")
+# Extended for the block editor: full email documents (html/head/meta/body),
+# table layout, inline styles (property allowlist, no url()/expression),
+# a <style> block only when its CSS is inert (responsive/dark-mode rules),
+# Outlook VML conditional comments and crm-cond markers (generated shapes
+# only). Scripts/forms/iframes/event handlers/javascript: URLs never survive.
+ALLOWED_TAGS = {"p","br","div","span","a","strong","b","em","i","u","s","strike",
+                "sub","sup","ul","ol","li","h1","h2","h3","h4","h5","h6",
+                "blockquote","table","thead","tbody","tfoot","tr","td","th",
+                "img","hr","html","head","meta","title","body","center","style"}
+_STYLE_ATTRS = {"style", "class", "align"}
+ALLOWED_ATTRS = {
+    "a": {"href","title","style","class","target"},
+    "img": {"src","alt","width","height","style","class"},
+    "table": {"role","cellpadding","cellspacing","border","width","align","bgcolor","style","class"},
+    "td": {"align","valign","width","height","bgcolor","colspan","rowspan","style","class"},
+    "th": {"align","valign","width","height","bgcolor","colspan","rowspan","style","class"},
+    "tr": {"align","valign","bgcolor","style","class"},
+    "p": {"align","style","class","data-crm-unsubscribe"},
+    "div": {"align","style","class","data-crm-footer","data-crm-signature",
+            "data-crm-design-footer"},
+    "span": {"style","class"}, "h1": _STYLE_ATTRS, "h2": _STYLE_ATTRS,
+    "h3": _STYLE_ATTRS, "h4": _STYLE_ATTRS, "h5": _STYLE_ATTRS, "h6": _STYLE_ATTRS,
+    "ul": {"style","class"}, "ol": {"style","class"}, "li": {"style","class"},
+    "blockquote": {"style","class"}, "hr": {"style","class"},
+    "html": {"lang","xmlns","xmlns:v","xmlns:o"},
+    "meta": {"charset","name","content"},
+    "body": {"style","class","bgcolor"},
+    "center": {"style","class"},
+}
+_STYLE_PROPS = {
+    "color","background","background-color","font-family","font-size",
+    "font-weight","font-style","text-align","text-decoration","line-height",
+    "letter-spacing","margin","margin-top","margin-bottom","margin-left",
+    "margin-right","padding","padding-top","padding-bottom","padding-left",
+    "padding-right","border","border-top","border-bottom","border-left",
+    "border-right","border-color","border-width","border-style",
+    "border-radius","border-collapse","width","max-width","min-width",
+    "height","max-height","display","vertical-align","visibility","opacity",
+    "overflow","word-break","mso-hide","mso-line-height-rule",
+    "-webkit-text-size-adjust","-ms-text-size-adjust","outline",
+}
+_STYLE_VALUE = re.compile(r"^[a-zA-Z0-9#\s\.,%\-\'\"\(\)!]+$")
+def _safe_style(value: str) -> str:
+    keep = []
+    for decl in (value or "").split(";"):
+        if ":" not in decl:
+            continue
+        prop, val = decl.split(":", 1)
+        prop, val = prop.strip().lower(), val.strip()
+        if prop in _STYLE_PROPS and val and _STYLE_VALUE.match(val) \
+                and not re.search(r"url|expression|javascript", val, re.I):
+            keep.append(f"{prop}:{val}")
+    return ";".join(keep)
+
+def _safe_css(value: str) -> bool:
+    return bool(value) and len(value) < 20000 and not re.search(
+        r"url\s*\(|@import|expression|javascript:|<|behavior|-moz-binding", value, re.I)
+
+# Generated-only comments: conditional-block markers and Outlook VML buttons.
+_COND_COMMENT = re.compile(r"^(/?crm-cond(?::(?:tag|lifecycle):[A-Za-z0-9 _.\-]+(?::not)?)?)$")
+_VML_COMMENT = re.compile(
+    r"^\[if (?:mso|!mso)\]>(?:<v:[a-z]+[^>]*>|</v:[a-z]+>|<center[^>]*>|</center>|"
+    r"<!--|[^<>]){0,2000}<!\[endif\]$", re.S)
 
 class _Sanitizer(HTMLParser):
     def __init__(self):
         super().__init__(convert_charrefs=True); self.out = []; self.skip = 0
+        self._css = None  # collecting <style> content
     def handle_starttag(self, tag, attrs):
-        if tag in {"script","style","iframe","object","form","button"}: self.skip += 1; return
+        if tag == "style":
+            self._css = []; return
+        if tag in {"script","iframe","object","form","button","link","base"}:
+            self.skip += 1; return
         if self.skip or tag not in ALLOWED_TAGS: return
         keep = []
         for k, v in attrs:
             if k.startswith("on") or k not in ALLOWED_ATTRS.get(tag, set()): continue
             v = v or ""
-            if k in {"href","src"} and not re.match(r"^(https?://|mailto:|tel:|#|/)", v.strip(), re.I): continue
+            if k in {"href","src"} and not re.match(r"^(https?://|mailto:|tel:|#|/|\{\{)", v.strip(), re.I): continue
             if k == "style":
-                v = "; ".join(p.strip() for p in v.split(";") if SAFE_STYLE.match(p.strip()))
+                v = _safe_style(v)
                 if not v: continue
+            if k == "class" and not re.match(r"^[A-Za-z0-9 _\-]+$", v): continue
+            if k == "target" and v not in {"_blank", "_self"}: continue
             keep.append(f' {k}="{html.escape(v, quote=True)}"')
         self.out.append(f"<{tag}{''.join(keep)}>")
+    def handle_startendtag(self, tag, attrs):
+        self.handle_starttag(tag, attrs)
     def handle_endtag(self, tag):
-        if tag in {"script","style","iframe","object","form","button"}:
+        if tag == "style":
+            css = "".join(self._css or []); self._css = None
+            if _safe_css(css):
+                self.out.append(f"<style>{css}</style>")
+            return
+        if tag in {"script","iframe","object","form","button","link","base"}:
             self.skip = max(0, self.skip - 1); return
-        if self.skip or tag not in ALLOWED_TAGS or tag in {"br","hr","img"}: return
+        if self.skip or tag not in ALLOWED_TAGS or tag in {"br","hr","img","meta"}: return
         self.out.append(f"</{tag}>")
     def handle_data(self, data):
+        if self._css is not None:
+            self._css.append(data); return
         if not self.skip: self.out.append(html.escape(data))
+    def handle_comment(self, data):
+        data = data.strip()
+        if _COND_COMMENT.match(data) or (_VML_COMMENT.match(data)
+                and not re.search(r"on\w+\s*=|javascript:|<script", data, re.I)):
+            self.out.append(f"<!--{data}-->")
+    def handle_decl(self, decl):
+        if decl.strip().lower().startswith("doctype"):
+            self.out.append("<!DOCTYPE html>")
 
 def sanitize_html(value: str) -> str:
     p = _Sanitizer(); p.feed(value or ""); p.close()
@@ -293,9 +372,72 @@ def extract_variables(*texts: str) -> list[str]:
                 seen.append(m.group(1))
     return seen
 
+def contact_tag_names(db: Session, cb: ContactBusiness | None) -> set:
+    if cb is None:
+        return set()
+    from .models import ContactTag, Tag
+    rows = (db.query(Tag.name).join(ContactTag, ContactTag.tag_id == Tag.id)
+            .filter(ContactTag.contact_business_id == cb.id).all())
+    return {r[0].strip().lower() for r in rows if r[0]}
+
+def _condition_matches(kind: str, value: str, negate: bool,
+                       cb: ContactBusiness | None, tags: set) -> bool:
+    if kind == "tag":
+        matched = value.strip().lower() in tags
+    elif kind == "lifecycle":
+        matched = bool(cb) and (cb.lifecycle_stage or "").lower() == value.strip().lower()
+    else:
+        matched = False
+    return (not matched) if negate else matched
+
+_COND_HTML_RE = re.compile(
+    r"<!--crm-cond:(tag|lifecycle):([^>]*?)(:not)?-->(.*?)<!--/crm-cond-->", re.S)
+_COND_TEXT_RE = re.compile(
+    r"\[\[crm-cond:(tag|lifecycle):([^\]]*?)(:not)?\]\]\n?(.*?)\n?\[\[/crm-cond\]\]", re.S)
+
+def evaluate_conditionals(db: Session, body_html: str, body_text: str,
+                          cb: ContactBusiness | None) -> tuple[str, str]:
+    """Send-time evaluation of conditional blocks (tag/lifecycle) compiled
+    as crm-cond markers. Non-matching blocks are removed for this
+    recipient; markers never reach the inbox. Preview with no contact
+    shows tag/lifecycle blocks only when they match sample data (none),
+    i.e. negated blocks show, positive blocks hide."""
+    if "crm-cond" not in (body_html or "") and "crm-cond" not in (body_text or ""):
+        return body_html, body_text
+    tags = contact_tag_names(db, cb)
+    def sub_html(m):
+        return m.group(4) if _condition_matches(m.group(1), m.group(2),
+                                                bool(m.group(3)), cb, tags) else ""
+    def sub_text(m):
+        return m.group(4) if _condition_matches(m.group(1), m.group(2),
+                                                bool(m.group(3)), cb, tags) else ""
+    # Repeat for (rare) nested markers, innermost content first is not
+    # guaranteed; block editor only emits top-level conditions.
+    for _ in range(5):
+        new_html = _COND_HTML_RE.sub(sub_html, body_html or "")
+        new_text = _COND_TEXT_RE.sub(sub_text, body_text or "")
+        if new_html == body_html and new_text == body_text:
+            break
+        body_html, body_text = new_html, new_text
+    body_html = re.sub(r"<!--/?crm-cond(?::[^>]*)?-->", "", body_html or "")
+    body_text = re.sub(r"\[\[/?crm-cond(?::[^\]]*)?\]\]\n?", "", body_text or "")
+    return body_html, body_text
+
+def _insert_before_body_end(body_html: str, fragment: str) -> str:
+    """Append signature/footer/unsubscribe inside a compiled full email
+    document (before </body>) instead of after </html>."""
+    if not fragment:
+        return body_html
+    idx = (body_html or "").lower().rfind("</body>")
+    if idx >= 0:
+        return body_html[:idx] + fragment + body_html[idx:]
+    return (body_html or "") + fragment
+
 def html_to_text(value: str) -> str:
     """Plain-text fallback derived from (sanitized) HTML."""
-    out = re.sub(r"(?i)<br\s*/?>", "\n", value or "")
+    out = re.sub(r"<!--.*?-->", "", value or "", flags=re.S)
+    out = re.sub(r"(?is)<(style|head|title)[^>]*>.*?</\1>", "", out)
+    out = re.sub(r"(?i)<br\s*/?>", "\n", out)
     out = re.sub(r"(?i)</(p|div|li|tr|h[1-6]|blockquote|table)>", "\n", out)
     out = re.sub(r"(?i)<li[^>]*>", "- ", out)
     out = re.sub(r"<[^>]+>", "", out)
@@ -511,6 +653,7 @@ def render_email(db: Session, *, business_id: str, subject: str = "",
     html_body = sanitize_html(render_spintax(
         render_template_text(body_html or "", variables, escape_html=True), seed))
     text_body = render_spintax(render_template_text(body_text or "", variables), seed)
+    html_body, text_body = evaluate_conditionals(db, html_body, text_body, cb)
     footer_html, footer_text = _footer_block(db, business_id, variables) \
         if include_footer else ("", "")
     sig_html, sig_text = ("", "")
@@ -529,8 +672,13 @@ def render_email(db: Session, *, business_id: str, subject: str = "",
             idx = html_body.rfind("<div", 0, html_body.index(FOOTER_MARKER))
             html_body = html_body[:idx] + sig_html + html_body[idx:] if idx >= 0 \
                 else html_body + sig_html
+        elif sig_html and "data-crm-design-footer" in html_body:
+            # Signature goes above the design's locked footer block.
+            idx = html_body.rfind("<table", 0, html_body.index("data-crm-design-footer"))
+            html_body = html_body[:idx] + sig_html + html_body[idx:] if idx >= 0 \
+                else _insert_before_body_end(html_body, sig_html)
         elif sig_html:
-            html_body += sig_html
+            html_body = _insert_before_body_end(html_body, sig_html)
         if sig_text:
             if footer_text and footer_text.strip() in text_body:
                 idx = text_body.index(footer_text.strip())
@@ -540,13 +688,20 @@ def render_email(db: Session, *, business_id: str, subject: str = "",
                 text_body = (text_body.rstrip() + "\n\n" + sig_text.strip()) \
                     if text_body.strip() else sig_text.strip()
     if (footer_html or footer_text) and not footer_present:
-        html_body, text_body = _append_block(html_body, text_body,
-                                             footer_html, footer_text, FOOTER_MARKER)
+        if footer_html and FOOTER_MARKER not in html_body and "</body>" in html_body.lower():
+            html_body = _insert_before_body_end(html_body, footer_html)
+            if footer_text and footer_text.strip() not in text_body:
+                text_body = (text_body.rstrip() + "\n\n" + footer_text.strip()) \
+                    if text_body.strip() else footer_text.strip()
+        else:
+            html_body, text_body = _append_block(html_body, text_body,
+                                                 footer_html, footer_text, FOOTER_MARKER)
     if unsubscribe_placeholder and purpose == "campaign":
         if "data-crm-unsubscribe" not in html_body and "/unsubscribe/" not in html_body:
-            html_body += ('<p data-crm-unsubscribe="preview">You received this email '
-                          'from our team. <a href="#">Unsubscribe</a> '
-                          '(link added when sending)</p>')
+            html_body = _insert_before_body_end(html_body,
+                '<p data-crm-unsubscribe="preview">You received this email '
+                'from our team. <a href="#">Unsubscribe</a> '
+                '(link added when sending)</p>')
         text_body = text_body.replace("\n\nUnsubscribe: (link added when sending)", "")
     if "Unsubscribe:" not in text_body and "/unsubscribe/" not in text_body:
             text_body = (text_body.rstrip() +
@@ -612,20 +767,24 @@ def apply_tracking(body_html: str, send: EmailSend, track_opens: bool, track_cli
                   f'<a href="{unsub}">Unsubscribe</a></p>')
     if track_opens and "/open/" not in out:
         footer += f'<img src="{base_url()}/api/v1/public/email/open/{tracking_token(send.id)}.gif" width="1" height="1" alt="">'
-    return out + footer
+    return _insert_before_body_end(out, footer)
 
 # ---------- suppression ----------
 def is_suppressed(db: Session, business_id: str, email: str) -> Suppression | None:
     return db.query(Suppression).filter_by(business_id=business_id, email=email.lower()).first()
 
 def suppress(db: Session, business_id: str, email: str, reason: str,
-             cb: ContactBusiness | None = None, details: str | None = None) -> Suppression:
+             cb: ContactBusiness | None = None, details: str | None = None,
+             campaign_id: str | None = None) -> Suppression:
     email = email.lower()
     row = is_suppressed(db, business_id, email)
     if not row:
         row = Suppression(business_id=business_id, email=email, reason=reason,
-                          details=details, contact_business_id=cb.id if cb else None)
+                          details=details, contact_business_id=cb.id if cb else None,
+                          campaign_id=campaign_id)
         db.add(row)
+    elif campaign_id and not row.campaign_id:
+        row.campaign_id = campaign_id
     if cb is not None:
         cb.email_status = {"unsubscribe": "unsubscribed", "bounce": "bounced",
                            "complaint": "complained"}.get(reason, "suppressed")
@@ -801,7 +960,8 @@ def _timeline(db, cb, title, details=None):
 
 def _deliver(db: Session, send: EmailSend, account: SendingAccount, subject: str,
              body_html: str, body_text: str, track_opens: bool, track_clicks: bool,
-             sender, user_id: str | None = None) -> bool:
+             sender, user_id: str | None = None,
+             at: datetime | None = None) -> bool:
     """Campaign/sequence/automation send: shared render (variables +
     signature + business footer exactly once), then tracking/unsubscribe
     footer after the business footer, never duplicated."""
@@ -823,7 +983,7 @@ def _deliver(db: Session, send: EmailSend, account: SendingAccount, subject: str
     send.email_identity_id = account.email_identity_id
     try:
         send.message_id = sender(account, msg)
-        send.status = "sent"; send.sent_at = now(); send.error = None
+        send.status = "sent"; send.sent_at = at or now(); send.error = None
         if cb: _timeline(db, cb, f"Email sent: {subj}", {"send_id": send.id, "variant": send.variant})
         return True
     except Exception as exc:  # provider failure must not corrupt state
@@ -843,12 +1003,11 @@ def _guard_recipient(db, business_id, cb) -> str | None:
     if cb.email_status in BAD_EMAIL_STATUSES: return "skipped_status"
     return None
 
-def process_campaign_job(db: Session, job: EmailJob, sender=send_smtp) -> dict:
-    payload = json.loads(job.payload or "{}")
-    campaign = db.get(EmailCampaign, payload.get("campaign_id", ""))
-    if not campaign or campaign.deleted_at: return {"skipped": "campaign_missing"}
-    if campaign.status in {"cancelled", "paused"}: return {"skipped": campaign.status}
-    account = db.get(SendingAccount, campaign.sending_account_id) if campaign.sending_account_id else None
+CAMPAIGN_BATCH_LIMIT = 1000
+
+def _campaign_account(db, campaign):
+    account = db.get(SendingAccount, campaign.sending_account_id) \
+        if campaign.sending_account_id else None
     if account is None:
         account = default_identity_account(db, campaign.business_id, "campaign",
                                            campaign.created_by_user_id)
@@ -856,30 +1015,263 @@ def process_campaign_job(db: Session, job: EmailJob, sender=send_smtp) -> dict:
             campaign.sending_account_id = account.id
             campaign.email_identity_id = account.email_identity_id
     if account is not None and is_system_account(db, account):
-        account = None  # system identity is hard-blocked for campaigns
-    sends = db.query(EmailSend).filter_by(campaign_id=campaign.id, status="queued").all()
-    sent = skipped = failed = deferred = 0
-    for send in sends:
-        cb = db.get(ContactBusiness, send.contact_business_id) if send.contact_business_id else None
-        skip = _guard_recipient(db, campaign.business_id, cb)
-        if skip: send.status = skip; skipped += 1; continue
-        if not account or not account.is_active:
-            send.status = "failed"; send.error = "No active sending account"; failed += 1; continue
-        if sent_today(db, account.id) >= effective_daily_cap(account):
-            deferred += 1; continue  # stays queued; job rescheduled below
-        subject = campaign.subject_b if (send.variant == "B" and campaign.subject_b) else campaign.subject
-        ok = _deliver(db, send, account, subject, campaign.body_html, campaign.body_text,
-                      campaign.track_opens, campaign.track_clicks, sender,
-                      user_id=campaign.created_by_user_id)
-        sent += 1 if ok else 0; failed += 0 if ok else 1
-    remaining = db.query(EmailSend).filter_by(campaign_id=campaign.id, status="queued").count()
-    if remaining and deferred:
-        job.status = "pending"; job.run_at = now() + timedelta(hours=1)
-        campaign.status = "sending"
-    else:
-        campaign.status = "sent"; campaign.sent_at = now()
+        return None  # system identity is hard-blocked for campaigns
+    return account
+
+def account_cap_for_date(account):
+    """Callable(date, day_index) -> forecast account daily/warmup cap."""
+    def _cap(d, _idx):
+        at = datetime(d.year, d.month, d.day, 12, tzinfo=timezone.utc)
+        return effective_daily_cap(account, at) if account else None
+    return _cap
+
+def _backfill_recipients(db, campaign, at):
+    """Legacy queued sends (pre-0020) get recipient queue rows."""
+    if db.query(CampaignRecipient).filter_by(campaign_id=campaign.id).count():
+        return
+    sends = db.query(EmailSend).filter_by(campaign_id=campaign.id,
+                                          status="queued") \
+        .order_by(EmailSend.created_at, EmailSend.id).all()
+    for i, send in enumerate(sends):
+        when = send.scheduled_for or campaign.scheduled_at or at
+        if when.tzinfo is None: when = when.replace(tzinfo=timezone.utc)
+        send.scheduled_for = when
+        cb = db.get(ContactBusiness, send.contact_business_id) \
+            if send.contact_business_id else None
+        name = ""
+        if cb and cb.contact:
+            name = f"{cb.contact.first_name or ''} {cb.contact.last_name or ''}".strip()
+        db.add(CampaignRecipient(
+            business_id=campaign.business_id, campaign_id=campaign.id,
+            contact_business_id=send.contact_business_id,
+            email=(send.to_email or "").lower(), name=name, status="pending",
+            scheduled_for=when, position=i, variant=send.variant,
+            email_send_id=send.id))
+    if sends:
+        campaign.audience_count = len(sends)
     db.flush()
-    return {"sent": sent, "skipped": skipped, "failed": failed, "deferred": deferred}
+
+def _recover_stale_claims(db, campaign, at):
+    """Worker restart safety: a recipient claimed ('sending') by a dead
+    worker returns to pending unless its send already went out."""
+    stale = db.query(CampaignRecipient).filter(
+        CampaignRecipient.campaign_id == campaign.id,
+        CampaignRecipient.status == "sending",
+        CampaignRecipient.claimed_at < at - timedelta(minutes=15)).all()
+    for r in stale:
+        send = db.get(EmailSend, r.email_send_id) if r.email_send_id else None
+        if send and send.status in {"sent", "delivered"}:
+            r.status = send.status; r.sent_at = send.sent_at
+        elif send and send.status.startswith("skipped"):
+            r.status = send.status
+        else:
+            r.status = "pending"; r.claimed_at = None
+            if send and send.status == "failed":
+                send.status = "queued"; send.error = None
+    if stale: db.flush()
+
+def _refresh_dynamic_audience(db, campaign, account, at):
+    """Dynamic audience: while sending, new matches join the queue (pace
+    caps still apply in the worker) and pending leavers are cancelled."""
+    from .campaign_service import (add_recipients, audience_from_campaign,
+                                   resolve_audience)
+    resolved = resolve_audience(db, campaign.business_id,
+                                audience_from_campaign(campaign))
+    people = resolved["recipients"]
+    current_ids = {p["contact_business_id"] for p in people}
+    pending = db.query(CampaignRecipient).filter_by(
+        campaign_id=campaign.id, status="pending").all()
+    for r in pending:
+        if r.contact_business_id not in current_ids:
+            r.status = "cancelled"; r.last_error = "No longer in dynamic audience"
+            send = db.get(EmailSend, r.email_send_id) if r.email_send_id else None
+            if send and send.status == "queued":
+                send.status = "skipped_status"; send.error = r.last_error
+    max_pos = db.query(CampaignRecipient.position).filter_by(
+        campaign_id=campaign.id).order_by(
+            CampaignRecipient.position.desc()).first()
+    created = add_recipients(db, campaign, account, people, [at] * len(people),
+                             start_position=(max_pos[0] + 1) if max_pos else 0)
+    if created:
+        campaign.audience_count = db.query(CampaignRecipient) \
+            .filter_by(campaign_id=campaign.id).count()
+    db.flush()
+    return created
+
+def _complete_campaign(db, campaign, at):
+    campaign.status = "sent"
+    campaign.sent_at = at
+    campaign.completed_at = at
+    failed = db.query(CampaignRecipient).filter_by(
+        campaign_id=campaign.id, status="failed").count()
+    sent = db.query(CampaignRecipient).filter(
+        CampaignRecipient.campaign_id == campaign.id,
+        CampaignRecipient.status.in_(["sent", "delivered"])).count()
+    if failed:
+        log_system_event(db, level="warning", source="email",
+                         message=f"Campaign '{campaign.name}' finished with "
+                                 f"{failed} failed send(s)",
+                         business_id=campaign.business_id,
+                         user_id=campaign.created_by_user_id,
+                         context={"campaign_id": campaign.id, "failed": failed,
+                                  "sent": sent})
+    if campaign.created_by_user_id:
+        try:
+            from .notification_service import create_notification
+            create_notification(
+                db, business_id=campaign.business_id,
+                user_id=campaign.created_by_user_id,
+                notification_type="campaign_completed",
+                title=f"Campaign finished: {campaign.name}",
+                body=f"{sent} sent, {failed} failed.",
+                entity_type="email_campaign", entity_id=campaign.id,
+                link_url="/email", dedupe_key=f"campaign_completed:{campaign.id}")
+        except Exception:
+            pass  # notification must never break sending
+
+def process_campaign_job(db: Session, job: EmailJob, sender=send_smtp,
+                         at: datetime | None = None) -> dict:
+    """Paced campaign engine. Due recipients (scheduled_for <= now) are
+    claimed atomically (pending -> sending) so parallel/restarted workers
+    cannot double-send; campaign pace AND account daily/warmup caps both
+    apply (lower wins) with overflow deferred to the next eligible day.
+    Suppression/unsubscribed/bounced are rechecked at send time."""
+    from sqlalchemy import func as _func, update as _update
+    from .campaign_service import (local_day_bounds, next_eligible_start,
+                                   pace_cap_today, plan_from_campaign)
+    at = at or now()
+    if at.tzinfo is None: at = at.replace(tzinfo=timezone.utc)
+    payload = json.loads(job.payload or "{}")
+    campaign = db.get(EmailCampaign, payload.get("campaign_id", ""))
+    if not campaign or campaign.deleted_at: return {"skipped": "campaign_missing"}
+    if campaign.status in {"cancelled", "paused"}: return {"skipped": campaign.status}
+    if campaign.archived_at: return {"skipped": "archived"}
+    account = _campaign_account(db, campaign)
+    _backfill_recipients(db, campaign, at)
+    _recover_stale_claims(db, campaign, at)
+    if campaign.audience_mode == "dynamic" and campaign.launched_at:
+        _refresh_dynamic_audience(db, campaign, account, at)
+    plan = plan_from_campaign(campaign)
+    tz_name = plan["pace_timezone"]
+    day_start, day_end = local_day_bounds(tz_name, at)
+
+    def _sent_between(model_col_status, extra):
+        return db.query(_func.count(EmailSend.id)).filter(
+            EmailSend.status.in_(["sent", "delivered"]),
+            EmailSend.sent_at >= day_start, EmailSend.sent_at < day_end,
+            extra).scalar() or 0
+
+    pace_cap = pace_cap_today(plan, at)
+    campaign_sent_today = _sent_between(
+        None, EmailSend.campaign_id == campaign.id)
+    account_sent_today = _sent_between(
+        None, EmailSend.sending_account_id == account.id) if account else 0
+    account_cap = effective_daily_cap(account, at) if account else 0
+    allowed = None
+    if pace_cap is not None:
+        allowed = max(0, pace_cap - campaign_sent_today)
+    if account:
+        account_allowed = max(0, account_cap - account_sent_today)
+        allowed = account_allowed if allowed is None else min(allowed, account_allowed)
+
+    due = db.query(CampaignRecipient).filter(
+        CampaignRecipient.campaign_id == campaign.id,
+        CampaignRecipient.status == "pending",
+        CampaignRecipient.scheduled_for <= at) \
+        .order_by(CampaignRecipient.scheduled_for, CampaignRecipient.position) \
+        .limit(CAMPAIGN_BATCH_LIMIT).all()
+    sent = skipped = failed = deferred = 0
+    for recipient in due:
+        cb = db.get(ContactBusiness, recipient.contact_business_id) \
+            if recipient.contact_business_id else None
+        skip = _guard_recipient(db, campaign.business_id, cb)
+        # Snapshot email may differ from current contact email; suppression
+        # is checked against both.
+        if not skip and is_suppressed(db, campaign.business_id, recipient.email):
+            skip = "skipped_suppressed"
+        send = db.get(EmailSend, recipient.email_send_id) \
+            if recipient.email_send_id else None
+        if skip:
+            recipient.status = skip; skipped += 1
+            if send and send.status == "queued": send.status = skip
+            continue
+        if not account or not account.is_active:
+            recipient.status = "failed"
+            recipient.last_error = "No active sending account"; failed += 1
+            if send: send.status = "failed"; send.error = recipient.last_error
+            log_system_event(db, level="error", source="email",
+                             message=f"Campaign '{campaign.name}' has no active "
+                                     "sending account",
+                             business_id=campaign.business_id,
+                             context={"campaign_id": campaign.id})
+            continue
+        if allowed is not None and allowed <= 0:
+            # Lower cap wins: defer to the next eligible day, never exceed.
+            recipient.scheduled_for = next_eligible_start(plan, at)
+            if send: send.scheduled_for = recipient.scheduled_for
+            deferred += 1
+            continue
+        # Atomic claim: only one worker wins pending -> sending.
+        claimed = db.execute(_update(CampaignRecipient).where(
+            CampaignRecipient.id == recipient.id,
+            CampaignRecipient.status == "pending").values(
+                status="sending", claimed_at=at,
+                attempts=CampaignRecipient.attempts + 1)).rowcount
+        db.flush()
+        if not claimed:
+            continue  # another worker owns it
+        recipient.status = "sending"; recipient.claimed_at = at
+        if send is None:
+            send = EmailSend(business_id=campaign.business_id,
+                             campaign_id=campaign.id,
+                             contact_business_id=recipient.contact_business_id,
+                             to_email=recipient.email, variant=recipient.variant,
+                             dedupe_key=f"campaign:{campaign.id}:cb:{recipient.contact_business_id}",
+                             scheduled_for=recipient.scheduled_for)
+            db.add(send); db.flush(); recipient.email_send_id = send.id
+        if send.status in {"sent", "delivered"}:
+            recipient.status = send.status; recipient.sent_at = send.sent_at
+            continue  # idempotent replay
+        send.status = "queued"; send.error = None
+        subject = campaign.subject_b if (recipient.variant == "B"
+                                         and campaign.subject_b) else campaign.subject
+        ok = _deliver(db, send, account, subject, campaign.body_html,
+                      campaign.body_text, campaign.track_opens,
+                      campaign.track_clicks, sender,
+                      user_id=campaign.created_by_user_id, at=at)
+        if ok:
+            recipient.status = "sent"; recipient.sent_at = send.sent_at
+            recipient.last_error = None; sent += 1
+            if allowed is not None: allowed -= 1
+        else:
+            recipient.status = "failed"; recipient.last_error = send.error
+            failed += 1
+    db.flush()
+    remaining = db.query(CampaignRecipient).filter(
+        CampaignRecipient.campaign_id == campaign.id,
+        CampaignRecipient.status.in_(["pending", "sending"])).count()
+    if remaining:
+        next_due = db.query(_func.min(CampaignRecipient.scheduled_for)).filter(
+            CampaignRecipient.campaign_id == campaign.id,
+            CampaignRecipient.status == "pending").scalar()
+        job.status = "pending"
+        if next_due is not None and next_due.tzinfo is None:
+            next_due = next_due.replace(tzinfo=timezone.utc)
+        # More already-due work (batch limit) -> run again immediately;
+        # otherwise wake at the next batch (worker also polls).
+        job.run_at = at if (next_due and next_due <= at) else (next_due or at + timedelta(hours=1))
+        ever_sent = db.query(CampaignRecipient).filter(
+            CampaignRecipient.campaign_id == campaign.id,
+            CampaignRecipient.status.in_(
+                ["sent", "delivered", "bounced", "complained", "failed",
+                 "skipped_suppressed", "skipped_status"])).count()
+        campaign.status = "scheduled" if (not ever_sent and next_due
+                                          and next_due > at) else "sending"
+    else:
+        _complete_campaign(db, campaign, at)
+    db.flush()
+    return {"sent": sent, "skipped": skipped, "failed": failed,
+            "deferred": deferred, "remaining": remaining}
 
 def process_sequence_job(db: Session, job: EmailJob, sender=send_smtp) -> dict:
     payload = json.loads(job.payload or "{}")

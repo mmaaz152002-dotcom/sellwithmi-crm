@@ -120,6 +120,87 @@ Contact/Company → Deal (sales Kanban, product line items with prices)
 
 ## Current status
 
+- Professional campaign UI + paced sending (2027-01-01, not pushed):
+  wizard Audience -> Content (block editor) -> Schedule -> Review in
+  components/Campaigns.tsx; audience builder lists/tags/segments/
+  lifecycle/custom filter (incl. custom fields) with live count +
+  dedupe/suppression/unsubscribed/already-sent breakdown, exclusions,
+  snapshot-at-launch or dynamic-while-sending. Schedule Immediate /
+  Scheduled / Paced daily (per-day, start date/time, timezone default
+  Europe/Budapest/business, weekdays-only, burst vs spread N hours,
+  ramp +N/+% with cap, finish estimate e.g. 20k@1k = 20 sending days).
+  Engine: campaign_recipients queue with computed scheduled_for
+  (migration 0020 + email_events); worker claims due batches atomically,
+  campaign pace AND account daily/warmup caps both apply (lower wins,
+  overflow deferred to next eligible day, never exceeded), suppression/
+  unsubscribed/bounced rechecked at send time, pause/resume/cancel
+  remaining, edit pace recomputes unsent only, idempotent launch/claims/
+  stale-claim recovery, progress sent/remaining/next batch/ETA,
+  completion notification + Admin Logs failures. List: status chips,
+  audience + sent/open/click/bounce/unsub rates, progress, search/
+  status/archived filters, duplicate/archive. Detail report: per-day
+  sent/opened/clicked, funnel sent->delivered->opened->clicked, top
+  links, device/client from open/click events, paginated recipient
+  activity. Review checklist identity/audience/pace/subject+preheader/
+  spam/link/image/test-sent/DNS + exact launch confirmation modal.
+  Verify: Email -> Campaigns -> New campaign, build audience (live
+  count), design, Paced 1000/day weekdays-only (finish estimate),
+  Review, send test, Launch; Report shows progress/funnel/recipients;
+  Pause -> Edit pace -> Resume.
+- Email block editor (2027-01-01, not pushed): shared block editor
+  (components/EmailBlockEditor.tsx + lib/emailDesign.ts) for campaigns,
+  sequence steps, templates, automation send-email/custom-email, lite
+  mode for business footer + my signature. Sections 1/2/3 col, heading,
+  rich text (contentEditable toolbar, no new dep), image (media
+  library upload/URL, alt required), button (Outlook VML), divider,
+  spacer, social, product/deal card, HTML block, locked footer;
+  drag/duplicate/delete, style settings, conditional tag/lifecycle
+  blocks evaluated per recipient at send, variable picker + fallbacks,
+  preheader, subject helper, UTM builder, brand kit per business,
+  saved blocks, starters (announcement/newsletter/product launch/cold
+  plain), raw HTML import + raw mode, preview desktop/mobile/dark,
+  send test, link/alt/size/contrast/heading checks, autosave draft +
+  capped version history. Backend app/email_design.py compiles design
+  JSON to table HTML (inline CSS, responsive, dark meta) + text;
+  design_json/preheader stored alongside compiled body_html/body_text
+  (migration 0019: + email_media, business_brand_kits,
+  email_saved_blocks, email_design_versions), server re-compiles on
+  save, sending unchanged. Media: validated/resized/compressed
+  (Pillow pinned), uploads volume, HMAC-token public URL
+  (PUBLIC_BASE_URL must be public in prod). Verify: Email -> Templates -> New template, add a
+  2-col section + button, Preview (mobile/dark), Checks, Save;
+  campaign + sequence step + automation custom email open the same
+  editor; Footer & signature shows the lite editor.
+
+- Visual automation builder Phase B (2027-01-01, not pushed): grouped
+  add-action palette (Email template/custom/enroll-stop sequence, Contact
+  tag/list/lifecycle/score/owner/custom, Deal create/move/won/lost/next
+  action, Task create/notify, Flow wait/condition/goal-exit/end,
+  Integrations webhook/AI); new engine actions send_custom_email,
+  mark_deal_won (pipeline Won stage), mark_deal_lost (exit reason/category
+  required, DealExit recorded), goal, end. Condition builder AND/OR rows +
+  nested groups; fields tags/lists/lifecycle/score/custom/deal stage+value/
+  subscription status/email activity+counts/reply classification/product
+  owned, evaluated server-side with publish reference checks. Wait fixed
+  delay / until date-time / wait-for-event (reply/open/click/tag, optional
+  classification/tag filter) with Event/Timeout canvas columns merging
+  back; enrollment waiting state in context JSON (_wait + due_at timeout),
+  emit_event resumes matching enrollments, process-due runs timeout column;
+  steps JSON extension is backward compatible (legacy wait unchanged).
+  Goal/exit node conditions checked before every step (and at queue end),
+  exits run status goal_met + enrollment completed. Multi-trigger any-of
+  start with per-trigger config pickers (tag/form/pipeline stage/
+  classification/list/lifecycle); stored as trigger_config.triggers JSON
+  (no migration), trigger_type/config columns mirror the first trigger,
+  API exposes triggers[] and legacy single-trigger payloads still work;
+  emit/scheduled-scan/webhook matching is any-of. Publish validation blocks
+  unreachable steps after End, empty branch (both columns), missing
+  refs (steps/triggers/conditions), self-trigger loops, empty goal,
+  wait without timeout / past until, custom email without subject/body,
+  mark-lost without exit reason — node-pinned; drafts still autosave.
+  Phase C/D not started. Verify: open Automations, add a second trigger,
+  insert Wait -> Wait for event, add steps to Event/Timeout columns, add a
+  Goal, break a reference and Publish to see the pinned error.
 - Visual automation builder Phase A (2027-01-01): React Flow canvas
   (@xyflow/react 13.1.0 pinned exact + lockfile) replaces the form builder;
   steps JSON remains storage/execution format, lib/automationGraph.ts
@@ -136,7 +217,8 @@ Contact/Company → Deal (sales Kanban, product line items with prices)
   templates/runs/enroll/test-run preserved. Backend: POST
   /businesses/{id}/automations/validate structured errors + publish blocked
   on missing business-scoped refs (draft autosave structural-only).
-  Phase B/C/D not started. Verify: open Automations, clone a template,
+  (Phase B entry above supersedes the original Phase B/C/D note.)
+  Verify: open Automations, clone a template,
   insert a branch via "+", break a template reference, Publish shows the
   pinned error; fix it, Publish activates.
 
@@ -702,6 +784,51 @@ Contact/Company → Deal (sales Kanban, product line items with prices)
   reply pipeline; Message-ID dedupe; genuine replies stop sequences and mark
   sends replied, auto-reply/OOO does neither; heuristic classification until
   Phase 11 AI fields are filled by OpenRouter; attachments metadata-only.
+
+- 2027-01-01 — 20k scalability hardening (migration 0018, local only,
+  not pushed; Phase B also still pending push approval): clean
+  pagination contract `{items,total,page,page_size}` (25/50/100) for
+  contacts/companies/deals/inbox (+ per-stage board pages with
+  load-more), bulk select-page + select-all-matching filter payload,
+  N+1-free batch serializers, SQL segment/audience filters, 34
+  composite indexes + Postgres pg_trgm trigram search indexes
+  (SQLite LIKE fallback), background chunked CSV import with
+  progress + error report (no row cap, 50 MB file cap), streaming
+  export, column-row dashboard/funnel aggregates (no cache needed
+  yet). Details in BACKEND.md/FRONTEND.md "Scalability hardening".
+  Load test `scripts/load_test.py`, full seed (20k contacts across
+  3 businesses, 5k deals, 50k sends, 50k conversations, 100k timeline
+  events, bulk inserts, seed 35s) on SQLite — no Postgres available
+  locally, so search numbers are LIKE-scan pessimistic vs pg_trgm:
+  contacts page p95 33ms, page 40 45ms, search email 134ms, name
+  113ms, tag+lifecycle filter 21ms, all-businesses contacts 146ms,
+  companies 12ms, deals list 34ms, board 295ms, inbox business
+  101ms / all 265ms, unread 104ms, dashboard business 372ms,
+  dashboard all-businesses 592ms (only endpoint over ~500ms p95;
+  was 2713ms before fixes), funnel 386ms (was 1055ms), global
+  search 40ms, campaign audience-count 42ms, automation burst
+  90ms/event p95 (100 events). Verified: full pytest 170 passed,
+  frontend `npm run build` OK, migration 0018 SQLite
+  upgrade/downgrade/upgrade OK; Postgres trigram path untested
+  (no local Postgres). Pickers still show first 100 contacts/
+  companies (searchable server pickers = follow-up).
+
+- 2027-01-01 — Contacts bulk operations upgrade (local only, not pushed;
+  Phase B + scalability also still pending push): selection checkboxes in
+  a single business AND All Businesses (page select, shift-click range,
+  select-all-matching filter, clear, sticky bulk bar with count +
+  per-business breakdown), grouped Organize/Engage/Danger menus —
+  add/remove tags & lists with inline-create picker, lifecycle, email
+  status/consent guardrails, assign owner, add to pipeline (skip
+  existing open deal option), enroll automation, enroll/stop sequence,
+  export selected/filtered, soft delete with type-the-count confirm for
+  select-all-matching or >50. Backend: one bulk core behind
+  per-business (strict) and all-businesses (grouped per business,
+  per-business permissions, partial succeeded/skipped/failed report with
+  reasons) endpoints, `{filter, action, params}` + `params_by_business`,
+  idempotent tag/list, audit counts per business, automation events only
+  emitted when a trigger actually listens (no flooding). Details in
+  BACKEND.md/FRONTEND.md "Contacts bulk operations".
 
 ## Definition of done (every task)
 
