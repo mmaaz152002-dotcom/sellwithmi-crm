@@ -12,6 +12,8 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy import func, or_
+from sqlalchemy.orm import joinedload
+from collections import defaultdict
 from sqlalchemy.orm import Session
 
 from .. import ai_service
@@ -35,7 +37,8 @@ from ..email_connections_service import (can_access_conversation,
                                          ensure_identity_for_mailbox,
                                          inbox_account_error, route_inbound_by_to)
 from ..email_service import default_identity_account, validate_email_host
-from .contacts import check_company, check_owner, get_cb
+from .contacts import _like_pattern, check_company, check_owner, get_cb
+from ..pagination import envelope, page_params, paginate_query
 from .deals import (DealIn, ExitIn, LineItemIn, MoveIn, apply_exit,
                     create_deal, get_pipeline, get_stage, move_deal,
                     serialize_deal, serialize_pipeline, serialize_product)
@@ -175,18 +178,65 @@ def message_dict(msg: InboxMessage):
             "received_at": iso(msg.received_at), "created_at": iso(msg.created_at)}
 
 
+def _conversation_context(db, convs):
+    """Batch-preload contact/company/deal/stage/assignee/business and the
+    latest-message snippet for a page of conversations (window function,
+    one query) — no per-thread N+1."""
+    ids = [c.id for c in convs] or ["-"]
+    cb_ids = list({c.contact_business_id for c in convs if c.contact_business_id}) or ["-"]
+    cbs = {cb.id: cb for cb in db.query(ContactBusiness)
+           .options(joinedload(ContactBusiness.contact),
+                    joinedload(ContactBusiness.company))
+           .filter(ContactBusiness.id.in_(cb_ids)).all()}
+    deal_ids = list({c.deal_id for c in convs if c.deal_id}) or ["-"]
+    deals = {d.id: d for d in db.query(Deal).filter(Deal.id.in_(deal_ids)).all()}
+    stage_ids = list({d.stage_id for d in deals.values()}) or ["-"]
+    stages = {s.id: s for s in db.query(PipelineStage)
+              .filter(PipelineStage.id.in_(stage_ids)).all()}
+    user_ids = list({c.assigned_user_id for c in convs if c.assigned_user_id}) or ["-"]
+    users = {u.id: u for u in db.query(User).filter(User.id.in_(user_ids)).all()}
+    biz_ids = list({c.business_id for c in convs}) or ["-"]
+    businesses = {b.id: b for b in db.query(Business).filter(Business.id.in_(biz_ids)).all()}
+    ranked = (db.query(InboxMessage.conversation_id, InboxMessage.snippet,
+                       func.row_number().over(
+                           partition_by=InboxMessage.conversation_id,
+                           order_by=(InboxMessage.created_at.desc(),
+                                     InboxMessage.id.desc())).label("rn"))
+              .filter(InboxMessage.conversation_id.in_(ids),
+                      InboxMessage.direction != "internal")
+              .subquery())
+    snippets = dict(db.query(ranked.c.conversation_id, ranked.c.snippet)
+                    .filter(ranked.c.rn == 1).all())
+    return {"cbs": cbs, "deals": deals, "stages": stages, "users": users,
+            "businesses": businesses, "snippets": snippets}
+
+
+def conversation_dicts(db, convs):
+    ctx = _conversation_context(db, convs)
+    return [conversation_dict(db, c, ctx=ctx) for c in convs]
+
+
 def conversation_dict(db, c: Conversation, detail: bool = False,
-                      membership: Membership | None = None):
-    cb = db.get(ContactBusiness, c.contact_business_id) if c.contact_business_id else None
+                      membership: Membership | None = None, ctx=None):
+    if ctx is not None:
+        cb = ctx["cbs"].get(c.contact_business_id) if c.contact_business_id else None
+        deal = ctx["deals"].get(c.deal_id) if c.deal_id else None
+        stage = ctx["stages"].get(deal.stage_id) if deal else None
+        assigned = ctx["users"].get(c.assigned_user_id) if c.assigned_user_id else None
+        business = ctx["businesses"].get(c.business_id)
+        snippet = ctx["snippets"].get(c.id, "")
+    else:
+        cb = db.get(ContactBusiness, c.contact_business_id) if c.contact_business_id else None
+        deal = db.get(Deal, c.deal_id) if c.deal_id else None
+        stage = db.get(PipelineStage, deal.stage_id) if deal else None
+        assigned = db.get(User, c.assigned_user_id) if c.assigned_user_id else None
+        business = db.get(Business, c.business_id)
+        last = db.query(InboxMessage).filter_by(conversation_id=c.id).filter(
+            InboxMessage.direction != "internal").order_by(
+            InboxMessage.created_at.desc()).first()
+        snippet = last.snippet if last else ""
     contact = cb.contact if cb else None
-    company = (db.get(Company, cb.company_id) if cb and cb.company_id else None)
-    deal = db.get(Deal, c.deal_id) if c.deal_id else None
-    stage = db.get(PipelineStage, deal.stage_id) if deal else None
-    assigned = db.get(User, c.assigned_user_id) if c.assigned_user_id else None
-    business = db.get(Business, c.business_id)
-    last = db.query(InboxMessage).filter_by(conversation_id=c.id).filter(
-        InboxMessage.direction != "internal").order_by(
-        InboxMessage.created_at.desc()).first()
+    company = cb.company if cb else None
     out = {
         "id": c.id, "business_id": c.business_id,
         "business_name": business.name if business else None,
@@ -217,7 +267,7 @@ def conversation_dict(db, c: Conversation, detail: bool = False,
         "is_starred": c.is_starred, "snoozed_until": iso(c.snoozed_until),
         "last_message_at": iso(c.last_message_at),
         "last_inbound_at": iso(c.last_inbound_at),
-        "snippet": last.snippet if last else "",
+        "snippet": snippet,
         "source": c.source, "created_at": iso(c.created_at),
     }
     if detail:
@@ -256,9 +306,10 @@ def conversation_dict(db, c: Conversation, detail: bool = False,
             except Exception:
                 out["finance"] = None
         members = db.query(Membership).filter_by(business_id=c.business_id).all()
+        member_names = {u.id: u.name for u in db.query(User).filter(
+            User.id.in_([m.user_id for m in members] or ["-"])).all()}
         out["members"] = [{"user_id": m.user_id,
-                           "name": (db.get(User, m.user_id).name
-                                    if db.get(User, m.user_id) else m.user_id),
+                           "name": member_names.get(m.user_id, m.user_id),
                            "role": m.role} for m in members]
         out["exit_reasons"] = [
             {"id": r.id, "name": r.name, "category": r.category}
@@ -409,11 +460,26 @@ def sync_one_mailbox(business_id: str, mailbox_id: str,
 
 
 # ---------------- conversations ----------------
-def _conversation_query(db, business_ids, filter_name=None, classification=None,
+def _accessible_mailbox_clause(db, user, business_ids):
+    """SQL clause matching can_access_conversation: mailbox-less threads,
+    threads on mailboxes the user may access, and threads whose mailbox
+    row is gone. Mailboxes are few, so resolve accessible ids once
+    instead of filtering 50k conversations in Python."""
+    mailboxes = db.query(Mailbox).filter(
+        Mailbox.business_id.in_(business_ids or ["-"])).all()
+    accessible = [m.id for m in mailboxes if can_access_mailbox(db, user, m)]
+    known = [m.id for m in mailboxes]
+    return or_(Conversation.mailbox_id.is_(None),
+               Conversation.mailbox_id.in_(accessible or ["-"]),
+               ~Conversation.mailbox_id.in_(known or ["-"]))
+
+
+def _conversation_query(db, user, business_ids, filter_name=None, classification=None,
                         assigned_user_id=None, search=None, include_archived=False):
     q = db.query(Conversation).filter(
         Conversation.business_id.in_(business_ids),
-        Conversation.deleted_at.is_(None))
+        Conversation.deleted_at.is_(None),
+        _accessible_mailbox_clause(db, user, business_ids))
     if not include_archived:
         q = q.filter(Conversation.status != "archived")
     if filter_name == "unread":
@@ -431,11 +497,28 @@ def _conversation_query(db, business_ids, filter_name=None, classification=None,
     if assigned_user_id:
         q = q.filter(Conversation.assigned_user_id == assigned_user_id)
     if search:
-        like = f"%{search}%"
-        q = q.filter(or_(Conversation.subject.ilike(like),
-                         Conversation.participant_email.ilike(like),
-                         Conversation.participant_name.ilike(like)))
-    return q.order_by(Conversation.last_message_at.desc())
+        like = _like_pattern(search)
+        q = q.filter(or_(func.lower(Conversation.subject).like(like, escape="\\"),
+                         func.lower(Conversation.participant_email).like(like, escape="\\"),
+                         func.lower(Conversation.participant_name).like(like, escape="\\")))
+    return q.order_by(Conversation.last_message_at.desc(), Conversation.id)
+
+
+def _unread_total(db, user, business_ids) -> int:
+    return int(db.query(func.coalesce(func.sum(Conversation.unread_count), 0)).filter(
+        Conversation.business_id.in_(business_ids or ["-"]),
+        Conversation.deleted_at.is_(None),
+        Conversation.status != "archived",
+        _accessible_mailbox_clause(db, user, business_ids)).scalar() or 0)
+
+
+def _conversation_page(db, user, business_ids, page, page_size, **filters):
+    rows, total = paginate_query(
+        _conversation_query(db, user, business_ids, **filters), page, page_size)
+    items = conversation_dicts(db, rows)
+    return {**envelope(items, total, page, page_size),
+            "conversations": items,
+            "unread_count": _unread_total(db, user, business_ids)}
 
 
 @router.get(B + "/conversations")
@@ -443,50 +526,41 @@ def list_conversations(business_id: str, filter: str | None = None,
                        classification: str | None = None,
                        assigned_user_id: str | None = None,
                        search: str | None = None,
-                       limit: int = Query(default=100, ge=1, le=500),
-                       offset: int = Query(default=0, ge=0),
+                       page: int = Query(default=1, ge=1),
+                       page_size: int = Query(default=25),
                        m: Membership = Depends(require_permission("inbox.view")),
                        user: User = Depends(current_user),
                        db: Session = Depends(get_db)):
+    page, page_size = page_params(page, page_size)
     if filter == "mine":
         assigned_user_id = m.user_id; filter = None
-    q = _conversation_query(db, [business_id], filter, classification,
-                            assigned_user_id, search,
-                            include_archived=(filter == "archived"))
-    rows = [c for c in q.all() if can_access_conversation(db, user, c)]
-    page = rows[offset:offset + limit]
-    return {"conversations": [conversation_dict(db, c) for c in page],
-            "unread_count": sum(c.unread_count for c in db.query(Conversation).filter_by(
-                business_id=business_id).filter(
-                Conversation.deleted_at.is_(None),
-                Conversation.status != "archived").all()
-                if can_access_conversation(db, user, c))}
+    return _conversation_page(
+        db, user, [business_id], page, page_size, filter_name=filter,
+        classification=classification, assigned_user_id=assigned_user_id,
+        search=search, include_archived=(filter == "archived"))
 
 
 @router.get("/api/v1/inbox/conversations")
 def list_all_conversations(filter: str | None = None,
                            classification: str | None = None,
                            search: str | None = None,
-                           limit: int = Query(default=100, ge=1, le=500),
+                           page: int = Query(default=1, ge=1),
+                           page_size: int = Query(default=25),
                            user: User = Depends(current_user),
                            db: Session = Depends(get_db)):
+    page, page_size = page_params(page, page_size)
     memberships = [m for m in db.query(Membership).filter_by(user_id=user.id).all()
                    if has_permission(m.role, "inbox.view")]
     business_ids = [m.business_id for m in memberships]
     if not business_ids:
-        return {"conversations": [], "unread_count": 0}
+        return {**envelope([], 0, page, page_size), "conversations": [],
+                "unread_count": 0}
     assigned = user.id if filter == "mine" else None
-    q = _conversation_query(db, business_ids, None if filter == "mine" else filter,
-                            classification, assigned, search,
-                            include_archived=(filter == "archived"))
-    rows = [c for c in q.all() if can_access_conversation(db, user, c)][:limit]
-    unread = sum(c.unread_count for c in db.query(Conversation).filter(
-        Conversation.business_id.in_(business_ids),
-        Conversation.deleted_at.is_(None),
-        Conversation.status != "archived").all()
-        if can_access_conversation(db, user, c))
-    return {"conversations": [conversation_dict(db, c) for c in rows],
-            "unread_count": unread}
+    return _conversation_page(
+        db, user, business_ids, page, page_size,
+        filter_name=None if filter == "mine" else filter,
+        classification=classification, assigned_user_id=assigned,
+        search=search, include_archived=(filter == "archived"))
 
 
 @router.get(B + "/conversations/{conversation_id}")
@@ -1314,14 +1388,9 @@ def unread_count(user: User = Depends(current_user), db: Session = Depends(get_d
     memberships = [m for m in db.query(Membership).filter_by(user_id=user.id).all()
                    if has_permission(m.role, "inbox.view")]
     business_ids = [m.business_id for m in memberships]
-    conversations = sum(c.unread_count for c in db.query(Conversation).filter(
-        Conversation.business_id.in_(business_ids or ["-"]),
-        Conversation.deleted_at.is_(None),
-        Conversation.status != "archived").all()
-        if can_access_conversation(db, user, c))
     notifications = db.query(Notification).filter_by(
         user_id=user.id, is_read=False).count()
-    return {"unread_conversations": conversations,
+    return {"unread_conversations": _unread_total(db, user, business_ids),
             "unread_notifications": notifications}
 
 

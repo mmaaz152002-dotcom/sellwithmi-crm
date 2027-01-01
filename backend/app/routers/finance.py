@@ -16,7 +16,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload, selectinload
 from ..audit import audit
 from ..db import get_db
 from ..deps import current_user, get_membership, require_permission
@@ -26,7 +26,7 @@ from ..finance_ledger import (CURRENCIES as LEDGER_CURRENCIES, RECURRING_INTERVA
                               ensure_default_categories, expense_display_status,
                               expense_item, is_manual_payment, ledger_query,
                               normalize_name, payment_item, serialize_category)
-from ..models import (Business, Company, ContactBusiness, Deal, Expense, FinanceCategory,
+from ..models import (Business, Company, Contact, ContactBusiness, Deal, Expense, FinanceCategory,
                       Invoice, InvoiceLineItem, InvoiceSequence, Membership, Payment,
                       Product, Subscription, SubscriptionEvent, User)
 from ..permissions import has_permission
@@ -549,19 +549,46 @@ def collected_amount(pay: Payment) -> int:
     return 0
 
 
-def finance_summary(db, business_ids: list[str]) -> dict:
+def finance_summary(db, business_ids: list[str], preloaded: dict | None = None) -> dict:
     """Summary across the given (already authorized) businesses, grouped by
     currency. Top-level fields mirror the primary currency (EUR if present)."""
     moment = now()
     month_start = moment.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-    subs = (db.query(Subscription).filter(Subscription.business_id.in_(business_ids))
-            .filter(Subscription.deleted_at.is_(None)).all()) if business_ids else []
-    invoices = (db.query(Invoice).filter(Invoice.business_id.in_(business_ids))
-                .filter(Invoice.deleted_at.is_(None)).all()) if business_ids else []
-    payments = (db.query(Payment).filter(Payment.business_id.in_(business_ids))
-                .filter(Payment.deleted_at.is_(None)).all()) if business_ids else []
-    expenses = (db.query(Expense).filter(Expense.business_id.in_(business_ids))
-                .filter(Expense.deleted_at.is_(None)).all()) if business_ids else []
+    if preloaded is not None:
+        # Dashboard passes its already-loaded column rows so the same
+        # tables are not hydrated three times per request.
+        subs, invoices = preloaded["subs"], preloaded["invoices"]
+        payments, expenses = preloaded["payments"], preloaded["expenses"]
+    else:
+        subs = (db.query(Subscription).filter(Subscription.business_id.in_(business_ids))
+                .filter(Subscription.deleted_at.is_(None)).all()) if business_ids else []
+        invoices = (db.query(Invoice).options(selectinload(Invoice.line_items))
+                    .filter(Invoice.business_id.in_(business_ids))
+                    .filter(Invoice.deleted_at.is_(None)).all()) if business_ids else []
+        payments = (db.query(Payment).filter(Payment.business_id.in_(business_ids))
+                    .filter(Payment.deleted_at.is_(None)).all()) if business_ids else []
+        expenses = (db.query(Expense).filter(Expense.business_id.in_(business_ids))
+                    .filter(Expense.deleted_at.is_(None)).all()) if business_ids else []
+    # Display names preloaded in bulk (per-payment db.get was an N+1).
+    _cb_ids = list({pay.contact_business_id for pay in payments
+                    if pay.contact_business_id} |
+                   {sub.contact_business_id for sub in subs if sub.contact_business_id})
+    _contact_names = {}
+    for cb_id, first, last, email in (
+            db.query(ContactBusiness.id, Contact.first_name,
+                     Contact.last_name, Contact.email)
+            .outerjoin(Contact, Contact.id == ContactBusiness.contact_id)
+            .filter(ContactBusiness.id.in_(_cb_ids or ["-"]))):
+        _contact_names[cb_id] = (f"{first or ''} {last or ''}".strip() or email)
+    _company_ids = list({pay.company_id for pay in payments if pay.company_id} |
+                        {sub.company_id for sub in subs if sub.company_id})
+    _company_names = {c.id: c.name for c in db.query(Company).filter(
+        Company.id.in_(_company_ids or ["-"])).all()}
+    _user_ids = list({pay.owner_user_id for pay in payments if pay.owner_user_id})
+    _user_names = {u.id: u.name for u in db.query(User).filter(
+        User.id.in_(_user_ids or ["-"])).all()}
+    _business_names = {b.id: b.name for b in db.query(Business).filter(
+        Business.id.in_(business_ids or ["-"])).all()}
 
     currencies: dict[str, dict] = defaultdict(lambda: {
         "mrr_minor": 0, "arr_minor": 0, "collected_total_minor": 0,
@@ -639,20 +666,25 @@ def finance_summary(db, business_ids: list[str]) -> dict:
                 bucket["expansion_mrr_month_minor"] += delta
             elif delta < 0:
                 bucket["contraction_mrr_month_minor"] += -delta
-    # Last-6-months collected series per currency.
+    # Last-6-months collected series per currency (single-pass buckets).
+    _collected_by_month: dict[tuple, int] = defaultdict(int)
+    for p in payments:
+        if p.paid_at:
+            _d = aware(p.paid_at)
+            _collected_by_month[((_d.year, _d.month), p.currency)] += collected_amount(p)
+    _spent_by_month: dict[tuple, int] = defaultdict(int)
+    for e in expenses:
+        if e.expense_date and expense_display_status(e, moment) == "paid":
+            _d = aware(e.expense_date)
+            _spent_by_month[((_d.year, _d.month), e.currency)] += e.amount_minor
     for currency, bucket in currencies.items():
         series = []
         for offset in range(5, -1, -1):
             start = month_start
             for _ in range(offset):
                 start = (start - timedelta(days=1)).replace(day=1)
-            end = add_interval(start, "monthly")
-            total = sum(collected_amount(p) for p in payments
-                        if p.currency == currency and start <= aware(p.paid_at) < end)
-            spent = sum(e.amount_minor for e in expenses
-                        if e.currency == currency
-                        and expense_display_status(e, moment) == "paid"
-                        and start <= aware(e.expense_date) < end)
+            total = _collected_by_month.get(((start.year, start.month), currency), 0)
+            spent = _spent_by_month.get(((start.year, start.month), currency), 0)
             series.append({"month": start.strftime("%Y-%m"),
                            "collected_minor": total, "income_minor": total,
                            "expenses_minor": spent, "net_minor": total - spent})
@@ -704,7 +736,7 @@ def finance_summary(db, business_ids: list[str]) -> dict:
         key = (pay.owner_user_id, pay.currency)
         row = by_person.setdefault(key, {
             "user_id": pay.owner_user_id,
-            "name": user_name(db, pay.owner_user_id) or "Unassigned",
+            "name": _user_names.get(pay.owner_user_id) or "Unassigned",
             "currency": pay.currency, "amount_minor": 0})
         row["amount_minor"] += amount
     by_business: dict[tuple, dict] = {}
@@ -712,19 +744,17 @@ def finance_summary(db, business_ids: list[str]) -> dict:
         amount = collected_amount(pay)
         if amount == 0:
             continue
-        business = db.get(Business, pay.business_id)
         key = (pay.business_id, pay.currency)
         row = by_business.setdefault(key, {
             "business_id": pay.business_id,
-            "business_name": business.name if business else None,
+            "business_name": _business_names.get(pay.business_id),
             "currency": pay.currency, "amount_minor": 0, "mrr_minor": 0})
         row["amount_minor"] += amount
     for sub in subs:
-        business = db.get(Business, sub.business_id)
         key = (sub.business_id, sub.currency)
         row = by_business.setdefault(key, {
             "business_id": sub.business_id,
-            "business_name": business.name if business else None,
+            "business_name": _business_names.get(sub.business_id),
             "currency": sub.currency, "amount_minor": 0, "mrr_minor": 0})
         row["mrr_minor"] += subscription_mrr(sub)
     # Revenue per contact (LTV) top list, per currency.
@@ -736,8 +766,8 @@ def finance_summary(db, business_ids: list[str]) -> dict:
         key = (pay.contact_business_id, pay.currency)
         row = per_contact.setdefault(key, {
             "contact_business_id": pay.contact_business_id, "business_id": pay.business_id,
-            "contact_name": contact_name(db, pay.contact_business_id),
-            "company_name": company_name(db, pay.company_id),
+            "contact_name": _contact_names.get(pay.contact_business_id),
+            "company_name": _company_names.get(pay.company_id),
             "currency": pay.currency, "ltv_minor": 0, "mrr_minor": 0})
         row["ltv_minor"] += amount
     for sub in subs:
@@ -746,8 +776,8 @@ def finance_summary(db, business_ids: list[str]) -> dict:
         key = (sub.contact_business_id, sub.currency)
         row = per_contact.setdefault(key, {
             "contact_business_id": sub.contact_business_id, "business_id": sub.business_id,
-            "contact_name": contact_name(db, sub.contact_business_id),
-            "company_name": company_name(db, sub.company_id),
+            "contact_name": _contact_names.get(sub.contact_business_id),
+            "company_name": _company_names.get(sub.company_id),
             "currency": sub.currency, "ltv_minor": 0, "mrr_minor": 0})
         row["mrr_minor"] += subscription_mrr(sub)
 

@@ -1,8 +1,8 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { CalendarClock, Check, GripVertical, List, Plus, Search, Settings2, SquareKanban, Trash2, X } from "lucide-react";
-import { api, type Member } from "../lib/api";
+import { api, type Member, type Paginated } from "../lib/api";
 import { useAuth } from "../lib/auth";
 import { BusinessLineItemsEditor, DealForm as SharedDealForm,
   isoOrUndefined, lineItemsPayload, type DealFormValues } from "../components/DealForm";
@@ -31,8 +31,11 @@ export type Deal = { id: string; business_id: string; pipeline_id: string; stage
   activities?: { id: string; activity_type: string; title: string; due_at?: string; completed_at?: string }[];
   exits?: { id: string; exit_type: string; exit_stage_name?: string; reason_name?: string;
     category: string; note?: string; competitor?: string; created_at: string }[] };
-type Board = { pipeline: PipelineT; columns: (Stage & { deals: Deal[]; count: number;
-  mrr_minor: number; one_time_minor: number })[] };
+type BoardColumn = Stage & { deals: Deal[]; count: number; total: number;
+  page: number; page_size: number; has_more: boolean;
+  mrr_minor: number; one_time_minor: number };
+type Board = { pipeline: PipelineT; columns: BoardColumn[];
+  page: number; page_size: number };
 type ExitReason = { id: string; name: string; category: string };
 
 export const money = (minor: number, currency = "EUR") =>
@@ -496,6 +499,34 @@ export default function PipelinePage() {
     enabled: !isAll && !!pipeline,
     queryFn: () => api.get<Board>(
       `/api/v1/businesses/${businessId}/pipelines/${pipeline!.id}/board?${filterQs}`) });
+  // Per-stage extra pages appended by "Load more" (board returns page 1
+  // per stage plus full-stage count/totals).
+  const [extraDeals, setExtraDeals] = useState<Record<string, Deal[]>>({});
+  const [stagePages, setStagePages] = useState<Record<string, number>>({});
+  const [loadingStage, setLoadingStage] = useState("");
+  useEffect(() => { setExtraDeals({}); setStagePages({}); },
+    [businessId, pipeline?.id, filterQs]);
+  const loadMoreStage = async (col: BoardColumn) => {
+    if (!pipeline || loadingStage) return;
+    const next = (stagePages[col.id] ?? col.page) + 1;
+    setLoadingStage(col.id);
+    try {
+      const qs = new URLSearchParams(filterQs);
+      qs.set("stage_id", col.id); qs.set("page", String(next));
+      qs.set("page_size", String(col.page_size));
+      const data = await api.get<Board>(
+        `/api/v1/businesses/${businessId}/pipelines/${pipeline.id}/board?${qs}`);
+      const more = data.columns[0]?.deals ?? [];
+      setExtraDeals(prev => ({ ...prev,
+        [col.id]: [...(prev[col.id] ?? []), ...more] }));
+      setStagePages(prev => ({ ...prev, [col.id]: next }));
+    } finally { setLoadingStage(""); }
+  };
+  const columnDeals = (col: BoardColumn) => {
+    const seen = new Set(col.deals.map(d => d.id));
+    return [...col.deals,
+      ...(extraDeals[col.id] ?? []).filter(d => !seen.has(d.id))];
+  };
   const createPipeline = useMutation({ mutationFn: (name: string) =>
       api.post<PipelineT>(`/api/v1/businesses/${businessId}/pipelines`, { name, stages: [
         { name: "New Lead", color: "#9CA3AF", probability: 10 },
@@ -532,7 +563,7 @@ export default function PipelinePage() {
     <div className="card p-10 text-center text-sm text-[#555]">
       Pipelines belong to a business. Select Khutbif AI, Sellwithmi, or Agency Services
       in the business switcher to see its Kanban board.</div></div>;
-  const allDeals = (board.data?.columns.flatMap(c => c.deals) || [])
+  const allDeals = (board.data?.columns.flatMap(c => columnDeals(c)) || [])
     .filter(d => !stageFilter || d.stage_id === stageFilter);
   return <div>
     <div className="flex flex-wrap items-start gap-3 mb-4">
@@ -628,8 +659,13 @@ export default function PipelinePage() {
               <div className="text-xs text-[#555] mt-1 tabular-nums">
                 {money(col.mrr_minor)} MRR · {money(col.one_time_minor)} one-time</div>
             </header>
-            {col.deals.map(d => <DealCard key={d.id} deal={d} onOpen={() => setOpenDealId(d.id)} />)}
+            {columnDeals(col).map(d => <DealCard key={d.id} deal={d} onOpen={() => setOpenDealId(d.id)} />)}
             {!col.deals.length && <div className="text-xs text-[#777] text-center py-4">No deals</div>}
+            {columnDeals(col).length < col.total &&
+              <button className="w-full btn-ghost text-sm mb-2" disabled={loadingStage === col.id}
+                onClick={() => loadMoreStage(col)}>
+                {loadingStage === col.id ? "Loading…"
+                  : `Load more (${columnDeals(col).length} of ${col.total})`}</button>}
             <button className="w-full border border-dashed border-[#C9C9C9] rounded-2xl py-2.5 text-sm text-[#555] hover:border-[#00B14F]"
               onClick={() => setShowCreate(true)}>+ Add deal</button>
           </section>)}
@@ -651,8 +687,8 @@ export function ContactDeals({ businessId, contactId }: { businessId: string; co
   const [showCreate, setShowCreate] = useState(false);
   const [openDealId, setOpenDealId] = useState<string | null>(null);
   const deals = useQuery({ queryKey: ["deals", businessId, "contact", contactId],
-    queryFn: () => api.get<Deal[]>(
-      `/api/v1/businesses/${businessId}/deals?contact_business_id=${contactId}`) });
+    queryFn: async () => (await api.get<Paginated<Deal>>(
+      `/api/v1/businesses/${businessId}/deals?contact_business_id=${contactId}&page_size=100`)).items });
   const pipelines = useQuery({ queryKey: ["pipelines", businessId],
     queryFn: () => api.get<PipelineT[]>(`/api/v1/businesses/${businessId}/pipelines`) });
   return <div>

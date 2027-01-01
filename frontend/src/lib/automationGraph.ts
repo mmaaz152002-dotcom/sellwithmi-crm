@@ -15,9 +15,11 @@
 
 export type Step = { type: string; config: Record<string, unknown> } & Record<string, unknown>;
 export type ConditionRow = { field: string; op: string; value?: unknown } & Record<string, unknown>;
-export type Conditions = { match?: string; conditions?: ConditionRow[] } & Record<string, unknown>;
-/** Address of a step: [2] top-level, [1, "then", 0] inside a branch. */
-export type StepPath = (number | "then" | "else")[];
+export type Conditions = { match?: string; conditions?: ConditionRow[];
+  groups?: Conditions[] } & Record<string, unknown>;
+/** Address of a step: [2] top-level, [1, "then", 0] inside a branch,
+ * [1, "timeout", 0] inside a wait-for-event timeout column. */
+export type StepPath = (number | "then" | "else" | "event" | "timeout")[];
 
 export type GraphNode = {
   id: string;
@@ -63,17 +65,37 @@ export const STEP_META: Record<string, { title: string; color: string; bg: strin
   update_custom_field: { title: "Set custom field", color: "#0891B2", bg: "#ECFEFF" },
   create_deal: { title: "Create deal", color: "#7C3AED", bg: "#F5F3FF" },
   move_deal: { title: "Move deal", color: "#7C3AED", bg: "#F5F3FF" },
+  mark_deal_won: { title: "Mark deal won", color: "#00B14F", bg: "#E3FAF5" },
+  mark_deal_lost: { title: "Mark deal lost", color: "#DC2626", bg: "#FEE2E2" },
   create_next_action: { title: "Create task", color: "#0D9488", bg: "#F0FDF9" },
-  send_email: { title: "Send email", color: "#00B14F", bg: "#E3FAF5" },
+  send_email: { title: "Send email (template)", color: "#00B14F", bg: "#E3FAF5" },
+  send_custom_email: { title: "Send custom email", color: "#00B14F", bg: "#E3FAF5" },
   enroll_sequence: { title: "Enroll in sequence", color: "#00B14F", bg: "#E3FAF5" },
   stop_sequence: { title: "Stop sequence", color: "#00B14F", bg: "#E3FAF5" },
   notify: { title: "Notify", color: "#0D9488", bg: "#F0FDF9" },
   wait: { title: "Wait", color: "#2563EB", bg: "#EFF6FF" },
   branch: { title: "Condition split", color: "#D97706", bg: "#FEF3C7" },
+  goal: { title: "Goal / exit", color: "#059669", bg: "#E3FAF5" },
+  end: { title: "End", color: "#DC2626", bg: "#FEE2E2" },
   webhook: { title: "Webhook", color: "#6B7280", bg: "#F3F4F6" },
   ai: { title: "AI step", color: "#059669", bg: "#E3FAF5" },
 };
 export const ACTION_TYPES = Object.keys(STEP_META);
+
+/** Grouped add-action palette (Phase B). create_next_action is both the
+ * deal next action and the task creator, so it appears in both groups. */
+export const ACTION_GROUPS: [string, string[]][] = [
+  ["Email", ["send_email", "send_custom_email", "enroll_sequence",
+    "stop_sequence"]],
+  ["Contact", ["add_tag", "remove_tag", "add_list", "remove_list",
+    "update_lifecycle", "update_score", "assign_owner",
+    "update_custom_field"]],
+  ["Deal", ["create_deal", "move_deal", "mark_deal_won", "mark_deal_lost",
+    "create_next_action"]],
+  ["Task", ["create_next_action", "notify"]],
+  ["Flow", ["wait", "branch", "goal", "end"]],
+  ["Integrations", ["webhook", "ai"]],
+];
 
 const s = (v: unknown): string => (v == null ? "" : String(v));
 
@@ -93,18 +115,37 @@ export function summarizeStep(step: Step): string {
       return [s(c.title), s(c.pipeline_name), s(c.stage_name)].filter(Boolean).join(" · ")
         || "New deal in default pipeline";
     case "move_deal": return s(c.stage_name) ? `To “${s(c.stage_name)}”` : "Choose a stage";
+    case "mark_deal_won": return s(c.stage_name) ? `To “${s(c.stage_name)}”` : "Won stage";
+    case "mark_deal_lost":
+      return s(c.exit_reason_name) || s(c.exit_category || c.category)
+        || "Choose an exit reason";
     case "create_next_action": return s(c.title) || "Follow up";
     case "send_email":
       return s(c.template_name) || s(c.subject) || "Choose a template";
+    case "send_custom_email": return s(c.subject) || "Write subject + body";
     case "enroll_sequence": return s(c.sequence_name) || "Choose a sequence";
     case "stop_sequence": return s(c.sequence_name) || "Stop all sequences";
     case "notify": return s(c.title) || (c.target === "managers" ? "Notify managers" : "Notify owner");
     case "wait": {
+      if (c.mode === "until") {
+        return c.until ? `Until ${s(c.until).replace("T", " ").slice(0, 16)}`
+          : "Choose date/time";
+      }
+      if (c.mode === "event") {
+        const labels: Record<string, string> = { reply: "reply", open: "email open",
+          click: "email click", tag: c.tag_name ? `tag “${s(c.tag_name)}”` : "tag" };
+        const t = Number(c.timeout_days || 0);
+        return `For ${labels[s(c.event)] || s(c.event) || "event"}` +
+          (t ? ` · timeout ${t}d` : " · set timeout");
+      }
       const d = Number(c.days || 0), h = Number(c.hours || 0);
       if (!d && !h) return "Set a duration";
       return [d ? `${d} day${d === 1 ? "" : "s"}` : "", h ? `${h} hour${h === 1 ? "" : "s"}` : ""]
         .filter(Boolean).join(", ");
     }
+    case "goal":
+      return summarizeConditions(c.conditions as Conditions) || "Add goal conditions";
+    case "end": return "Stop here";
     case "branch": return summarizeConditions(c.conditions as Conditions) || "Add a condition";
     case "webhook": {
       try { return c.url ? new URL(s(c.url)).hostname : "Enter a URL"; }
@@ -116,16 +157,27 @@ export function summarizeStep(step: Step): string {
 }
 
 export function summarizeConditions(conditions?: Conditions | null): string {
-  const rows = conditions?.conditions || [];
-  if (!rows.length) return "";
-  const joiner = conditions?.match === "any" ? " OR " : " AND ";
-  return rows.map((r) => `${r.field} ${r.op} ${s(r.value)}`.trim()).join(joiner);
+  if (!conditions) return "";
+  const parts = (conditions.conditions || [])
+    .filter((r) => r.field)
+    .map((r) => `${r.field} ${r.op} ${Array.isArray(r.value)
+      ? r.value.join("/") : s(r.value)}`.trim());
+  for (const group of conditions.groups || []) {
+    const inner = summarizeConditions(group);
+    if (inner) parts.push(`(${inner})`);
+  }
+  if (!parts.length) return "";
+  return parts.join(conditions.match === "any" ? " OR " : " AND ");
 }
 
 export function defaultStep(type: string): Step {
   const config: Record<string, Record<string, unknown>> = {
-    wait: { days: 1 },
+    wait: { mode: "delay", days: 1 },
     branch: { conditions: { match: "all", conditions: [] }, then_steps: [], else_steps: [] },
+    goal: { conditions: { match: "all", conditions: [] } },
+    end: {},
+    send_custom_email: { subject: "", body_text: "" },
+    mark_deal_lost: { exit_category: "other" },
     notify: { target: "owner", title: "" },
     create_next_action: { title: "", due_in_days: 1 },
     ai: { action: "summarize" },
@@ -136,7 +188,24 @@ export function defaultStep(type: string): Step {
 
 /* ------------------------------------------------------------------ layout */
 
-type Exit = { id: string; handle?: string; insert: InsertTarget; tone?: "yes" | "no" };
+type Exit = { id: string; handle?: string; insert: InsertTarget;
+  tone?: "yes" | "no"; label?: string };
+
+/** Split steps render two columns that merge back: branch Yes/No and
+ * wait-for-event Event/Timeout. Returns [left, right] column specs. */
+function splitColumns(step: Step):
+    [{ side: "then" | "event"; label: string; steps: Step[] },
+     { side: "else" | "timeout"; label: string; steps: Step[] }] | null {
+  const c = step.config || {};
+  if (step.type === "branch") return [
+    { side: "then", label: "Yes", steps: (c.then_steps as Step[]) || [] },
+    { side: "else", label: "No", steps: (c.else_steps as Step[]) || [] }];
+  if (step.type === "wait" && c.mode === "event") return [
+    { side: "event", label: "Event", steps: (c.event_steps as Step[]) || [] },
+    { side: "timeout", label: "Timeout",
+      steps: (c.timeout_steps as Step[]) || [] }];
+  return null;
+}
 type Placed = { width: number; height: number; entry: string | null; exits: Exit[] };
 
 const nodeId = (path: StepPath) => "s" + path.join(".");
@@ -146,12 +215,12 @@ function measure(steps: Step[]): { width: number; height: number } {
   let width = NODE_W, height = 0;
   steps.forEach((step, i) => {
     if (i) height += V_GAP;
-    if (step.type === "branch") {
-      const c = step.config || {};
-      const then = measure((c.then_steps as Step[]) || []);
-      const els = measure((c.else_steps as Step[]) || []);
-      width = Math.max(width, then.width + COL_GAP + els.width);
-      height += NODE_H + V_GAP + Math.max(then.height, els.height);
+    const split = splitColumns(step);
+    if (split) {
+      const left = measure(split[0].steps);
+      const right = measure(split[1].steps);
+      width = Math.max(width, left.width + COL_GAP + right.width);
+      height += NODE_H + V_GAP + Math.max(left.height, right.height);
     } else {
       height += NODE_H;
     }
@@ -180,38 +249,41 @@ function layoutList(steps: Step[], parentPath: StepPath, cx: number, topY: numbe
     for (const ex of prevExits) {
       edges.push({ id: `${ex.id}->${id}`, source: ex.id, target: id,
                    sourceHandle: ex.handle, type: "insert",
-                   label: ex.tone === "yes" ? "Yes" : ex.tone === "no" ? "No" : undefined,
+                   label: ex.label,
                    data: { insert: ex.insert, tone: ex.tone } });
     }
-    if (step.type === "branch") {
-      const c = step.config || {};
-      const thenSteps = (c.then_steps as Step[]) || [];
-      const elseSteps = (c.else_steps as Step[]) || [];
-      const thenM = measure(thenSteps), elseM = measure(elseSteps);
-      const totalW = thenM.width + COL_GAP + elseM.width;
+    const split = splitColumns(step);
+    if (split) {
+      const [left, right] = split;
+      const leftM = measure(left.steps), rightM = measure(right.steps);
+      const totalW = leftM.width + COL_GAP + rightM.width;
       const childY = y + NODE_H + V_GAP;
-      const thenCx = cx - totalW / 2 + thenM.width / 2;
-      const elseCx = cx + totalW / 2 - elseM.width / 2;
-      const thenPlaced = layoutList(thenSteps, [...path, "then"], thenCx, childY, nodes, edges);
-      const elsePlaced = layoutList(elseSteps, [...path, "else"], elseCx, childY, nodes, edges);
+      const leftCx = cx - totalW / 2 + leftM.width / 2;
+      const rightCx = cx + totalW / 2 - rightM.width / 2;
+      const leftPlaced = layoutList(left.steps, [...path, left.side], leftCx, childY, nodes, edges);
+      const rightPlaced = layoutList(right.steps, [...path, right.side], rightCx, childY, nodes, edges);
       const exits: Exit[] = [];
-      const wire = (placed: Placed, side: "then" | "else", list: Step[]) => {
-        const tone = side === "then" ? "yes" as const : "no" as const;
+      const wire = (placed: Placed, col: typeof left | typeof right,
+                    tone: "yes" | "no") => {
         if (placed.entry) {
-          edges.push({ id: `${id}-${side}->${placed.entry}`, source: id,
-                       target: placed.entry, sourceHandle: side, type: "insert",
-                       label: side === "then" ? "Yes" : "No",
-                       data: { insert: { parentPath: [...path, side], index: 0 }, tone } });
-          exits.push(...placed.exits);
+          edges.push({ id: `${id}-${col.side}->${placed.entry}`, source: id,
+                       target: placed.entry, sourceHandle: col.side,
+                       type: "insert", label: col.label,
+                       data: { insert: { parentPath: [...path, col.side],
+                                         index: 0 }, tone } });
+          // Column tails keep their label/tone on the merge connector.
+          exits.push(...placed.exits.map((ex) => ex.label ? ex
+            : { ...ex, label: col.label, tone }));
         } else {
-          exits.push({ id, handle: side, tone,
-                       insert: { parentPath: [...path, side], index: list.length } });
+          exits.push({ id, handle: col.side, tone, label: col.label,
+                       insert: { parentPath: [...path, col.side],
+                                 index: col.steps.length } });
         }
       };
-      wire(thenPlaced, "then", thenSteps);
-      wire(elsePlaced, "else", elseSteps);
+      wire(leftPlaced, left, "yes");
+      wire(rightPlaced, right, "no");
       prevExits = exits;
-      y += NODE_H + V_GAP + Math.max(thenM.height, elseM.height);
+      y += NODE_H + V_GAP + Math.max(leftM.height, rightM.height);
     } else {
       prevExits = [{ id, insert: { parentPath, index: i + 1 } }];
       y += NODE_H;
@@ -259,7 +331,7 @@ export function stepsToGraph(triggerType: string, triggerSummary: string,
     for (const ex of placed.exits) {
       edges.push({ id: `${ex.id}->end`, source: ex.id, target: "end",
                    sourceHandle: ex.handle, type: "insert",
-                   label: ex.tone === "yes" ? "Yes" : ex.tone === "no" ? "No" : undefined,
+                   label: ex.label,
                    data: { insert: ex.insert, tone: ex.tone } });
     }
   } else {
@@ -282,10 +354,13 @@ export function graphToSteps(nodes: GraphNode[]): Step[] {
       .sort((a, b) => Number(a.data.path!.at(-1)) - Number(b.data.path!.at(-1)));
     return siblings.map((n) => {
       const step = clone(n.data.step) as Step;
-      if (step.type === "branch") {
-        step.config = { ...(step.config || {}),
-          then_steps: build([...n.data.path!, "then"]),
-          else_steps: build([...n.data.path!, "else"]) };
+      const split = splitColumns(step);
+      if (split) {
+        step.config = { ...(step.config || {}) };
+        for (const col of split) {
+          step.config[`${col.side}_steps`] =
+            build([...n.data.path!, col.side]);
+        }
       }
       return step;
     });
@@ -300,13 +375,13 @@ export function listAt(steps: Step[], parentPath: StepPath, create = false): Ste
   for (const part of parentPath) {
     if (typeof part === "number") {
       const step = list[part];
-      if (!step || step.type !== "branch") return null;
+      if (!step || !splitColumns(step)) return null;
       // next part selects the side; handled below via lookahead pattern
       list = [step];
     } else {
       const branch = list[0];
       if (!branch) return null;
-      const key = part === "then" ? "then_steps" : "else_steps";
+      const key = `${part}_steps`;
       if (!Array.isArray(branch.config[key])) {
         if (!create) return [];
         branch.config[key] = [];

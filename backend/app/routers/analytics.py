@@ -24,7 +24,8 @@ from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import PlainTextResponse
-from sqlalchemy.orm import Session
+from sqlalchemy import func
+from sqlalchemy.orm import Session, selectinload
 
 from ..db import get_db
 from ..deps import current_user, get_membership, require_permission
@@ -104,22 +105,110 @@ def deal_value(deal) -> dict:
 # ---------------------------------------------------------------- dashboard
 def dashboard_data(db, business_ids, finance_ids, start, end, prev_start, prev_end, project_ids=None, user_id=None):
     moment = now()
-    deals = (db.query(Deal).filter(Deal.business_id.in_(business_ids))
-             .filter(Deal.deleted_at.is_(None)).all()) if business_ids else []
-    exits = (db.query(DealExit).filter(DealExit.business_id.in_(business_ids)).all()
+    # Column-only rows (SimpleNamespace) instead of full ORM hydration:
+    # at 5k deals + 5k payments the ORM object construction dominated
+    # dashboard time. Helpers below only read attributes.
+    from types import SimpleNamespace
+    from ..models import DealLineItem, InvoiceLineItem
+
+    def _rows(query):
+        return [SimpleNamespace(**row._mapping) for row in query]
+
+    deals = _rows(db.query(
+        Deal.id, Deal.business_id, Deal.pipeline_id, Deal.stage_id,
+        Deal.title, Deal.status, Deal.currency, Deal.probability,
+        Deal.next_action, Deal.next_action_date, Deal.stage_entered_at,
+        Deal.won_at)
+        .filter(Deal.business_id.in_(business_ids))
+        .filter(Deal.deleted_at.is_(None))) if business_ids else []
+    _items_by_deal: dict[str, list] = defaultdict(list)
+    if deals:
+        for it in _rows(db.query(
+                DealLineItem.deal_id, DealLineItem.quantity,
+                DealLineItem.unit_price_minor, DealLineItem.discount_percent,
+                DealLineItem.setup_fee_minor, DealLineItem.interval)
+                .filter(DealLineItem.business_id.in_(business_ids))):
+            _items_by_deal[it.deal_id].append(it)
+    for deal in deals:
+        deal.line_items = _items_by_deal.get(deal.id, [])
+    exits = (db.query(DealExit).filter(DealExit.business_id.in_(business_ids),
+                                       DealExit.exit_type.in_({"lost", "disqualified"}),
+                                       DealExit.created_at >= start,
+                                       DealExit.created_at < end).all()
              ) if business_ids else []
-    contacts = (db.query(ContactBusiness)
-                .filter(ContactBusiness.business_id.in_(business_ids))
-                .filter(ContactBusiness.deleted_at.is_(None)).all()) if business_ids else []
-    subs = (db.query(Subscription).filter(Subscription.business_id.in_(finance_ids))
-            .filter(Subscription.deleted_at.is_(None)).all()) if finance_ids else []
-    invoices = (db.query(Invoice).filter(Invoice.business_id.in_(finance_ids))
-                .filter(Invoice.deleted_at.is_(None)).all()) if finance_ids else []
-    payments = (db.query(Payment).filter(Payment.business_id.in_(finance_ids))
-                .filter(Payment.deleted_at.is_(None)).all()) if finance_ids else []
-    expenses = (db.query(Expense).filter(Expense.business_id.in_(finance_ids))
-                .filter(Expense.deleted_at.is_(None)).all()) if finance_ids else []
+    new_leads = (db.query(func.count(ContactBusiness.id))
+                 .filter(ContactBusiness.business_id.in_(business_ids),
+                         ContactBusiness.deleted_at.is_(None),
+                         ContactBusiness.created_at >= start,
+                         ContactBusiness.created_at < end).scalar()
+                 ) if business_ids else 0
+    subs = _rows(db.query(
+        Subscription.id, Subscription.business_id,
+        Subscription.contact_business_id, Subscription.company_id,
+        Subscription.product_id, Subscription.name, Subscription.status,
+        Subscription.interval, Subscription.unit_price_minor,
+        Subscription.quantity, Subscription.discount_percent,
+        Subscription.currency, Subscription.trial_end_at,
+        Subscription.next_billing_at, Subscription.cancelled_at,
+        Subscription.source)
+        .filter(Subscription.business_id.in_(finance_ids))
+        .filter(Subscription.deleted_at.is_(None))) if finance_ids else []
+    invoices = _rows(db.query(
+        Invoice.id, Invoice.business_id, Invoice.contact_business_id,
+        Invoice.company_id, Invoice.subscription_id, Invoice.status,
+        Invoice.currency, Invoice.due_date, Invoice.total_minor,
+        Invoice.amount_paid_minor, Invoice.source)
+        .filter(Invoice.business_id.in_(finance_ids))
+        .filter(Invoice.deleted_at.is_(None))) if finance_ids else []
+    _inv_items: dict[str, list] = defaultdict(list)
+    if invoices:
+        for li in _rows(db.query(
+                InvoiceLineItem.invoice_id, InvoiceLineItem.product_id,
+                InvoiceLineItem.name, InvoiceLineItem.line_total_minor,
+                InvoiceLineItem.sort_order)
+                .join(Invoice, Invoice.id == InvoiceLineItem.invoice_id)
+                .filter(Invoice.business_id.in_(finance_ids))
+                .filter(Invoice.deleted_at.is_(None))):
+            _inv_items[li.invoice_id].append(li)
+    for inv in invoices:
+        inv.line_items = _inv_items.get(inv.id, [])
+    payments = _rows(db.query(
+        Payment.id, Payment.business_id, Payment.invoice_id,
+        Payment.subscription_id, Payment.contact_business_id,
+        Payment.company_id, Payment.owner_user_id, Payment.amount_minor,
+        Payment.currency, Payment.method, Payment.status, Payment.paid_at,
+        Payment.category, Payment.account, Payment.source)
+        .filter(Payment.business_id.in_(finance_ids))
+        .filter(Payment.deleted_at.is_(None))) if finance_ids else []
+    expenses = _rows(db.query(
+        Expense.id, Expense.business_id, Expense.category, Expense.account,
+        Expense.status, Expense.due_date, Expense.amount_minor,
+        Expense.currency, Expense.expense_date, Expense.source)
+        .filter(Expense.business_id.in_(finance_ids))
+        .filter(Expense.deleted_at.is_(None))) if finance_ids else []
+    # SQLite returns naive datetimes; normalize once here instead of
+    # aware()/.replace() inside every month-series scan below.
+    for _row, _fields in [(d, ("next_action_date", "stage_entered_at", "won_at"))
+                          for d in deals] + \
+            [(p, ("paid_at",)) for p in payments] + \
+            [(e, ("expense_date", "due_date")) for e in expenses] + \
+            [(i, ("due_date",)) for i in invoices] + \
+            [(s_, ("trial_end_at", "next_billing_at", "cancelled_at"))
+             for s_ in subs]:
+        for _f in _fields:
+            _v = getattr(_row, _f, None)
+            if _v is not None and _v.tzinfo is None:
+                setattr(_row, _f, _v.replace(tzinfo=timezone.utc))
     invoice_by_id = {i.id: i for i in invoices}
+    # Display names preloaded once: business_name()/user_name() do a
+    # db.get per call and were invoked per payment/deal row below
+    # (thousands of queries per dashboard at 20k scale).
+    _biz_names = {b.id: b.name for b in db.query(Business.id, Business.name)
+                  .filter(Business.id.in_(list({*business_ids, *finance_ids}) or ["-"]))}
+    _user_names = {u.id: u.name for u in db.query(User.id, User.name)
+                   .filter(User.id.in_(
+                       list({pay.owner_user_id for pay in payments
+                             if pay.owner_user_id}) or ["-"]))}
 
     def is_recurring(pay) -> bool:
         if pay.subscription_id:
@@ -223,14 +312,19 @@ def dashboard_data(db, business_ids, finance_ids, start, end, prev_start, prev_e
         cursor = (cursor - timedelta(days=1)).replace(day=1)
         months.append(cursor)
     months = list(reversed(months)) + [month_start]
+    # Single-pass month bucketing (was 12 months x all payments).
+    _month_keys = {(m.year, m.month) for m in months}
+    _by_month_business: dict[tuple, int] = defaultdict(int)
+    for p in payments:
+        if p.currency != primary or not p.paid_at:
+            continue
+        key = (aware(p.paid_at).year, aware(p.paid_at).month)
+        if key in _month_keys:
+            _by_month_business[(key, p.business_id)] += collected_amount(p)
     series = []
     for m_start in months:
-        m_end = (m_start + timedelta(days=32)).replace(day=1)
-        values = {}
-        for bid in finance_ids:
-            values[bid] = sum(collected_amount(p) for p in payments
-                              if p.business_id == bid and p.currency == primary
-                              and in_range(p.paid_at, m_start, m_end))
+        values = {bid: _by_month_business.get(((m_start.year, m_start.month), bid), 0)
+                  for bid in finance_ids}
         series.append({"month": m_start.strftime("%Y-%m"), "values": values,
                        "total_minor": sum(values.values())})
 
@@ -243,25 +337,27 @@ def dashboard_data(db, business_ids, finance_ids, start, end, prev_start, prev_e
             continue
         row = by_business.setdefault((pay.business_id, pay.currency), {
             "business_id": pay.business_id,
-            "business_name": business_name(db, pay.business_id),
+            "business_name": _biz_names.get(pay.business_id),
             "currency": pay.currency, "amount_minor": 0, "mrr_minor": 0})
         row["amount_minor"] += amount
         prow = by_person.setdefault((pay.owner_user_id, pay.currency), {
             "user_id": pay.owner_user_id,
-            "name": user_name(db, pay.owner_user_id) or "Unassigned",
+            "name": _user_names.get(pay.owner_user_id) or "Unassigned",
             "currency": pay.currency, "amount_minor": 0})
         prow["amount_minor"] += amount
     for sub in subs:
         row = by_business.setdefault((sub.business_id, sub.currency), {
             "business_id": sub.business_id,
-            "business_name": business_name(db, sub.business_id),
+            "business_name": _biz_names.get(sub.business_id),
             "currency": sub.currency, "amount_minor": 0, "mrr_minor": 0})
         row["mrr_minor"] += subscription_mrr(sub)
 
-    fin = finance_summary(db, finance_ids) if finance_ids else None
+    _preloaded = {"subs": subs, "invoices": invoices,
+                  "payments": payments, "expenses": expenses}
+    fin = finance_summary(db, finance_ids, preloaded=_preloaded) if finance_ids else None
     # Ledger aggregates (series/category/business/account), finance.view
     # businesses only; empty structures when redacted, never leaked numbers.
-    finance_extra = finance_analytics(db, finance_ids, start, end) if finance_ids else {
+    finance_extra = finance_analytics(db, finance_ids, start, end, preloaded=_preloaded) if finance_ids else {
         "finance_series": [], "finance_by_category": {"income": [], "expense": []},
         "finance_by_business": [], "finance_by_account": [],
         "finance_currencies": []}
@@ -275,58 +371,73 @@ def dashboard_data(db, business_ids, finance_ids, start, end, prev_start, prev_e
                    .filter(TimelineEvent.business_id.in_(business_ids))
                    .order_by(TimelineEvent.created_at.desc()).limit(30).all()):
             activity.append({"kind": "timeline", "business_id": ev.business_id,
-                             "business_name": business_name(db, ev.business_id),
+                             "business_name": _biz_names.get(ev.business_id),
                              "title": ev.title, "event_type": ev.event_type,
                              "created_at": iso(ev.created_at)})
         for log in (db.query(AuditLog).filter(AuditLog.business_id.in_(business_ids))
                     .order_by(AuditLog.created_at.desc()).limit(30).all()):
             activity.append({"kind": "audit", "business_id": log.business_id,
-                             "business_name": business_name(db, log.business_id),
+                             "business_name": _biz_names.get(log.business_id),
                              "title": log.action, "event_type": log.action,
                              "created_at": iso(log.created_at)})
     activity.sort(key=lambda r: r["created_at"] or "", reverse=True)
 
-    # Phase 10 tasks (only businesses with projects.view).
+    # Phase 10 tasks (only businesses with projects.view): counts and
+    # the widget rows come from indexed aggregate/limit queries, not a
+    # full task-table load.
     task_scope = project_ids if project_ids is not None else business_ids
-    all_tasks = (db.query(Task).filter(Task.business_id.in_(task_scope))
-                 .filter(Task.deleted_at.is_(None)).all()) if task_scope else []
-    open_tasks = [t for t in all_tasks if t.status in ("open", "in_progress")]
-    tasks_due_soon = [t for t in open_tasks if t.due_at
-                      and aware(t.due_at) <= moment + timedelta(days=7)]
-    tasks_overdue = [t for t in open_tasks if t.due_at and aware(t.due_at) < moment]
+    def _task_count(*conds):
+        if not task_scope:
+            return 0
+        return db.query(func.count(Task.id)).filter(
+            Task.business_id.in_(task_scope), Task.deleted_at.is_(None),
+            Task.status.in_(("open", "in_progress")), *conds).scalar()
+    tasks_open_count = _task_count()
+    tasks_due_count = _task_count(Task.due_at.isnot(None),
+                                  Task.due_at <= moment + timedelta(days=7))
+    tasks_overdue_count = _task_count(Task.due_at.isnot(None),
+                                      Task.due_at < moment)
+    task_rows = (db.query(Task).filter(
+        Task.business_id.in_(task_scope or ["-"]), Task.deleted_at.is_(None),
+        Task.status.in_(("open", "in_progress")))
+        .order_by(Task.due_at.is_(None), Task.due_at).limit(10).all())
+    tasks_due_soon = (db.query(Task).filter(
+        Task.business_id.in_(task_scope or ["-"]), Task.deleted_at.is_(None),
+        Task.status.in_(("open", "in_progress")), Task.due_at.isnot(None),
+        Task.due_at <= moment + timedelta(days=7))
+        .order_by(Task.due_at).limit(50).all())
     my_task_ids = set()
-    if user_id:
-        my_task_ids = {a.task_id for a in db.query(TaskAssignee)
-                       .filter_by(user_id=user_id).all()}
-    task_rows = sorted(open_tasks,
-                       key=lambda t: (aware(t.due_at) is None, aware(t.due_at)
-                                      or moment))[:10]
+    if user_id and task_rows:
+        my_task_ids = {a.task_id for a in db.query(TaskAssignee).filter(
+            TaskAssignee.user_id == user_id,
+            TaskAssignee.task_id.in_([t.id for t in task_rows])).all()}
     tasks_widget = [{
         "id": t.id, "business_id": t.business_id,
-        "business_name": business_name(db, t.business_id), "title": t.title,
+        "business_name": _biz_names.get(t.business_id), "title": t.title,
         "status": t.status, "priority": t.priority, "due_at": iso(t.due_at),
-        "project_id": t.project_id, "overdue": t in tasks_overdue,
+        "project_id": t.project_id,
+        "overdue": bool(t.due_at and aware(t.due_at) < moment),
         "mine": t.id in my_task_ids} for t in task_rows]
 
     upcoming = []
     for sub in subs:
         if sub.status == "trial" and sub.trial_end_at and aware(sub.trial_end_at) >= moment - timedelta(days=1):
             upcoming.append({"kind": "trial_ending", "business_id": sub.business_id,
-                             "business_name": business_name(db, sub.business_id),
+                             "business_name": _biz_names.get(sub.business_id),
                              "title": f"Trial ending: {sub.name}",
                              "date": iso(sub.trial_end_at), "currency": sub.currency,
                              "amount_minor": subscription_mrr(sub)})
         elif sub.status in {"active", "past_due"} and sub.next_billing_at \
                 and moment - timedelta(days=1) <= aware(sub.next_billing_at) <= moment + timedelta(days=30):
             upcoming.append({"kind": "renewal", "business_id": sub.business_id,
-                             "business_name": business_name(db, sub.business_id),
+                             "business_name": _biz_names.get(sub.business_id),
                              "title": f"Renewal: {sub.name}",
                              "date": iso(sub.next_billing_at), "currency": sub.currency,
                              "amount_minor": subscription_mrr(sub)})
     for deal in open_deals:
         if deal.next_action_date and aware(deal.next_action_date) <= moment + timedelta(days=14):
             upcoming.append({"kind": "next_action", "business_id": deal.business_id,
-                             "business_name": business_name(db, deal.business_id),
+                             "business_name": _biz_names.get(deal.business_id),
                              "title": f"{deal.title}: {deal.next_action or 'Follow up'}",
                              "date": iso(deal.next_action_date),
                              "currency": deal.currency, "amount_minor": None,
@@ -334,17 +445,17 @@ def dashboard_data(db, business_ids, finance_ids, start, end, prev_start, prev_e
                              "overdue": aware(deal.next_action_date) < moment})
     for t in tasks_due_soon:
         upcoming.append({"kind": "task", "business_id": t.business_id,
-                         "business_name": business_name(db, t.business_id),
+                         "business_name": _biz_names.get(t.business_id),
                          "title": f"Task: {t.title}", "date": iso(t.due_at),
                          "currency": None, "amount_minor": None,
                          "task_id": t.id, "project_id": t.project_id,
-                         "overdue": t in tasks_overdue})
+                         "overdue": aware(t.due_at) < moment})
     upcoming.sort(key=lambda r: r["date"] or "")
 
     alerts = []
-    if tasks_overdue:
-        alerts.append({"kind": "overdue_task", "count": len(tasks_overdue),
-                       "title": f"{len(tasks_overdue)} overdue task(s)"})
+    if tasks_overdue_count:
+        alerts.append({"kind": "overdue_task", "count": tasks_overdue_count,
+                       "title": f"{tasks_overdue_count} overdue task(s)"})
     if failed_payments:
         alerts.append({"kind": "payment_failed", "count": len(failed_payments),
                        "title": f"{len(failed_payments)} failed payment(s) in period"})
@@ -379,14 +490,13 @@ def dashboard_data(db, business_ids, finance_ids, start, end, prev_start, prev_e
             "open_deals": len(open_deals),
             "won_in_period": len(won_range), "lost_in_period": len(lost_range),
             "win_rate_percent": round(len(won_range) * 100 / win_base, 1) if win_base else None,
-            "new_leads_in_period": len([c for c in contacts
-                                        if in_range(c.created_at, start, end)]),
+            "new_leads_in_period": new_leads,
             "trials_ending_14d": len(trials_ending),
             "overdue_invoices": len(overdue_invoices),
             "overdue_next_actions": len(overdue_actions),
             "stale_deals": len(stale_deals),
-            "tasks_due": len(tasks_due_soon), "tasks_overdue": len(tasks_overdue),
-            "tasks_open": len(open_tasks), "tasks_status": "live",
+            "tasks_due": tasks_due_count, "tasks_overdue": tasks_overdue_count,
+            "tasks_open": tasks_open_count, "tasks_status": "live",
         },
         "revenue_series_12m": series,
         "revenue_by_business": sorted(by_business.values(), key=lambda r: -r["amount_minor"]),
@@ -413,40 +523,68 @@ def funnel_data(db, business_id, pipeline_id, start, end):
     if not pipeline:
         raise HTTPException(404, "Pipeline not found")
     stages = sorted(pipeline.stages, key=lambda s: s.sort_order)
-    deals = db.query(Deal).filter_by(business_id=business_id, pipeline_id=pipeline_id).all()
-    deal_by_id = {d.id: d for d in deals}
-    history = (db.query(DealStageHistory)
-               .filter_by(business_id=business_id, pipeline_id=pipeline_id)
-               .order_by(DealStageHistory.created_at).all())
-    exits = [e for e in db.query(DealExit).filter_by(business_id=business_id).all()
-             if e.deal_id in deal_by_id]
+    # Column-only rows + one-pass grouping: hydrating every Deal /
+    # line-item / history ORM object and rescanning history per stage
+    # was ~1s at 5k deals / 10k history rows.
+    from ..models import DealLineItem
+    deals = (db.query(Deal.id, Deal.stage_id, Deal.deleted_at, Deal.status,
+                      Deal.currency, Deal.stage_entered_at)
+             .filter_by(business_id=business_id, pipeline_id=pipeline_id).all())
+    deal_ids = {d.id for d in deals}
+    items_by_deal: dict[str, list] = defaultdict(list)
+    for it in (db.query(DealLineItem.deal_id, DealLineItem.quantity,
+                        DealLineItem.unit_price_minor,
+                        DealLineItem.discount_percent,
+                        DealLineItem.setup_fee_minor, DealLineItem.interval)
+               .filter(DealLineItem.business_id == business_id).all()):
+        if it.deal_id in deal_ids:
+            items_by_deal[it.deal_id].append(it)
+    entered_period: dict[str, set] = defaultdict(set)
+    entered_all: dict[str, set] = defaultdict(set)
+    completed_by_stage: dict[str, list] = defaultdict(list)
+    for h in (db.query(DealStageHistory.deal_id, DealStageHistory.to_stage_id,
+                       DealStageHistory.from_stage_id,
+                       DealStageHistory.duration_seconds,
+                       DealStageHistory.created_at)
+              .filter_by(business_id=business_id, pipeline_id=pipeline_id).all()):
+        if h.to_stage_id:
+            entered_all[h.to_stage_id].add(h.deal_id)
+            if in_range(h.created_at, start, end):
+                entered_period[h.to_stage_id].add(h.deal_id)
+        if h.from_stage_id and h.duration_seconds is not None:
+            completed_by_stage[h.from_stage_id].append(h.duration_seconds / 86400)
+    exits_by_stage: dict[str, list] = defaultdict(list)
+    for e in (db.query(DealExit.deal_id, DealExit.exit_stage_id,
+                       DealExit.exit_type, DealExit.created_at)
+              .filter_by(business_id=business_id).all()):
+        if e.deal_id in deal_ids and in_range(e.created_at, start, end):
+            exits_by_stage[e.exit_stage_id].append(e)
+    deals_by_stage: dict[str, list] = defaultdict(list)
+    for d in deals:
+        if d.deleted_at is None:
+            deals_by_stage[d.stage_id].append(d)
     moment = now()
 
     rows = []
     for idx, stage in enumerate(stages):
-        current = [d for d in deals if d.stage_id == stage.id and d.deleted_at is None]
-        entered_ids = {h.deal_id for h in history
-                       if h.to_stage_id == stage.id and in_range(h.created_at, start, end)}
-        entered_all = {h.deal_id for h in history if h.to_stage_id == stage.id}
+        current = deals_by_stage.get(stage.id, [])
+        entered_ids = entered_period.get(stage.id, set())
         next_stage = stages[idx + 1] if idx + 1 < len(stages) else None
         converted = None
         conversion = None
         if next_stage and not stage.is_won and not stage.is_lost:
-            converted_ids = {h.deal_id for h in history
-                             if h.to_stage_id == next_stage.id and h.deal_id in entered_ids}
+            converted_ids = entered_all.get(next_stage.id, set()) & entered_ids
             converted = len(converted_ids)
             conversion = round(converted * 100 / len(entered_ids), 1) if entered_ids else None
-        stage_exits = [e for e in exits if e.exit_stage_id == stage.id
-                       and in_range(e.created_at, start, end)]
-        completed_days = [h.duration_seconds / 86400 for h in history
-                          if h.from_stage_id == stage.id and h.duration_seconds is not None]
+        stage_exits = exits_by_stage.get(stage.id, [])
+        completed_days = completed_by_stage.get(stage.id, [])
         current_days = [(moment - aware(d.stage_entered_at)).total_seconds() / 86400
                         for d in current if d.status == "open" and d.stage_entered_at]
         all_days = completed_days + current_days
         values: dict[str, dict] = defaultdict(lambda: {"mrr_minor": 0, "one_time_minor": 0})
         for deal in current:
             if deal.status in {"open", "won"}:
-                totals = deal_value(deal)
+                totals = line_totals(items_by_deal.get(deal.id, []))
                 values[deal.currency]["mrr_minor"] += totals["mrr_minor"]
                 values[deal.currency]["one_time_minor"] += (
                     totals["one_time_minor"] + totals["setup_fee_minor"])
@@ -457,7 +595,7 @@ def funnel_data(db, business_id, pipeline_id, start, end):
             "is_won": stage.is_won, "is_lost": stage.is_lost,
             "current_count": len(current),
             "entered_in_period": len(entered_ids),
-            "entered_all_time": len(entered_all),
+            "entered_all_time": len(entered_all.get(stage.id, set())),
             "converted_to_next": converted,
             "conversion_to_next_percent": conversion,
             "exited_lost": len(stage_exits),
@@ -492,14 +630,16 @@ def funnel_data(db, business_id, pipeline_id, start, end):
 
 # -------------------------------------------------------------- lost reasons
 def lost_reasons_data(db, business_ids, start, end, pipeline_id=None):
-    deals = (db.query(Deal).filter(Deal.business_id.in_(business_ids)).all()
+    deals = (db.query(Deal).options(selectinload(Deal.line_items))
+             .filter(Deal.business_id.in_(business_ids)).all()
              ) if business_ids else []
     deal_by_id = {d.id: d for d in deals}
     exits = [e for e in (db.query(DealExit)
-                         .filter(DealExit.business_id.in_(business_ids)).all()
+                         .filter(DealExit.business_id.in_(business_ids),
+                                 DealExit.created_at >= start,
+                                 DealExit.created_at < end).all()
                          if business_ids else [])
-             if in_range(e.created_at, start, end)
-             and (pipeline_id is None
+             if (pipeline_id is None
                   or (deal_by_id.get(e.deal_id)
                       and deal_by_id[e.deal_id].pipeline_id == pipeline_id))]
     total = len(exits)
@@ -591,9 +731,10 @@ def lost_reasons_data(db, business_ids, start, end, pipeline_id=None):
 
 # ------------------------------------------------------------------ forecast
 def forecast_data(db, business_ids):
-    deals = [d for d in (db.query(Deal).filter(Deal.business_id.in_(business_ids))
-                         .filter(Deal.deleted_at.is_(None)).all() if business_ids else [])
-             if d.status == "open"]
+    deals = (db.query(Deal).options(selectinload(Deal.line_items))
+             .filter(Deal.business_id.in_(business_ids),
+                     Deal.deleted_at.is_(None), Deal.status == "open").all()
+             ) if business_ids else []
     moment = now()
     buckets: dict[tuple, dict] = {}
     by_owner: dict[tuple, dict] = {}

@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { RefreshCw, Send, Sparkles, X } from "lucide-react";
-import { api } from "../lib/api";
+import { api, type Paginated } from "../lib/api";
 import { useAuth } from "../lib/auth";
 
 export function useAiBusiness() {
@@ -143,8 +143,8 @@ export function PersonalizeBox({ businessId }: { businessId: string }) {
   const [contactId, setContactId] = useState("");
   const [template, setTemplate] = useState("");
   const contacts = useQuery({ queryKey: ["contacts", businessId, "ai-picker"],
-    queryFn: () => api.get<any>(`/api/v1/businesses/${businessId}/contacts?limit=100`) });
-  const rows = contacts.data?.items || contacts.data?.contacts || contacts.data || [];
+    queryFn: () => api.get<Paginated<any>>(`/api/v1/businesses/${businessId}/contacts?page_size=100`) });
+  const rows = contacts.data?.items ?? [];
   const gen = useMutation({
     mutationFn: () => api.post<any>(`/api/v1/businesses/${businessId}/ai/personalize`,
       { contact_business_id: contactId, template_text: template }) });

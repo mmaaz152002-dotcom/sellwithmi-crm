@@ -4,6 +4,9 @@ export type Business = { id:string;name:string;slug:string;color:string;currency
 export type Member = { membership_id:string;user_id:string;name:string;email:string;role:string };
 
 export type ApiError = Error & { status:number; data:unknown };
+/** Server-pagination envelope for collection endpoints (page/page_size
+ * 25|50|100): {items,total,page,page_size}. */
+export type Paginated<T> = { items:T[]; total:number; page:number; page_size:number };
 const asRecord = (v:unknown):Record<string,unknown>|null =>
   v && typeof v==="object" && !Array.isArray(v) ? v as Record<string,unknown> : null;
 function apiError(status:number, data:unknown):ApiError{

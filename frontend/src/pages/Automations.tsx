@@ -1,24 +1,26 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Copy, Pause, Play, Plus, Trash2, X, Zap } from "lucide-react";
-import { api } from "../lib/api";
+import { api, type Paginated } from "../lib/api";
 import { useAuth } from "../lib/auth";
 import AutomationCanvas from "../components/AutomationCanvas";
 
 type Step = { type: string; config: Record<string, any> };
 type Automation = { id: string; name: string; description?: string; status: string;
   trigger_type: string; trigger_config: Record<string, any>;
+  triggers?: { trigger_type: string; trigger_config: Record<string, any> }[];
   conditions: { match?: string; conditions?: any[] }; steps: Step[];
   reentry_policy: string; cooldown_days: number; is_template: boolean;
   template_key?: string; source?: string; webhook_path: string;
-  stats: { runs: number; completed: number; failed: number; waiting: number; enrollments: number } };
+  stats: { runs: number; completed: number; failed: number; waiting: number;
+    goal_met?: number; enrollments: number } };
 type Run = { id: string; automation_id: string; automation_name?: string; status: string;
   trigger_type: string; dry_run: boolean; error?: string; started_at?: string;
   steps?: { step_index: number; step_type: string; status: string; attempts: number;
     detail?: any; error?: string }[] };
 type Template = { key: string; name: string; description: string; trigger_type: string };
 
-const badge = (s: string) => ["active", "completed"].includes(s)
+const badge = (s: string) => ["active", "completed", "goal_met"].includes(s)
   ? "bg-[#E3FAF5] text-[#007A38]"
   : ["failed"].includes(s) ? "bg-[#FEE2E2] text-[#B91C1C]"
   : "bg-[#FEF3C7] text-[#92400E]";
@@ -130,14 +132,17 @@ function AutomationList({ businessId, onEdit }: { businessId: string;
         <div className="flex items-start justify-between gap-3">
           <div><p className="font-semibold">{a.name}</p>
             <p className="text-xs text-[#777] mt-1">
-              Trigger: {a.trigger_type.replaceAll("_", " ")} · {a.steps.length} steps ·
+              Trigger{(a.triggers?.length || 1) > 1 ? "s (any of)" : ""}: {(a.triggers?.length
+                ? a.triggers.map(t => t.trigger_type.replaceAll("_", " ")).join(" OR ")
+                : a.trigger_type.replaceAll("_", " "))} · {a.steps.length} steps ·
               re-entry {a.reentry_policy}{a.is_template ? " · template (draft)" : ""}</p>
             {a.description && <p className="text-sm text-[#555] mt-2">{a.description}</p>}</div>
           <Badge s={a.status} />
         </div>
         <p className="text-xs text-[#555] mt-3">
           Runs {a.stats.runs} · completed {a.stats.completed} · failed {a.stats.failed} ·
-          waiting {a.stats.waiting} · enrollments {a.stats.enrollments}</p>
+          waiting {a.stats.waiting} · goal met {a.stats.goal_met || 0} ·
+          enrollments {a.stats.enrollments}</p>
         <div className="flex flex-wrap gap-2 mt-4">
           <button className="btn-ghost" onClick={() => toggle.mutate(a)}>
             {a.status === "active" ? <><Pause size={14} /> Pause</> : <><Play size={14} /> Activate</>}
@@ -211,7 +216,7 @@ function Runs({ businessId }: { businessId: string }) {
 function TestEnroll({ businessId, automation, onClose }: { businessId: string;
   automation: Automation; onClose: () => void }) {
   const contacts = useQuery({ queryKey: ["contacts", businessId],
-    queryFn: () => api.get<any[]>(`/api/v1/businesses/${businessId}/contacts`) });
+    queryFn: async () => (await api.get<Paginated<any>>(`/api/v1/businesses/${businessId}/contacts?page_size=100`)).items });
   const [contactId, setContactId] = useState("");
   const [result, setResult] = useState<Run | null>(null);
   const [err, setErr] = useState("");

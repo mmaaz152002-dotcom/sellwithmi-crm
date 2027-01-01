@@ -33,11 +33,11 @@ from ..models import (ApiIdempotencyRecord, ApiKey, Company, Contact,
                       WebhookSubscription)
 from .contacts import (CB_FIELDS, PERSON_FIELDS, check_company, check_owner,
                        create_cb, event as timeline_event, get_cb, lists_of,
-                       serialize_cb, serialize_company, set_custom,
+                       serialize_cb, serialize_cbs, serialize_company, set_custom,
                        set_tags_lists, tags_of, validate_cb_values)
 from .deals import (DealIn, ExitIn, LineItemIn, apply_exit, apply_won,
                     build_line_items, get_deal, get_pipeline, get_stage,
-                    record_history, serialize_deal, set_deal_tags)
+                    record_history, serialize_deal, serialize_deals, set_deal_tags)
 from .finance import serialize_subscription
 
 router = APIRouter(tags=["public-api"])
@@ -257,7 +257,8 @@ def _paginate(rows, limit, serializer):
     if len(rows) > limit and page:
         last = page[-1]
         next_cursor = _cursor_encode(last.updated_at, last.id)
-    return {"data": [serializer(r) for r in page], "next_cursor": next_cursor,
+    data = serializer(page) if getattr(serializer, "batch", False) else [serializer(r) for r in page]
+    return {"data": data, "next_cursor": next_cursor,
             "has_more": next_cursor is not None}
 
 
@@ -730,7 +731,8 @@ def public_list_contacts(request: Request, limit: int = Query(default=50, ge=1, 
     rows = q.order_by(ContactBusiness.updated_at.asc(), ContactBusiness.id.asc()) \
         .limit(limit + 1).all()
     db.commit()
-    return _paginate(rows, limit, lambda cb: serialize_cb(db, cb))
+    batch = lambda page: serialize_cbs(db, page); batch.batch = True
+    return _paginate(rows, limit, batch)
 
 
 @router.get("/api/public/v1/contacts/{cb_id}", tags=["public-api"])
@@ -1093,7 +1095,8 @@ def public_list_deals(request: Request, limit: int = Query(default=50, ge=1, le=
     q = _apply_cursor(q, Deal, cursor)
     rows = q.order_by(Deal.updated_at.asc(), Deal.id.asc()).limit(limit + 1).all()
     db.commit()
-    return _paginate(rows, limit, lambda d: serialize_deal(db, d))
+    batch = lambda page: serialize_deals(db, page); batch.batch = True
+    return _paginate(rows, limit, batch)
 
 
 @router.get("/api/public/v1/deals/{deal_id}", tags=["public-api"])

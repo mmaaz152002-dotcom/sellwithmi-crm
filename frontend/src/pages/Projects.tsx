@@ -3,7 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowDown, ArrowUp, CalendarDays, Check, ChevronLeft, ChevronRight,
   Clock, Download, FolderKanban, List, Paperclip, Play, Plus, Square,
   SquareKanban, Trash2, Upload, X } from "lucide-react";
-import { api, type Member } from "../lib/api";
+import { api, type Member, type Paginated } from "../lib/api";
 import { useAuth } from "../lib/auth";
 import { money } from "./Pipeline";
 
@@ -231,7 +231,7 @@ function ProjectForm({ businessId, onClose, onDone }: { businessId: string;
   const members = useQuery({ queryKey: ["members", businessId],
     queryFn: () => api.members(businessId) });
   const contacts = useQuery({ queryKey: ["contacts", businessId],
-    queryFn: () => api.get<any[]>(`/api/v1/businesses/${businessId}/contacts`) });
+    queryFn: async () => (await api.get<Paginated<any>>(`/api/v1/businesses/${businessId}/contacts?page_size=100`)).items });
   const [f, setF] = useState({ name: "", description: "", status: "planned",
     due_at: "", budget_hours: "", budget_amount: "", hourly: "", cost: "",
     owner_user_id: "", contact_business_id: "", color: "#00B14F" });

@@ -338,11 +338,18 @@ def test_send_email_action_queues_and_loop_protection():
     assert any(x.get("sent") == 1 for x in results)
     assert "ahmed9@mosque.example" in sent
     db.close()
-    # Loop protection: self-triggering tag automation terminates via depth cap.
+    # Loop protection: self-triggering tag automation terminates via depth
+    # cap. Phase B publish validation blocks creating this active, so build
+    # it as a draft and flip it active directly (legacy automation) to keep
+    # covering the runtime guard.
     loop = make_automation(
         "Loop tag", "tag_added",
         [{"type": "add_tag", "config": {"tag_name": "Loop9"}}],
-        trigger_config={"tag_name": "Loop9"})
+        trigger_config={"tag_name": "Loop9"}, status="draft")
+    from app.models import Automation as _Automation
+    db = SessionLocal()
+    db.get(_Automation, loop["id"]).status = "active"
+    db.commit(); db.close()
     r = client.post(f"/api/v1/businesses/{kh()}/tags", json={"name": "Loop9"}, headers=H)
     loop_tag = r.json()
     client.post(f"/api/v1/businesses/{kh()}/contacts/bulk", json={

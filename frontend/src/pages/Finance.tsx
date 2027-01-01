@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Download, Pause, Play, Plus, RefreshCw, Trash2, X } from "lucide-react";
-import { api } from "../lib/api";
+import { api, type Paginated } from "../lib/api";
 import { useAuth } from "../lib/auth";
 import FinanceLedger from "../components/FinanceLedger";
 import { CURRENCY_OPTIONS, money } from "../lib/money";
@@ -227,7 +227,7 @@ export default function FinancePage() {
   const expenses = useQuery({ queryKey: ["finance", "expenses", businessId],
     queryFn: () => api.get<Expense[]>(collectionPath(businessId, "expenses")) });
   const contacts = useQuery({ queryKey: ["contacts", businessId], enabled: !isAll,
-    queryFn: () => api.get<ContactOption[]>(`/api/v1/businesses/${businessId}/contacts`) });
+    queryFn: async () => (await api.get<Paginated<ContactOption>>(`/api/v1/businesses/${businessId}/contacts?page_size=100`)).items });
   const products = useQuery({ queryKey: ["products", businessId], enabled: !isAll,
     queryFn: () => api.get<ProductOption[]>(`/api/v1/businesses/${businessId}/products`) });
 

@@ -146,9 +146,9 @@ def test_deal_line_totals_move_history_and_board():
     assert trial["one_time_minor"] == 9000 + 9900
     # filters
     assert len(client.get(f"/api/v1/businesses/{kh()}/deals",
-                          params={"contact_business_id": contact["id"]}).json()) == 1
+                          params={"contact_business_id": contact["id"]}).json()["items"]) == 1
     assert client.get(f"/api/v1/businesses/{kh()}/deals",
-                      params={"search": "nonexistent-xyz"}).json() == []
+                      params={"search": "nonexistent-xyz"}).json()["items"] == []
     # note + activity
     assert client.post(f"/api/v1/businesses/{kh()}/deals/{deal['id']}/notes",
                        json={"body": "Board meeting Friday"}, headers=H).status_code == 201

@@ -175,7 +175,7 @@ def test_deal_description_crud_and_search():
         "Updated scope: two displays"
     r = client.get(f"/api/v1/businesses/{a()}/deals",
                    params={"search": "two displays"})
-    assert [d["id"] for d in r.json()] == [deal["id"]]
+    assert [d["id"] for d in r.json()["items"]] == [deal["id"]]
     r = client.get("/api/v1/search", params={
         "q": "two displays", "business_id": a()})
     assert deal["id"] in [i["id"] for i in r.json()["groups"]["deals"]]
@@ -185,7 +185,7 @@ def test_deal_description_crud_and_search():
     assert r.json()["description"] is None
     r = client.get(f"/api/v1/businesses/{_state['B']}/deals",
                    params={"search": "Description deal"})
-    assert r.json() == []
+    assert r.json()["items"] == []
 
 
 def test_deal_options_and_create_chosen_pipeline_stage_products():

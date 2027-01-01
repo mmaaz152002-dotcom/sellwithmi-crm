@@ -7,7 +7,8 @@ import {
   Plus, Reply, Search, Send, Settings2, Sparkles, SquareKanban, Star, Tag,
   Trash2, X,
 } from "lucide-react";
-import { api, type ApiError } from "../lib/api";
+import { api, type ApiError, type Paginated } from "../lib/api";
+import Pagination, { type PageSize } from "../components/Pagination";
 import { DealForm as SharedDealForm, isoOrUndefined, lineItemsPayload,
   normalizeDealOptions, type DealFormValues } from "../components/DealForm";
 import { useAuth } from "../lib/auth";
@@ -153,6 +154,8 @@ export default function InboxPage() {
   const [showCompose, setShowCompose] = useState(Boolean(params.get("compose_cb")));
   const [notice, setNotice] = useState("");
   const [selectedMessageIds, setSelectedMessageIds] = useState<string[]>([]);
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState<PageSize>(25);
 
   const isAll = !businessId || businessId === "all";
   const listPath = useMemo(() => {
@@ -160,12 +163,15 @@ export default function InboxPage() {
     if (["unread", "needs_reply", "mine", "archived"].includes(filter)) q.set("filter", filter);
     if (["interested", "question", "not_interested"].includes(filter)) q.set("classification", filter);
     if (search) q.set("search", search);
+    q.set("page", String(page)); q.set("page_size", String(pageSize));
     return isAll ? `/api/v1/inbox/conversations?${q}`
       : `/api/v1/businesses/${businessId}/inbox/conversations?${q}`;
-  }, [businessId, isAll, filter, search]);
+  }, [businessId, isAll, filter, search, page, pageSize]);
+  useEffect(() => { setPage(1); }, [businessId, filter, search]);
   const list = useQuery({
     queryKey: ["inbox-list", listPath],
-    queryFn: () => api.get<{ conversations: Conversation[]; unread_count: number }>(listPath),
+    queryFn: () => api.get<Paginated<Conversation> & {
+      conversations: Conversation[]; unread_count: number }>(listPath),
   });
   const conversations = list.data?.conversations ?? [];
   const selected = conversations.find(c => c.id === selectedId) ?? conversations[0];
@@ -220,7 +226,7 @@ export default function InboxPage() {
         aria-label="Threads">
         <div className="flex items-center gap-2 px-1 pb-2">
           <h2 className="font-semibold flex-1">Threads
-            <span className="ml-2 text-xs bg-[#F0F2F1] rounded-full px-2 py-0.5">{conversations.length}</span></h2>
+            <span className="ml-2 text-xs bg-[#F0F2F1] rounded-full px-2 py-0.5">{list.data?.total ?? conversations.length}</span></h2>
         </div>
         <div className="flex flex-wrap gap-1.5 mb-3">
           {FILTERS.map(([id, label]) =>
@@ -266,6 +272,10 @@ export default function InboxPage() {
               </div>
             </button>)}
         </div>
+        {list.data && <Pagination page={page} pageSize={pageSize}
+          total={list.data.total} label="threads" fetching={list.isFetching}
+          onPage={p => { setPage(p); setSelectedId(null); }}
+          onPageSize={size => { setPageSize(size); setPage(1); }} />}
       </section>
 
       {/* Thread view */}
@@ -1330,8 +1340,8 @@ function Compose({ defaultBusiness, memberships, presetContact, onClose, invalid
   const cursorKnown = useRef(false);
   const contacts = useQuery({
     queryKey: ["compose-contacts", businessId],
-    queryFn: () => api.get<{ id: string; name: string; email?: string }[]>(
-      `/api/v1/businesses/${businessId}/contacts`),
+    queryFn: async () => (await api.get<Paginated<{ id: string; name: string; email?: string }>>(
+      `/api/v1/businesses/${businessId}/contacts?page_size=100`)).items,
     enabled: Boolean(businessId),
   });
   const available = useAvailableIdentities(businessId, "inbox",

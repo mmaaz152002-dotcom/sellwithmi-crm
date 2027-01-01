@@ -323,17 +323,21 @@ def _month_starts(start: datetime, end: datetime, cap: int = 36) -> list[datetim
 
 
 def finance_analytics(db: Session, business_ids: list[str],
-                      start: datetime, end: datetime) -> dict:
+                      start: datetime, end: datetime,
+                      preloaded: dict | None = None) -> dict:
     """Dashboard finance aggregates for [start, end): monthly series
     (zero-filled, capped at 36 months), by category / business / account.
     Paid expenses only in expenses/net; pending/overdue separate.
     Caller must pass only finance.view-authorized business ids."""
     moment = now()
     names = _business_names(db, business_ids)
-    payments = (db.query(Payment).filter(Payment.business_id.in_(business_ids))
-                .filter(Payment.deleted_at.is_(None)).all()) if business_ids else []
-    expenses = (db.query(Expense).filter(Expense.business_id.in_(business_ids))
-                .filter(Expense.deleted_at.is_(None)).all()) if business_ids else []
+    if preloaded is not None:
+        payments, expenses = preloaded["payments"], preloaded["expenses"]
+    else:
+        payments = (db.query(Payment).filter(Payment.business_id.in_(business_ids))
+                    .filter(Payment.deleted_at.is_(None)).all()) if business_ids else []
+        expenses = (db.query(Expense).filter(Expense.business_id.in_(business_ids))
+                    .filter(Expense.deleted_at.is_(None)).all()) if business_ids else []
 
     def in_range(dt) -> bool:
         dt = aware(dt)
@@ -342,19 +346,24 @@ def finance_analytics(db: Session, business_ids: list[str],
     currencies = sorted({p.currency for p in payments if in_range(p.paid_at)}
                         | {e.currency for e in expenses if in_range(e.expense_date)})
 
+    # Single-pass month bucketing (was months x payments + months x expenses).
+    from collections import defaultdict as _dd
+    _income: dict[tuple, int] = _dd(int)
+    for p in payments:
+        if p.status in {"succeeded", "refunded"} and in_range(p.paid_at):
+            _d = aware(p.paid_at)
+            _income[((_d.year, _d.month), p.currency)] += (
+                -p.amount_minor if p.status == "refunded" else p.amount_minor)
+    _spent: dict[tuple, int] = _dd(int)
+    for e in expenses:
+        if expense_display_status(e, moment) == "paid" and in_range(e.expense_date):
+            _d = aware(e.expense_date)
+            _spent[((_d.year, _d.month), e.currency)] += e.amount_minor
     series: list[dict] = []
     for m_start in _month_starts(start, end):
-        m_end = (m_start + timedelta(days=32)).replace(day=1)
         for currency in currencies or ["EUR"]:
-            income = sum((-p.amount_minor if p.status == "refunded" else p.amount_minor)
-                         for p in payments
-                         if p.currency == currency and p.status in {"succeeded", "refunded"}
-                         and m_start <= aware(p.paid_at) < m_end and in_range(p.paid_at))
-            spent = sum(e.amount_minor for e in expenses
-                        if e.currency == currency
-                        and expense_display_status(e, moment) == "paid"
-                        and m_start <= aware(e.expense_date) < m_end
-                        and in_range(e.expense_date))
+            income = _income.get(((m_start.year, m_start.month), currency), 0)
+            spent = _spent.get(((m_start.year, m_start.month), currency), 0)
             series.append({"month": m_start.strftime("%Y-%m"), "currency": currency,
                            "income_minor": income, "expenses_minor": spent,
                            "net_minor": income - spent})

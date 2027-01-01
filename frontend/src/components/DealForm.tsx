@@ -1,7 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Trash2 } from "lucide-react";
-import { api } from "../lib/api";
+import { api, type Paginated } from "../lib/api";
 import { useAuth } from "../lib/auth";
 import { money } from "../lib/money";
 
@@ -346,15 +346,15 @@ export function DealForm(props: DealFormProps) {
       `/api/v1/businesses/${businessId}/products`) });
   const companiesQ = useQuery({ queryKey: ["companies", businessId],
     enabled: !options,
-    queryFn: () => api.get<unknown[]>(
-      `/api/v1/businesses/${businessId}/companies`) });
+    queryFn: async () => (await api.get<Paginated<unknown>>(
+      `/api/v1/businesses/${businessId}/companies?page_size=100`)).items });
   const membersQ = useQuery({ queryKey: ["members", businessId],
     enabled: !options, queryFn: () => api.members(businessId) });
   // Contacts always load so the contact picker stays fully editable even
   // when deal-options only carries the conversation's contact.
   const contactsQ = useQuery({ queryKey: ["contacts", businessId],
-    queryFn: () => api.get<unknown[]>(
-      `/api/v1/businesses/${businessId}/contacts`) });
+    queryFn: async () => (await api.get<Paginated<unknown>>(
+      `/api/v1/businesses/${businessId}/contacts?page_size=100`)).items });
 
   const fetched = useMemo<DealFormOptions | null>(() => {
     if (options) return options;

@@ -201,12 +201,18 @@ def test_fluentcrm_preset_import():
     r = client.post(f"/api/v1/businesses/{kh()}/contacts/import",
                     files={"file": ("fluent.csv", io.BytesIO(csv_text.encode()), "text/csv")},
                     data={"preset": "fluentcrm", "duplicate": "skip"}, headers=H)
-    assert r.status_code == 200, r.text
+    assert r.status_code == 202, r.text
     body = r.json()
+    for _ in range(100):
+        if body["status"] in ("done", "failed"):
+            break
+        body = client.get(
+            f"/api/v1/businesses/{kh()}/contacts/import/{body['id']}").json()
+    assert body["status"] == "done", body
     assert body["created"] == 2 and body["mapping"]["email"] == "Email Address"
     r = client.get(f"/api/v1/businesses/{kh()}/contacts",
                    params={"search": "agnes13"})
-    contact = r.json()[0]
+    contact = r.json()["items"][0]
     assert contact["name"] == "Ágnes Nagy"
     assert {t["name"] for t in contact["tags"]} == {"Mosque", "VIP"}
     assert contact["external_source"] == "fluentcrm"
@@ -214,7 +220,14 @@ def test_fluentcrm_preset_import():
     r = client.post(f"/api/v1/businesses/{kh()}/contacts/import",
                     files={"file": ("fluent.csv", io.BytesIO(csv_text.encode()), "text/csv")},
                     data={"preset": "fluentcrm", "duplicate": "skip"}, headers=H)
-    assert r.json()["created"] == 0 and r.json()["skipped"] == 2
+    assert r.status_code == 202, r.text
+    body = r.json()
+    for _ in range(100):
+        if body["status"] in ("done", "failed"):
+            break
+        body = client.get(
+            f"/api/v1/businesses/{kh()}/contacts/import/{body['id']}").json()
+    assert body["created"] == 0 and body["skipped"] == 2, body
 
 
 def test_fluentboards_import():

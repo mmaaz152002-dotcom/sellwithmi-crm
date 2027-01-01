@@ -15,7 +15,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
 from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy import func, or_
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 
 from ..audit import audit
 from ..config import get_settings
@@ -29,6 +29,7 @@ from ..models import (Booking, BookingPage, Business, Company, Contact,
 from ..notification_service import (create_notification, get_prefs,
                                     prefs_dict, push_configured)
 from ..permissions import has_permission
+from .contacts import _like_pattern
 from ..project_service import create_task_record
 
 router = APIRouter(tags=["productivity"])
@@ -66,7 +67,7 @@ def global_search(q: str = Query(min_length=1, max_length=120),
                   business_id: str = "all",
                   limit: int = Query(default=6, ge=1, le=20),
                   user: User = Depends(current_user), db: Session = Depends(get_db)):
-    like = f"%{q.strip().lower()}%"
+    like = _like_pattern(q.strip())
     groups: dict[str, list] = {}
 
     def scoped(permission):
@@ -80,11 +81,12 @@ def global_search(q: str = Query(min_length=1, max_length=120),
     ids = scoped("contacts.view"); names = biz_names(db, ids)
     if ids:
         rows = (db.query(ContactBusiness).join(Contact, Contact.id == ContactBusiness.contact_id)
+                .options(joinedload(ContactBusiness.contact))
                 .filter(ContactBusiness.business_id.in_(ids),
                         ContactBusiness.deleted_at.is_(None),
-                        or_(func.lower(Contact.first_name).like(like),
-                            func.lower(Contact.last_name).like(like),
-                            func.lower(Contact.email).like(like),
+                        or_(func.lower(Contact.first_name).like(like, escape="\\"),
+                            func.lower(Contact.last_name).like(like, escape="\\"),
+                            func.lower(Contact.email).like(like, escape="\\"),
                             Contact.phone.like(f"%{q.strip()}%")))
                 .limit(limit).all())
         for cb in rows:
@@ -95,8 +97,8 @@ def global_search(q: str = Query(min_length=1, max_length=120),
                 f"/contacts/{cb.business_id}/{cb.id}")
         for comp in (db.query(Company).filter(
                 Company.business_id.in_(ids), Company.deleted_at.is_(None),
-                or_(func.lower(Company.name).like(like),
-                    func.lower(Company.domain).like(like))).limit(limit).all()):
+                or_(func.lower(Company.name).like(like, escape="\\"),
+                    func.lower(Company.domain).like(like, escape="\\"))).limit(limit).all()):
             add("companies", comp.business_id, names, comp.id, comp.name,
                 comp.domain or comp.industry or "",
                 f"/companies/{comp.business_id}/{comp.id}")
@@ -105,8 +107,8 @@ def global_search(q: str = Query(min_length=1, max_length=120),
     if ids:
         for d in (db.query(Deal).filter(
                 Deal.business_id.in_(ids), Deal.deleted_at.is_(None),
-                or_(func.lower(Deal.title).like(like),
-                    func.lower(Deal.description).like(like))).limit(limit).all()):
+                or_(func.lower(Deal.title).like(like, escape="\\"),
+                    func.lower(Deal.description).like(like, escape="\\"))).limit(limit).all()):
             add("deals", d.business_id, names, d.id, d.title,
                 f"{d.status} · {d.currency}", f"/pipeline?deal_id={d.id}")
 
@@ -114,11 +116,11 @@ def global_search(q: str = Query(min_length=1, max_length=120),
     if ids:
         for p in (db.query(Project).filter(
                 Project.business_id.in_(ids), Project.deleted_at.is_(None),
-                func.lower(Project.name).like(like)).limit(limit).all()):
+                func.lower(Project.name).like(like, escape="\\")).limit(limit).all()):
             add("projects", p.business_id, names, p.id, p.name, p.status, "/projects")
         for t in (db.query(Task).filter(
                 Task.business_id.in_(ids), Task.deleted_at.is_(None),
-                func.lower(Task.title).like(like)).limit(limit).all()):
+                func.lower(Task.title).like(like, escape="\\")).limit(limit).all()):
             add("tasks", t.business_id, names, t.id, t.title,
                 f"{t.status} · {t.priority}", "/projects")
 
@@ -126,9 +128,9 @@ def global_search(q: str = Query(min_length=1, max_length=120),
     if ids:
         for c in (db.query(Conversation).filter(
                 Conversation.business_id.in_(ids), Conversation.deleted_at.is_(None),
-                or_(func.lower(Conversation.subject).like(like),
-                    func.lower(Conversation.participant_email).like(like),
-                    func.lower(Conversation.participant_name).like(like)))
+                or_(func.lower(Conversation.subject).like(like, escape="\\"),
+                    func.lower(Conversation.participant_email).like(like, escape="\\"),
+                    func.lower(Conversation.participant_name).like(like, escape="\\")))
                 .limit(limit).all()):
             add("conversations", c.business_id, names, c.id,
                 c.subject or "(no subject)",
@@ -139,7 +141,7 @@ def global_search(q: str = Query(min_length=1, max_length=120),
     if ids:
         for p in (db.query(Product).filter(
                 Product.business_id.in_(ids), Product.deleted_at.is_(None),
-                func.lower(Product.name).like(like)).limit(limit).all()):
+                func.lower(Product.name).like(like, escape="\\")).limit(limit).all()):
             add("products", p.business_id, names, p.id, p.name,
                 f"{p.pricing_model} · {p.currency}", "/products")
 
@@ -147,7 +149,7 @@ def global_search(q: str = Query(min_length=1, max_length=120),
     if ids:
         for inv in (db.query(Invoice).filter(
                 Invoice.business_id.in_(ids), Invoice.deleted_at.is_(None),
-                func.lower(Invoice.number).like(like)).limit(limit).all()):
+                func.lower(Invoice.number).like(like, escape="\\")).limit(limit).all()):
             add("invoices", inv.business_id, names, inv.id, inv.number,
                 f"{inv.status} · {inv.currency}", "/finance")
 

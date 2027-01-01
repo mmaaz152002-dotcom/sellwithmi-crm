@@ -107,3 +107,48 @@ test("insert/delete/duplicate/move/update within columns", () => {
   assert.equal(steps[2].config.then_steps.length, 2);
   assert.deepEqual(roundTrip(steps), steps);
 });
+
+test("Phase B: wait-for-event Event/Timeout columns merge and round-trip", async () => {
+  const { ACTION_GROUPS, summarizeConditions } =
+    await import("../src/lib/automationGraph.ts");
+  const steps = [
+    { type: "wait", config: { mode: "event", event: "reply", timeout_days: 2,
+        event_steps: [{ type: "add_tag", config: { tag_name: "Replied" } }],
+        timeout_steps: [{ type: "send_custom_email",
+          config: { subject: "Bump", body_text: "Hi" } }] } },
+    { type: "goal", config: { conditions: { match: "all", conditions: [
+        { field: "product_owned", op: "eq", value: "Majlis" }] } } },
+    { type: "mark_deal_won", config: {} },
+    { type: "end", config: {} },
+  ];
+  assert.deepEqual(roundTrip(steps), steps);
+  const { nodes, edges } = stepsToGraph("manual", "", null, steps);
+  assert.ok(edges.some((e) => e.label === "Event"));
+  assert.ok(edges.some((e) => e.label === "Timeout"));
+  const eventNode = nodes.find((n) => n.data.path?.join() === "0,event,0");
+  const timeoutNode = nodes.find((n) => n.data.path?.join() === "0,timeout,0");
+  assert.ok(eventNode.position.x < timeoutNode.position.x);
+  // Both columns merge into the goal step after the wait.
+  const goal = nodes.find((n) => n.data.path?.join() === "1");
+  assert.equal(edges.filter((e) => e.target === goal.id).length, 2);
+  // Insert into the timeout column + edit there round-trips.
+  let next = insertStep(steps, { parentPath: [0, "timeout"], index: 1 },
+                        { type: "mark_deal_lost",
+                          config: { exit_category: "price" } });
+  assert.equal(next[0].config.timeout_steps[1].type, "mark_deal_lost");
+  next = deleteStep(next, [0, "event", 0]);
+  assert.deepEqual(next[0].config.event_steps, []);
+  assert.deepEqual(roundTrip(next), next);
+  // Grouped palette covers every action type exactly per Phase B groups.
+  assert.deepEqual(ACTION_GROUPS.map(([g]) => g),
+    ["Email", "Contact", "Deal", "Task", "Flow", "Integrations"]);
+  const grouped = new Set(ACTION_GROUPS.flatMap(([, types]) => types));
+  assert.deepEqual([...grouped].sort(), [...ACTION_TYPES].sort());
+  // Condition groups summarize with parentheses.
+  assert.equal(summarizeConditions({ match: "all", conditions: [
+      { field: "lead_score", op: "gte", value: 50 }],
+    groups: [{ match: "any", conditions: [
+      { field: "tag", op: "eq", value: "VIP" },
+      { field: "lifecycle_stage", op: "eq", value: "customer" }] }] }),
+    "lead_score gte 50 AND (tag eq VIP OR lifecycle_stage eq customer)");
+});

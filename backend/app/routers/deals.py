@@ -8,14 +8,17 @@ from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 from sqlalchemy import func, or_
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload, selectinload
+from collections import defaultdict
+from types import SimpleNamespace
 from ..audit import audit
 from ..db import get_db
 from ..deps import current_user, require_permission
 from ..models import (Business, Company, ContactBusiness, Deal, DealActivity, DealExit,
                       DealLineItem, DealNote, DealStageHistory, DealTag, ExitReason,
                       Membership, Pipeline, PipelineStage, Product, Tag, TimelineEvent, User)
-from .contacts import check_company, check_owner, event, get_cb
+from .contacts import _like_pattern, check_company, check_owner, event, get_cb
+from ..pagination import envelope, page_params, paginate_query
 from ..automation_service import emit_event
 
 router = APIRouter(tags=["deals"])
@@ -247,9 +250,10 @@ def serialize_product(p: Product) -> dict:
             "sort_order": p.sort_order, "created_at": p.created_at.isoformat()}
 
 
-def serialize_stage(db, s: PipelineStage) -> dict:
-    count = db.query(func.count(Deal.id)).filter_by(stage_id=s.id).filter(
-        Deal.deleted_at.is_(None)).scalar()
+def serialize_stage(db, s: PipelineStage, count=None) -> dict:
+    if count is None:
+        count = db.query(func.count(Deal.id)).filter_by(stage_id=s.id).filter(
+            Deal.deleted_at.is_(None)).scalar()
     return {"id": s.id, "pipeline_id": s.pipeline_id, "business_id": s.business_id,
             "name": s.name, "color": s.color, "sort_order": s.sort_order,
             "probability": s.probability, "is_won": s.is_won, "is_lost": s.is_lost,
@@ -260,8 +264,16 @@ def serialize_pipeline(db, p: Pipeline) -> dict:
     return {"id": p.id, "business_id": p.business_id, "name": p.name,
             "description": p.description, "is_default": p.is_default, "status": p.status,
             "sort_order": p.sort_order,
-            "stages": [serialize_stage(db, s) for s in p.stages],
+            "stages": _serialize_stages(db, list(p.stages)),
             "created_at": p.created_at.isoformat()}
+
+
+def _serialize_stages(db, stages):
+    counts = dict(db.query(Deal.stage_id, func.count(Deal.id))
+                  .filter(Deal.stage_id.in_([s.id for s in stages] or ["-"]),
+                          Deal.deleted_at.is_(None))
+                  .group_by(Deal.stage_id).all())
+    return [serialize_stage(db, s, counts.get(s.id, 0)) for s in stages]
 
 
 def line_totals(items) -> dict:
@@ -293,18 +305,62 @@ def serialize_line(it: DealLineItem) -> dict:
             "trial_days": it.trial_days, "sort_order": it.sort_order}
 
 
-def serialize_deal(db, d: Deal, detail: bool = False) -> dict:
-    items = sorted(d.line_items, key=lambda x: x.sort_order)
+def _deal_context(db, deals):
+    """Batch-preload contact/company/owner/stage/tags/line-items for a
+    page (or board column) of deals: constant queries, no N+1."""
+    ids = [d.id for d in deals] or ["-"]
+    cb_ids = list({d.contact_business_id for d in deals if d.contact_business_id}) or ["-"]
+    cbs = {cb.id: cb for cb in db.query(ContactBusiness)
+           .options(joinedload(ContactBusiness.contact),
+                    joinedload(ContactBusiness.company))
+           .filter(ContactBusiness.id.in_(cb_ids)).all()}
+    company_ids = list({d.company_id for d in deals if d.company_id}) or ["-"]
+    companies = {c.id: c for c in db.query(Company).filter(Company.id.in_(company_ids)).all()}
+    owner_ids = list({d.owner_user_id for d in deals if d.owner_user_id}) or ["-"]
+    owners = {u.id: u for u in db.query(User).filter(User.id.in_(owner_ids)).all()}
+    stage_ids = list({d.stage_id for d in deals}) or ["-"]
+    stages = {s.id: s for s in db.query(PipelineStage)
+              .filter(PipelineStage.id.in_(stage_ids)).all()}
+    tags: dict[str, list] = defaultdict(list)
+    for deal_id, t in (db.query(DealTag.deal_id, Tag)
+                       .join(Tag, Tag.id == DealTag.tag_id)
+                       .filter(DealTag.deal_id.in_(ids)).all()):
+        tags[deal_id].append({"id": t.id, "name": t.name, "color": t.color})
+    items: dict[str, list] = defaultdict(list)
+    for it in (db.query(DealLineItem).filter(DealLineItem.deal_id.in_(ids))
+               .order_by(DealLineItem.sort_order).all()):
+        items[it.deal_id].append(it)
+    return {"cbs": cbs, "companies": companies, "owners": owners,
+            "stages": stages, "tags": tags, "items": items}
+
+
+def serialize_deals(db, deals):
+    ctx = _deal_context(db, deals)
+    return [serialize_deal(db, d, ctx=ctx) for d in deals]
+
+
+def serialize_deal(db, d: Deal, detail: bool = False, ctx=None) -> dict:
+    items = (ctx["items"].get(d.id, []) if ctx is not None
+             else sorted(d.line_items, key=lambda x: x.sort_order))
     totals = line_totals(items)
-    cb = db.get(ContactBusiness, d.contact_business_id) if d.contact_business_id else None
+    if ctx is not None:
+        cb = ctx["cbs"].get(d.contact_business_id) if d.contact_business_id else None
+        company = (ctx["companies"].get(d.company_id) if d.company_id
+                   else (cb.company if cb else None))
+        owner = ctx["owners"].get(d.owner_user_id) if d.owner_user_id else None
+        stage = ctx["stages"].get(d.stage_id)
+    else:
+        cb = db.get(ContactBusiness, d.contact_business_id) if d.contact_business_id else None
+        company = db.get(Company, d.company_id) if d.company_id else (cb.company if cb else None)
+        owner = db.get(User, d.owner_user_id) if d.owner_user_id else None
+        stage = db.get(PipelineStage, d.stage_id)
     contact = cb.contact if cb else None
-    company = db.get(Company, d.company_id) if d.company_id else (cb.company if cb else None)
-    owner = db.get(User, d.owner_user_id) if d.owner_user_id else None
-    stage = db.get(PipelineStage, d.stage_id)
     entered = aware(d.stage_entered_at) or now()
     days = max(0, (now() - entered).days)
-    tags = db.query(Tag).join(DealTag, DealTag.tag_id == Tag.id).filter(
-        DealTag.deal_id == d.id).all()
+    tags = (ctx["tags"].get(d.id, []) if ctx is not None else
+            [{"id": t.id, "name": t.name, "color": t.color} for t in
+             db.query(Tag).join(DealTag, DealTag.tag_id == Tag.id).filter(
+                 DealTag.deal_id == d.id).all()])
     out = {
         "id": d.id, "business_id": d.business_id, "pipeline_id": d.pipeline_id,
         "stage_id": d.stage_id, "stage_name": stage.name if stage else None,
@@ -327,7 +383,7 @@ def serialize_deal(db, d: Deal, detail: bool = False) -> dict:
         "won_reason": d.won_reason, "subscription_status": d.subscription_status,
         "project_status": d.project_status, "exit_category": d.exit_category,
         "exit_note": d.exit_note,
-        "tags": [{"id": t.id, "name": t.name, "color": t.color} for t in tags],
+        "tags": tags,
         "line_items": [serialize_line(i) for i in items], **totals,
         "created_at": d.created_at.isoformat(), "updated_at": d.updated_at.isoformat(),
     }
@@ -727,10 +783,11 @@ def deal_query(db, business_id, pipeline_id=None, status=None, owner_user_id=Non
         q = q.join(DealLineItem, DealLineItem.deal_id == Deal.id).filter(
             DealLineItem.product_id == product_id)
     if search:
-        like = f"%{search}%"
+        like = _like_pattern(search)
         q = q.outerjoin(Company, Company.id == Deal.company_id).filter(
-            or_(Deal.title.ilike(like), Deal.description.ilike(like),
-                Company.name.ilike(like)))
+            or_(func.lower(Deal.title).like(like, escape="\\"),
+                func.lower(Deal.description).like(like, escape="\\"),
+                func.lower(Company.name).like(like, escape="\\")))
     return q.distinct()
 
 
@@ -740,37 +797,77 @@ def list_deals(business_id: str, pipeline_id: str | None = None, status: str | N
                overdue: bool = False, contact_business_id: str | None = None,
                company_id: str | None = None, source: str | None = None,
                product_id: str | None = None, stage_id: str | None = None,
-               limit: int = Query(default=200, ge=1, le=500), offset: int = Query(default=0, ge=0),
+               page: int = Query(default=1, ge=1), page_size: int = Query(default=25),
                m: Membership = Depends(require_permission("deals.view")),
                db: Session = Depends(get_db)):
+    page, page_size = page_params(page, page_size)
     q = deal_query(db, business_id, pipeline_id, status, owner_user_id, search, overdue,
                    contact_business_id, company_id, source, product_id, stage_id)
-    rows = q.order_by(Deal.updated_at.desc()).offset(offset).limit(limit).all()
-    return [serialize_deal(db, d) for d in rows]
+    rows, total = paginate_query(
+        q.order_by(Deal.updated_at.desc(), Deal.id), page, page_size)
+    return envelope(serialize_deals(db, rows), total, page, page_size)
 
 
 @router.get("/api/v1/businesses/{business_id}/pipelines/{pipeline_id}/board")
 def board(business_id: str, pipeline_id: str, owner_user_id: str | None = None,
           search: str | None = None, overdue: bool = False, source: str | None = None,
-          product_id: str | None = None,
+          product_id: str | None = None, stage_id: str | None = None,
+          page: int = Query(default=1, ge=1), page_size: int = Query(default=25),
           m: Membership = Depends(require_permission("deals.view")),
           db: Session = Depends(get_db)):
+    """Kanban board with per-stage pagination: each column carries one
+    page of cards plus the full filtered count and MRR/one-time totals
+    for the whole stage. Pass stage_id+page to load more of one column."""
+    page, page_size = page_params(page, page_size)
     p = get_pipeline(db, business_id, pipeline_id)
-    deals = deal_query(db, business_id, pipeline_id=p.id, owner_user_id=owner_user_id,
-                       search=search, overdue=overdue, source=source,
-                       product_id=product_id).order_by(Deal.created_at).all()
-    by_stage: dict[str, list] = {s.id: [] for s in p.stages}
-    for d in deals:
-        if d.stage_id in by_stage:
-            by_stage[d.stage_id].append(serialize_deal(db, d))
+    stages = [s for s in p.stages if not stage_id or s.id == stage_id]
+    if stage_id and not stages:
+        raise HTTPException(404, "Stage not found")
+    base = deal_query(db, business_id, pipeline_id=p.id, owner_user_id=owner_user_id,
+                      search=search, overdue=overdue, source=source,
+                      product_id=product_id)
+    # Full-stage totals from lightweight line-item columns (no card
+    # serialization for deals outside the requested page).
+    totals: dict[str, dict] = {s.id: {"count": 0, "mrr_minor": 0, "one_time_minor": 0}
+                               for s in stages}
+    deal_stage = dict(base.with_entities(Deal.id, Deal.stage_id).all())
+    for sid in deal_stage.values():
+        if sid in totals:
+            totals[sid]["count"] += 1
+    if deal_stage:
+        items_by_deal: dict[str, list] = defaultdict(list)
+        for row in (db.query(DealLineItem.deal_id, DealLineItem.quantity,
+                             DealLineItem.unit_price_minor,
+                             DealLineItem.discount_percent, DealLineItem.interval,
+                             DealLineItem.setup_fee_minor)
+                    .filter(DealLineItem.deal_id.in_(list(deal_stage))).all()):
+            items_by_deal[row.deal_id].append(SimpleNamespace(
+                quantity=row.quantity, unit_price_minor=row.unit_price_minor,
+                discount_percent=row.discount_percent, interval=row.interval,
+                setup_fee_minor=row.setup_fee_minor))
+        for deal_id, sid in deal_stage.items():
+            if sid not in totals:
+                continue
+            t = line_totals(items_by_deal.get(deal_id, []))
+            totals[sid]["mrr_minor"] += t["mrr_minor"]
+            totals[sid]["one_time_minor"] += t["one_time_minor"] + t["setup_fee_minor"]
+    stage_dicts = {d["id"]: d for d in _serialize_stages(db, stages)}
     columns = []
-    for s in p.stages:
-        cards = by_stage[s.id]
-        columns.append({**serialize_stage(db, s), "deals": cards,
-                        "count": len(cards),
-                        "mrr_minor": sum(c["mrr_minor"] for c in cards),
-                        "one_time_minor": sum(c["one_time_minor"] + c["setup_fee_minor"] for c in cards)})
-    return {"pipeline": serialize_pipeline(db, p), "columns": columns}
+    for s in stages:
+        rows = (deal_query(db, business_id, pipeline_id=p.id, stage_id=s.id,
+                           owner_user_id=owner_user_id, search=search,
+                           overdue=overdue, source=source, product_id=product_id)
+                .order_by(Deal.created_at, Deal.id)
+                .offset((page - 1) * page_size).limit(page_size).all())
+        total = totals[s.id]["count"]
+        columns.append({**stage_dicts[s.id], "deals": serialize_deals(db, rows),
+                        "count": total, "total": total,
+                        "page": page, "page_size": page_size,
+                        "has_more": page * page_size < total,
+                        "mrr_minor": totals[s.id]["mrr_minor"],
+                        "one_time_minor": totals[s.id]["one_time_minor"]})
+    return {"pipeline": serialize_pipeline(db, p), "columns": columns,
+            "page": page, "page_size": page_size}
 
 
 @router.post("/api/v1/businesses/{business_id}/deals", status_code=201)

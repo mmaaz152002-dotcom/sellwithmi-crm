@@ -15,6 +15,7 @@ from .project_service import scan_overdue_tasks
 from .api_service import process_webhook_deliveries
 from .notification_service import scan_trial_ending
 from .system_log_service import cleanup_system_logs, log_system_event
+from .contact_import import process_pending_imports
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 log = logging.getLogger("worker")
@@ -69,6 +70,10 @@ def run_once(limit: int = 50):
             if deleted:
                 db.commit(); log.info("system log retention deleted %s", deleted)
         _stage(db, "system_log_cleanup", _cleanup)
+        def _imports():
+            done = process_pending_imports(db)
+            if done: log.info("processed %s queued contact import job(s)", done)
+        _stage(db, "contact_imports", _imports)
         return results
     finally:
         db.close()

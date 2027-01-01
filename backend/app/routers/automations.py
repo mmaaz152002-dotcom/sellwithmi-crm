@@ -7,8 +7,10 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from ..audit import audit
-from ..automation_service import (ACTIONS, TRIGGERS, automation_templates,
-                                  enroll, process_due_automations,
+from ..automation_service import (ACTIONS, CONDITION_FIELDS, TRIGGERS,
+                                  automation_templates, automation_triggers,
+                                  enroll, normalize_triggers,
+                                  process_due_automations,
                                   run_scheduled_scans, validate_automation,
                                   validate_automation_detailed)
 from ..db import get_db
@@ -27,6 +29,8 @@ class AutomationIn(BaseModel):
     status: str = "draft"
     trigger_type: str
     trigger_config: dict = {}
+    # Phase B multi-trigger (any-of); stored in trigger_config JSON.
+    triggers: list[dict] | None = None
     conditions: dict = {}
     steps: list[dict] = []
     reentry_policy: str = "always"
@@ -39,6 +43,7 @@ class AutomationPatch(BaseModel):
     status: str | None = None
     trigger_type: str | None = None
     trigger_config: dict | None = None
+    triggers: list[dict] | None = None
     conditions: dict | None = None
     steps: list[dict] | None = None
     reentry_policy: str | None = None
@@ -48,6 +53,7 @@ class AutomationPatch(BaseModel):
 class ValidateIn(BaseModel):
     trigger_type: str
     trigger_config: dict = {}
+    triggers: list[dict] | None = None
     conditions: dict = {}
     steps: list[dict] = []
 
@@ -67,12 +73,13 @@ def _validate(data, db=None, business_id=None):
         errors = [e["message"] for e in validate_automation_detailed(
             db, business_id, data["trigger_type"],
             data.get("trigger_config") or {}, data.get("conditions") or {},
-            data.get("steps") or [])]
+            data.get("steps") or [], data.get("triggers"))]
     else:
         errors = validate_automation(data["trigger_type"],
                                      data.get("trigger_config") or {},
                                      data.get("conditions") or {},
-                                     data.get("steps") or [])
+                                     data.get("steps") or [],
+                                     data.get("triggers"))
     if data.get("status") not in ("draft", "active", "paused"):
         errors.append("status must be draft|active|paused")
     if data.get("reentry_policy") not in ("once", "always", "cooldown"):
@@ -83,11 +90,15 @@ def _validate(data, db=None, business_id=None):
 
 def serialize(db, a: Automation, detail=False):
     runs = db.query(AutomationRun).filter_by(automation_id=a.id)
+    stored_cfg = json.loads(a.trigger_config or "{}")
+    triggers = automation_triggers(a)
     out = {
         "id": a.id, "business_id": a.business_id, "name": a.name,
         "description": a.description, "status": a.status,
         "trigger_type": a.trigger_type,
-        "trigger_config": json.loads(a.trigger_config or "{}"),
+        "trigger_config": {k: v for k, v in stored_cfg.items()
+                           if k != "triggers"},
+        "triggers": triggers,
         "conditions": json.loads(a.conditions or "{}"),
         "steps": json.loads(a.steps or "[]"),
         "reentry_policy": a.reentry_policy, "cooldown_days": a.cooldown_days,
@@ -99,6 +110,7 @@ def serialize(db, a: Automation, detail=False):
             "completed": runs.filter_by(status="completed").count(),
             "failed": runs.filter_by(status="failed").count(),
             "waiting": runs.filter_by(status="waiting").count(),
+            "goal_met": runs.filter_by(status="goal_met").count(),
             "enrollments": db.query(AutomationEnrollment).filter_by(automation_id=a.id).count(),
         },
         "created_at": a.created_at.isoformat() if a.created_at else None,
@@ -139,6 +151,7 @@ def serialize_run(db, run, detail=False):
 def automation_meta(business_id: str,
                     m: Membership = Depends(require_permission("automations.view"))):
     return {"triggers": sorted(TRIGGERS), "actions": sorted(ACTIONS),
+            "condition_fields": sorted(CONDITION_FIELDS),
             "templates": automation_templates()}
 
 
@@ -151,7 +164,7 @@ def validate_draft(business_id: str, body: ValidateIn,
     so the canvas can pin them to nodes. Never writes."""
     errors = validate_automation_detailed(
         db, business_id, body.trigger_type, body.trigger_config,
-        body.conditions, body.steps)
+        body.conditions, body.steps, body.triggers)
     return {"valid": not errors, "errors": errors}
 
 
@@ -172,15 +185,17 @@ def create_automation(business_id: str, body: AutomationIn,
                       db: Session = Depends(get_db)):
     data = body.model_dump()
     _validate(data, db, business_id)
+    primary_type, stored_cfg, trigger_items = normalize_triggers(
+        data["trigger_type"], data["trigger_config"], data.get("triggers"))
     secret = None
     a = Automation(
         business_id=business_id, name=data["name"], description=data["description"],
-        status=data["status"], trigger_type=data["trigger_type"],
-        trigger_config=json.dumps(data["trigger_config"]),
+        status=data["status"], trigger_type=primary_type,
+        trigger_config=json.dumps(stored_cfg),
         conditions=json.dumps(data["conditions"]), steps=json.dumps(data["steps"]),
         reentry_policy=data["reentry_policy"], cooldown_days=data["cooldown_days"],
         created_by_user_id=m.user_id)
-    if a.trigger_type == "webhook":
+    if any(t["trigger_type"] == "webhook" for t in trigger_items):
         secret = secrets.token_urlsafe(32)
         a.webhook_secret_hash = hashlib.sha256(secret.encode()).hexdigest()
     db.add(a); db.flush()
@@ -206,20 +221,35 @@ def patch_automation(business_id: str, automation_id: str, body: AutomationPatch
                      db: Session = Depends(get_db)):
     a = get_automation(db, business_id, automation_id)
     data = body.model_dump(exclude_unset=True)
+    stored_cfg = json.loads(a.trigger_config or "{}")
     merged = {"trigger_type": data.get("trigger_type", a.trigger_type),
-              "trigger_config": data.get("trigger_config", json.loads(a.trigger_config or "{}")),
+              "trigger_config": data.get(
+                  "trigger_config",
+                  {k: v for k, v in stored_cfg.items() if k != "triggers"}),
+              # Explicit triggers win; otherwise keep stored multi-trigger
+              # unless the caller replaced the single trigger outright.
+              "triggers": data.get("triggers", None if (
+                  "trigger_type" in data or "trigger_config" in data)
+                  else stored_cfg.get("triggers")),
               "conditions": data.get("conditions", json.loads(a.conditions or "{}")),
               "steps": data.get("steps", json.loads(a.steps or "[]")),
               "status": data.get("status", a.status),
               "reentry_policy": data.get("reentry_policy", a.reentry_policy)}
     _validate(merged, db, business_id)
+    primary_type, new_cfg, trigger_items = normalize_triggers(
+        merged["trigger_type"], merged["trigger_config"], merged["triggers"])
     secret = None
     for key, value in data.items():
-        if key in ("trigger_config", "conditions", "steps"):
+        if key in ("trigger_type", "trigger_config", "triggers"):
+            continue  # applied normalized below
+        if key in ("conditions", "steps"):
             setattr(a, key, json.dumps(value))
         else:
             setattr(a, key, value)
-    if a.trigger_type == "webhook" and not a.webhook_secret_hash:
+    a.trigger_type = primary_type
+    a.trigger_config = json.dumps(new_cfg)
+    if any(t["trigger_type"] == "webhook" for t in trigger_items) \
+            and not a.webhook_secret_hash:
         secret = secrets.token_urlsafe(32)
         a.webhook_secret_hash = hashlib.sha256(secret.encode()).hexdigest()
     audit(db, business_id=business_id, actor_id=m.user_id, action="automation.update",
@@ -398,7 +428,8 @@ def run_scans(business_id: str,
 async def automation_webhook(automation_id: str, request: Request,
                              db: Session = Depends(get_db)):
     a = db.get(Automation, automation_id)
-    if not a or a.deleted_at or a.trigger_type != "webhook" or a.status != "active":
+    if not a or a.deleted_at or a.status != "active" or not any(
+            t["trigger_type"] == "webhook" for t in automation_triggers(a)):
         raise HTTPException(404, "Automation not found")
     provided = request.headers.get("x-automation-secret", "")
     expected = a.webhook_secret_hash or ""
