@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Eye, Lock, Monitor, Plus, Search, Smartphone, Trash2, Users, X } from "lucide-react";
-import { api } from "../lib/api";
+import { api, type Paginated } from "../lib/api";
 import { errText, errorStatus, useAvailableIdentities } from "../lib/email";
+import { EmailBlockEditor, type EditorValue } from "./EmailBlockEditor";
 
 /* Email templates / business footer / my signature / recipient preview.
    Backend contract (per business):
@@ -17,6 +18,7 @@ export type TemplateVisibility = "private" | "shared";
 export type EmailTemplate = {
   id: string; name: string; subject: string; body_html: string;
   body_text: string; category: string;
+  design_json?: string | null; preheader?: string | null;
   purpose?: TemplatePurpose; visibility?: TemplateVisibility;
   created_by_user_id?: string | null; created_by_name?: string | null;
   is_mine?: boolean; can_edit?: boolean; source?: string;
@@ -27,11 +29,12 @@ type FooterLinkInput = string | { label?: string | null; url?: string | null;
   href?: string | null };
 export type BusinessFooter = {
   enabled: boolean; body_html: string; body_text: string;
+  design_json?: string | null;
   logo_url: string | null; address: string | null;
   links: FooterLinkInput[] | string | null; legal_text: string | null;
   can_edit: boolean;
 };
-export type MySignature = { enabled: boolean; body_html: string; body_text: string };
+export type MySignature = { enabled: boolean; body_html: string; body_text: string; design_json?: string | null };
 
 export type EmailPreviewRequest = {
   subject: string; body_html: string; body_text: string;
@@ -115,7 +118,7 @@ function Modal({ title, onClose, children }: { title: string; onClose: () => voi
   children: React.ReactNode }) {
   return <div className="fixed inset-0 z-30 bg-black/45 grid place-items-center p-4"
     role="dialog" aria-modal="true" aria-label={title}>
-    <div className="bg-white rounded-[20px] w-full max-w-3xl max-h-[90dvh] overflow-y-auto p-6">
+    <div className="bg-white rounded-[20px] w-full max-w-5xl max-h-[92dvh] overflow-y-auto p-6">
       <div className="flex items-center justify-between mb-4">
         <h2 className="text-lg font-semibold">{title}</h2>
         <button type="button" onClick={onClose} aria-label="Close" className="p-1 hover:bg-[#F0F2F1] rounded-full">
@@ -248,7 +251,7 @@ export function TemplatesManager({ businessId }: { businessId: string }) {
   const available = useAvailableIdentities(businessId, "campaign");
   const contacts = useQuery({
     queryKey: ["contacts", businessId],
-    queryFn: () => api.get<ContactOpt[]>(`/api/v1/businesses/${businessId}/contacts`),
+    queryFn: async () => (await api.get<Paginated<ContactOpt>>(`/api/v1/businesses/${businessId}/contacts?page_size=100`)).items,
     retry: false,
   });
   const [editing, setEditing] = useState<EmailTemplate | "new" | null>(null);
@@ -372,27 +375,19 @@ function TemplateForm({ businessId, initial, contactBusinessId, onClose }: {
   const qc = useQueryClient();
   const [name, setName] = useState(initial?.name || "");
   const [subject, setSubject] = useState(initial?.subject || "");
-  const [html, setHtml] = useState(initial?.body_html || "<p>Hi {{first_name|there}},</p>");
-  const [text, setText] = useState(initial?.body_text || "");
+  const [editorValue, setEditorValue] = useState<EditorValue | null>(null);
+  const html = editorValue?.bodyHtml ?? initial?.body_html ?? "";
+  const text = editorValue?.bodyText ?? initial?.body_text ?? "";
   const [category, setCategory] = useState(initial?.category || "General");
   const [purpose, setPurpose] = useState<TemplatePurpose>(initial?.purpose ?? "general");
   const [visibility, setVisibility] =
     useState<TemplateVisibility>(initial?.visibility ?? "private");
   const [err, setErr] = useState("");
-  const subjectRef = useRef<HTMLInputElement>(null);
-  const htmlRef = useRef<HTMLTextAreaElement>(null);
-  const textRef = useRef<HTMLTextAreaElement>(null);
-  const active = useRef<"subject" | "html" | "text">("html");
-  const insertVariable = (token: string) => {
-    if (active.current === "subject")
-      insertIntoField(subjectRef.current, subject, token, setSubject);
-    else if (active.current === "text")
-      insertIntoField(textRef.current, text, token, setText);
-    else insertIntoField(htmlRef.current, html, token, setHtml);
-  };
   const save = useMutation({
     mutationFn: () => {
       const payload = { name: name.trim(), subject, body_html: html, body_text: text,
+        design_json: editorValue?.designJson ?? initial?.design_json ?? null,
+        preheader: editorValue?.preheader || null,
         category: category.trim() || "General", purpose, visibility };
       return initial
         ? api.patch(`/api/v1/businesses/${businessId}/email/templates/${initial.id}`, payload)
@@ -425,18 +420,21 @@ function TemplateForm({ businessId, initial, contactBusinessId, onClose }: {
         <Field label="Visibility">
           <VisibilityToggle value={visibility} onChange={setVisibility} /></Field>
       </div>
-      <Field label="Subject"><input ref={subjectRef} className="input" value={subject}
-        onFocus={() => { active.current = "subject"; }}
-        onChange={e => setSubject(e.target.value)}
-        placeholder="Assalamu alaikum {{first_name|there}}" /></Field>
-      <VariableChips onInsert={insertVariable} />
-      <Field label="HTML body"><textarea ref={htmlRef}
-        className="input !h-36 py-2 font-mono text-[13px]" value={html}
-        onFocus={() => { active.current = "html"; }}
-        onChange={e => setHtml(e.target.value)} placeholder="<p>Hi {{first_name}},</p>" /></Field>
-      <Field label="Plain-text body"><textarea ref={textRef} className="input !h-20 py-2"
-        value={text} onFocus={() => { active.current = "text"; }}
-        onChange={e => setText(e.target.value)} placeholder="Hi {{first_name}}," /></Field>
+      <EmailBlockEditor businessId={businessId}
+        initialDesignJson={initial?.design_json}
+        initialHtml={initial?.body_html}
+        subject={subject} onSubjectChange={setSubject}
+        onChange={setEditorValue}
+        entityType="template" entityId={initial?.id}
+        draftKey={initial ? undefined : `template:${businessId}`}
+        purpose={purpose === "reply" ? "reply" : "campaign"}
+        onAutosave={initial ? async value => {
+          await api.patch(`/api/v1/businesses/${businessId}/email/templates/${initial.id}`,
+            { subject, design_json: value.designJson,
+              preheader: value.preheader || null,
+              body_html: value.bodyHtml, body_text: value.bodyText });
+          qc.invalidateQueries({ queryKey: templatesKey(businessId) });
+        } : undefined} />
       <EmailPreviewPanel businessId={businessId} subject={subject} bodyHtml={html}
         bodyText={text} contactBusinessId={contactBusinessId} purpose={purpose}
         note={contactBusinessId
@@ -656,8 +654,9 @@ function FooterForm({ businessId, initial }: {
   businessId: string; initial: BusinessFooter }) {
   const qc = useQueryClient();
   const [enabled, setEnabled] = useState(initial.enabled);
-  const [html, setHtml] = useState(initial.body_html || "");
-  const [text, setText] = useState(initial.body_text || "");
+  const [editorValue, setEditorValue] = useState<EditorValue | null>(null);
+  const html = editorValue?.bodyHtml ?? initial.body_html ?? "";
+  const text = editorValue?.bodyText ?? initial.body_text ?? "";
   const [logoUrl, setLogoUrl] = useState(initial.logo_url || "");
   const [address, setAddress] = useState(initial.address || "");
   const [links, setLinks] = useState(linksToText(initial.links));
@@ -675,6 +674,7 @@ function FooterForm({ businessId, initial }: {
       if (bad) throw new Error(`Link "${bad.label}" needs a full http(s) URL.`);
       return api.put<BusinessFooter>(`/api/v1/businesses/${businessId}/email/footer`, {
         enabled, body_html: html, body_text: text,
+        design_json: editorValue?.designJson ?? initial.design_json ?? null,
         logo_url: logoUrl.trim() || null, address: address.trim() || null,
         links: parsed, legal_text: legal.trim() || null });
     },
@@ -698,11 +698,12 @@ function FooterForm({ businessId, initial }: {
     {readOnly && <p className="text-sm text-[#555]">You can view this footer, but
       only an Owner/Admin of this business can change it.</p>}
     <fieldset disabled={readOnly} className="space-y-3">
-      <Field label="Footer HTML"><textarea className="input !h-24 py-2 font-mono text-[13px]"
-        value={html} onChange={e => touch(setHtml)(e.target.value)}
-        placeholder="<p>Khutbif AI — live khutbah translation</p>" /></Field>
-      <Field label="Footer plain text"><textarea className="input !h-16 py-2" value={text}
-        onChange={e => touch(setText)(e.target.value)} /></Field>
+      <EmailBlockEditor businessId={businessId} lite
+        initialDesignJson={initial.design_json}
+        initialHtml={initial.body_html}
+        onChange={value => { setEditorValue(prev => {
+          if (prev) { setDirty(true); setMsg(""); } return value; }); }}
+        entityType="footer" purpose="general" />
       <Field label="Logo URL"><input className="input" value={logoUrl} inputMode="url"
         onChange={e => touch(setLogoUrl)(e.target.value)}
         placeholder="https://example.com/logo.png" /></Field>
@@ -732,8 +733,9 @@ function SignatureForm({ businessId, initial }: {
   businessId: string; initial: MySignature }) {
   const qc = useQueryClient();
   const [enabled, setEnabled] = useState(initial.enabled);
-  const [html, setHtml] = useState(initial.body_html || "");
-  const [text, setText] = useState(initial.body_text || "");
+  const [editorValue, setEditorValue] = useState<EditorValue | null>(null);
+  const html = editorValue?.bodyHtml ?? initial.body_html ?? "";
+  const text = editorValue?.bodyText ?? initial.body_text ?? "";
   const [dirty, setDirty] = useState(false);
   const [msg, setMsg] = useState("");
   const htmlRef = useRef<HTMLTextAreaElement>(null);
@@ -743,7 +745,8 @@ function SignatureForm({ businessId, initial }: {
   const save = useMutation({
     mutationFn: () => api.put<MySignature>(
       `/api/v1/businesses/${businessId}/email/my-signature`,
-      { enabled, body_html: html, body_text: text }),
+      { enabled, body_html: html, body_text: text,
+        design_json: editorValue?.designJson ?? initial.design_json ?? null }),
     onSuccess: data => {
       setDirty(false); setMsg("Your signature is saved for this business.");
       qc.setQueryData(["email-my-signature", businessId], data);
@@ -760,20 +763,12 @@ function SignatureForm({ businessId, initial }: {
     </div>
     <p className="text-sm text-[#555]">Only yours, for this business — added
       above the business footer when you send.</p>
-    <VariableChips onInsert={token => {
-      if (active.current === "text")
-        insertIntoField(textRef.current, text, token, touch(setText));
-      else insertIntoField(htmlRef.current, html, token, touch(setHtml));
-    }} />
-    <Field label="Signature HTML"><textarea ref={htmlRef}
-      className="input !h-24 py-2 font-mono text-[13px]" value={html}
-      onFocus={() => { active.current = "html"; }}
-      onChange={e => touch(setHtml)(e.target.value)}
-      placeholder="<p>Best regards,<br>{{sender_name}}</p>" /></Field>
-    <Field label="Signature plain text"><textarea ref={textRef} className="input !h-16 py-2"
-      value={text} onFocus={() => { active.current = "text"; }}
-      onChange={e => touch(setText)(e.target.value)}
-      placeholder={"Best regards,\n{{sender_name}}"} /></Field>
+    <EmailBlockEditor businessId={businessId} lite
+      initialDesignJson={initial.design_json}
+      initialHtml={initial.body_html}
+      onChange={value => { setEditorValue(prev => {
+        if (prev) { setDirty(true); setMsg(""); } return value; }); }}
+      entityType="signature" purpose="reply" />
     {msg && <p className="text-sm" role="status">{msg}</p>}
     <div className="flex items-center justify-end gap-2">
       {dirty && <span className="text-xs text-[#92400E]">Unsaved changes</span>}
