@@ -3,6 +3,9 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Download, Pause, Play, Plus, RefreshCw, Trash2, X } from "lucide-react";
 import { api } from "../lib/api";
 import { useAuth } from "../lib/auth";
+import FinanceLedger from "../components/FinanceLedger";
+import { CURRENCY_OPTIONS, money } from "../lib/money";
+export { money, signedMoney, CURRENCY_OPTIONS } from "../lib/money";
 
 export type Subscription = {
   id: string; business_id: string; business_name?: string;
@@ -29,11 +32,14 @@ export type Payment = {
   invoice_number?: string; subscription_name?: string; contact_name?: string;
   company_name?: string; owner_name?: string; amount_minor: number; currency: string;
   method: string; status: string; paid_at: string; description?: string; source?: string;
+  category?: string; account?: string; counterparty?: string; origin?: string;
 };
 export type Expense = {
   id: string; business_id: string; business_name?: string; category: string;
   vendor?: string; amount_minor: number; currency: string; expense_date: string;
   recurring_interval: string; receipt_note?: string; source?: string;
+  title?: string; description?: string; status?: string; account?: string;
+  counterparty?: string; origin?: string;
 };
 export type FinanceSummary = {
   primary_currency: string; mrr_minor: number; arr_minor: number;
@@ -44,7 +50,8 @@ export type FinanceSummary = {
   past_due_subscriptions: number; churn_rate_percent: number;
   sample_data_present: boolean; note: string;
   currencies: Record<string, { mrr_minor: number; collected_month_minor: number }>;
-  monthly_series: { month: string; collected_minor: number }[];
+  monthly_series: { month: string; collected_minor: number; expenses_minor?: number;
+    net_minor?: number; income_minor?: number; currency?: string }[];
   revenue_by_product: { product_id?: string; name: string; currency: string; amount_minor: number }[];
   revenue_by_person: { user_id?: string; name: string; currency: string; amount_minor: number }[];
   revenue_by_business: { business_id: string; business_name?: string; currency: string;
@@ -63,8 +70,6 @@ type ContactOption = { id: string; name: string; company_name?: string };
 type ProductOption = { id: string; name: string; pricing_model: string;
   price_minor: number; currency: string };
 
-export const money = (minor: number, currency = "EUR") =>
-  new Intl.NumberFormat("en-IE", { style: "currency", currency }).format(minor / 100);
 const dateText = (value?: string) =>
   value ? new Date(value).toLocaleDateString("en-GB",
     { day: "numeric", month: "short", year: "numeric" }) : "—";
@@ -94,6 +99,13 @@ function Modal({ title, onClose, children }: {
 function Field({ label, children }: { label: string; children: React.ReactNode }) {
   return <label className="block">
     <span className="block text-[13px] font-medium mb-1.5">{label}</span>{children}</label>;
+}
+function CurrencyField({ value, onChange }: {
+  value: string; onChange: (e: React.ChangeEvent<HTMLSelectElement>) => void }) {
+  return <Field label="Currency">
+    <select className="input" value={value || "HUF"} onChange={onChange}>
+      {CURRENCY_OPTIONS.map(c => <option key={c} value={c}>{c}</option>)}
+    </select></Field>;
 }
 function ErrorBox({ error }: { error: unknown }) {
   return error ? <div className="card p-4 text-sm text-[#B91C1C] bg-[#FEF2F2] mb-4">
@@ -192,10 +204,10 @@ export function ContactFinance({ businessId, contactId }: {
 }
 
 export default function FinancePage() {
-  const { businessId } = useAuth();
+  const { me, businessId } = useAuth();
   const qc = useQueryClient();
   const isAll = businessId === "all";
-  const [tab, setTab] = useState("subscriptions");
+  const [tab, setTab] = useState("ledger");
   const [modal, setModal] = useState<string | null>(null);
   const [invoiceDetail, setInvoiceDetail] = useState<Invoice | null>(null);
   const [changePlanSub, setChangePlanSub] = useState<Subscription | null>(null);
@@ -240,7 +252,8 @@ export default function FinancePage() {
       }});
     } else if (modal === "invoice") {
       act.mutate({ path: bizPath(businessId, "invoices"), body: {
-        contact_business_id: form.contact_id || null, currency: "EUR",
+        contact_business_id: form.contact_id || null,
+        currency: form.currency || "HUF",
         line_items: [{ name: form.line_name || "Service",
           quantity: parseInt(form.quantity || "1"),
           unit_price_minor: toMinor(form.price || "0"),
@@ -250,12 +263,21 @@ export default function FinancePage() {
       act.mutate({ path: bizPath(businessId, "payments"), body: {
         invoice_id: form.invoice_id || null,
         contact_business_id: form.contact_id || null,
-        amount_minor: toMinor(form.amount || "0"), currency: "EUR",
+        amount_minor: toMinor(form.amount || "0"),
+        currency: form.currency || "HUF",
         method: form.method || "bank_transfer", status: form.status || "succeeded",
+        ...(form.category ? { category: form.category } : {}),
+        ...(form.account ? { account: form.account } : {}),
+        ...(form.date ? { paid_at: form.date } : {}),
+        ...(form.description ? { description: form.description } : {}),
       }});
     } else if (modal === "expense") {
       const body = { category: form.category || "Other", vendor: form.vendor || null,
-        amount_minor: toMinor(form.amount || "0"), currency: "EUR",
+        title: form.title || null, status: form.status || "paid",
+        account: form.account || null,
+        ...(form.date ? { expense_date: form.date } : {}),
+        amount_minor: toMinor(form.amount || "0"),
+        currency: form.currency || "HUF",
         recurring_interval: form.recurring || "none",
         receipt_note: form.receipt_note || null };
       if (editExpense) {
@@ -269,16 +291,25 @@ export default function FinancePage() {
   };
 
   const s = summary.data;
-  const tabs = [["subscriptions", "Subscriptions"], ["invoices", "Invoices"],
-    ["payments", "Payments"], ["expenses", "Expenses"], ["revenue", "Revenue"]];
-  const openCreate = (kind: string) => { setForm({}); setEditExpense(null); setModal(kind); };
+  const tabs = [["ledger", "Ledger"], ["subscriptions", "Subscriptions"],
+    ["invoices", "Invoices"], ["payments", "Payments"], ["expenses", "Expenses"],
+    ["revenue", "Revenue"]];
+  const businessCurrency = me?.memberships.find(m => m.business_id === businessId)
+    ?.currency;
+  const defaultCurrency = businessCurrency
+    && (CURRENCY_OPTIONS as readonly string[]).includes(businessCurrency)
+    ? businessCurrency : "HUF";
+  const openCreate = (kind: string) => {
+    setForm({ currency: defaultCurrency, date: new Date().toISOString().slice(0, 10),
+      status: kind === "payment" ? "succeeded" : "paid" });
+    setEditExpense(null); setModal(kind); };
 
   return <div className="space-y-4">
     <div className="flex flex-wrap items-end gap-3">
       <div className="flex-1 min-w-[240px]">
         <h1 className="text-[26px] font-semibold">Finance</h1>
         <p className="text-sm text-[#555]">
-          Subscriptions, invoices, payments and revenue
+          Ledger, subscriptions, invoices, payments and revenue
           {isAll ? " across all businesses you can access" : ""}.
           {s?.sample_data_present ? " Includes labeled sample data." : ""}</p>
       </div>
@@ -315,12 +346,15 @@ export default function FinancePage() {
             tab === id ? "bg-[#2E2E2E] text-white" : "bg-white border border-[#E5E7EB]"}`}>
           {label}</button>)}
       <div className="flex-1" />
-      {tab !== "revenue" && (isAll
+      {tab !== "revenue" && tab !== "ledger" && (isAll
         ? <span className="text-xs text-[#777]">Select a business to create records</span>
         : <button className="btn-primary text-sm flex items-center gap-1"
             onClick={() => openCreate(tab.slice(0, -1))}>
             <Plus size={16} /> New {tab.slice(0, -1)}</button>)}
     </div>
+
+    {tab === "ledger" &&
+      <FinanceLedger businessId={businessId} memberships={me?.memberships || []} />}
 
     {tab === "subscriptions" && <div className="card overflow-x-auto">
       {subs.isLoading ? <EmptyRow text="Loading subscriptions…" />
@@ -413,7 +447,7 @@ export default function FinancePage() {
       : <table className="w-full text-sm min-w-[760px]">
         <thead><tr className="text-left text-xs text-[#777]">
           <th className="px-4 py-3">Date</th><th className="px-4 py-3">Customer</th>
-          <th className="px-4 py-3">For</th><th className="px-4 py-3">Method</th>
+          <th className="px-4 py-3">For</th><th className="px-4 py-3">Category</th><th className="px-4 py-3">Method</th>
           <th className="px-4 py-3 text-right">Amount</th>
           <th className="px-4 py-3">Status</th><th className="px-4 py-3">Actions</th></tr></thead>
         <tbody>{payments.data.map(p => <tr key={p.id} className="border-t border-[#F0F2F1]">
@@ -423,13 +457,15 @@ export default function FinancePage() {
               <div className="text-xs text-[#777]">{p.business_name}</div>}</td>
           <td className="px-4 py-3">{p.invoice_number || p.subscription_name ||
             p.description || "—"}{p.source === "sample_seed" ? " (sample)" : ""}</td>
-          <td className="px-4 py-3 capitalize">{p.method.replaceAll("_", " ")}</td>
+          <td className="px-4 py-3">{p.category || "—"}</td>
+          <td className="px-4 py-3 capitalize">{p.method.replaceAll("_", " ")}
+            {p.account && <div className="text-xs text-[#777] normal-case">{p.account}</div>}</td>
           <td className="px-4 py-3 text-right tabular-nums font-semibold">
             {p.status === "refunded" ? "−" : ""}{money(p.amount_minor, p.currency)}</td>
           <td className="px-4 py-3"><Badge status={p.status} /></td>
           <td className="px-4 py-3">{p.status === "succeeded" &&
             <button className="btn-ghost !px-2.5 !py-1 text-xs"
-              onClick={() => { const amount = prompt("Refund amount in EUR (blank = full):");
+              onClick={() => { const amount = prompt(`Refund amount in ${p.currency} (blank = full):`);
                 if (amount !== null) act.mutate({ path: bizPath(p.business_id,
                   `payments/${p.id}/refund`),
                   body: amount ? { amount_minor: toMinor(amount) } : {} }); }}>
@@ -441,18 +477,24 @@ export default function FinancePage() {
       : !expenses.data?.length ? <EmptyRow text="No expenses yet." />
       : <table className="w-full text-sm min-w-[700px]">
         <thead><tr className="text-left text-xs text-[#777]">
-          <th className="px-4 py-3">Date</th><th className="px-4 py-3">Category</th>
-          <th className="px-4 py-3">Vendor</th><th className="px-4 py-3">Recurring</th>
+          <th className="px-4 py-3">Date</th><th className="px-4 py-3">Title / category</th>
+          <th className="px-4 py-3">Vendor</th><th className="px-4 py-3">Account</th>
+          <th className="px-4 py-3">Status</th><th className="px-4 py-3">Recurring</th>
           <th className="px-4 py-3 text-right">Amount</th>
           <th className="px-4 py-3">Actions</th></tr></thead>
         <tbody>{expenses.data.map(exp => <tr key={exp.id} className="border-t border-[#F0F2F1]">
           <td className="px-4 py-3">{dateText(exp.expense_date)}</td>
-          <td className="px-4 py-3 font-semibold">{exp.category}
+          <td className="px-4 py-3"><span className="font-semibold">
+            {exp.title || exp.category}</span>
+            {exp.title && <div className="text-xs text-[#777]">{exp.category}</div>}
             {exp.source === "sample_seed" &&
-              <span className="text-xs text-[#777] font-normal"> sample</span>}</td>
+              <span className="text-xs text-[#777]"> sample</span>}</td>
           <td className="px-4 py-3">{exp.vendor || "—"}
             {isAll && exp.business_name &&
               <div className="text-xs text-[#777]">{exp.business_name}</div>}</td>
+          <td className="px-4 py-3">{exp.account || "—"}</td>
+          <td className="px-4 py-3">{exp.status
+            ? <Badge status={exp.status} /> : "—"}</td>
           <td className="px-4 py-3 capitalize">{exp.recurring_interval}</td>
           <td className="px-4 py-3 text-right tabular-nums font-semibold">
             {money(exp.amount_minor, exp.currency)}</td>
@@ -460,6 +502,9 @@ export default function FinancePage() {
             <button className="btn-ghost !px-2.5 !py-1 text-xs" onClick={() => {
               setEditExpense(exp);
               setForm({ category: exp.category, vendor: exp.vendor || "",
+                title: exp.title || "", status: exp.status || "paid",
+                account: exp.account || "", currency: exp.currency,
+                date: (exp.expense_date || "").slice(0, 10),
                 amount: String(exp.amount_minor / 100),
                 recurring: exp.recurring_interval,
                 receipt_note: exp.receipt_note || "" });
@@ -516,7 +561,7 @@ export default function FinancePage() {
           <div className="grid grid-cols-2 gap-4">
             <Field label="Custom name"><input className="input" value={form.name || ""}
               onChange={set("name")} placeholder="e.g. Majlis" /></Field>
-            <Field label="Price (EUR)"><input className="input" type="number" min="0"
+            <Field label="Price"><input className="input" type="number" min="0"
               step="0.01" value={form.price || ""} onChange={set("price")} /></Field>
             <Field label="Interval"><select className="input"
               value={form.interval || "monthly"} onChange={set("interval")}>
@@ -533,7 +578,9 @@ export default function FinancePage() {
         {modal === "invoice" && <div className="grid grid-cols-2 gap-4">
           <Field label="Line description"><input className="input"
             value={form.line_name || ""} onChange={set("line_name")} /></Field>
-          <Field label="Amount (EUR, net)"><input className="input" type="number" min="0"
+          <CurrencyField value={form.currency || "HUF"} onChange={set("currency")} />
+          <Field label={`Amount (${form.currency || "HUF"}, net)`}>
+            <input className="input" type="number" min="0"
             step="0.01" value={form.price || ""} onChange={set("price")} /></Field>
           <Field label="Quantity"><input className="input" type="number" min="1"
             value={form.quantity || "1"} onChange={set("quantity")} /></Field>
@@ -549,8 +596,19 @@ export default function FinancePage() {
                   {i.number} — {money(i.balance_minor, i.currency)} open</option>)}
             </select></Field>
           <div className="grid grid-cols-2 gap-4">
-            <Field label="Amount (EUR)"><input className="input" type="number" min="0"
+            <Field label={`Amount (${form.currency || "HUF"})`}>
+              <input className="input" type="number" min="0"
               step="0.01" value={form.amount || ""} onChange={set("amount")} /></Field>
+            <CurrencyField value={form.currency || "HUF"} onChange={set("currency")} />
+            <Field label="Date"><input className="input" type="date"
+              value={form.date || ""} onChange={set("date")} /></Field>
+            <Field label="Category"><input className="input" value={form.category || ""}
+              onChange={set("category")} placeholder="e.g. Subscriptions, Services" /></Field>
+            <Field label="Account / source"><input className="input"
+              value={form.account || ""} onChange={set("account")}
+              placeholder="Bank, Stripe, cash…" /></Field>
+            <Field label="Description"><input className="input"
+              value={form.description || ""} onChange={set("description")} /></Field>
             <Field label="Method"><select className="input"
               value={form.method || "bank_transfer"} onChange={set("method")}>
               <option value="bank_transfer">Bank transfer</option>
@@ -565,12 +623,25 @@ export default function FinancePage() {
           </div>
         </>}
         {modal === "expense" && <div className="grid grid-cols-2 gap-4">
+          <Field label="Title"><input className="input" value={form.title || ""}
+            onChange={set("title")} placeholder="e.g. Hetzner server — January" /></Field>
           <Field label="Category"><input className="input" value={form.category || ""}
             onChange={set("category")} placeholder="Hosting, Tools, Ads…" /></Field>
           <Field label="Vendor"><input className="input" value={form.vendor || ""}
             onChange={set("vendor")} /></Field>
-          <Field label="Amount (EUR)"><input className="input" type="number" min="0"
+          <Field label="Account / source"><input className="input"
+            value={form.account || ""} onChange={set("account")}
+            placeholder="Bank, card, cash…" /></Field>
+          <Field label={`Amount (${form.currency || "HUF"})`}>
+            <input className="input" type="number" min="0"
             step="0.01" value={form.amount || ""} onChange={set("amount")} /></Field>
+          <CurrencyField value={form.currency || "HUF"} onChange={set("currency")} />
+          <Field label="Date"><input className="input" type="date"
+            value={form.date || ""} onChange={set("date")} /></Field>
+          <Field label="Status"><select className="input"
+            value={form.status || "paid"} onChange={set("status")}>
+            <option value="paid">Paid</option><option value="pending">Pending</option>
+            <option value="overdue">Overdue</option></select></Field>
           <Field label="Recurring"><select className="input"
             value={form.recurring || "none"} onChange={set("recurring")}>
             <option value="none">One-time</option><option value="monthly">Monthly</option>
@@ -593,7 +664,7 @@ export default function FinancePage() {
       <div className="space-y-4">
         <Field label="New plan name"><input className="input" value={form.name || ""}
           onChange={set("name")} /></Field>
-        <Field label={`New price (EUR / ${changePlanSub.interval})`}>
+        <Field label={`New price (${changePlanSub.currency} / ${changePlanSub.interval})`}>
           <input className="input" type="number" min="0" step="0.01"
             value={form.price || ""} onChange={set("price")} /></Field>
         <div className="flex justify-end gap-2">
@@ -647,7 +718,7 @@ export default function FinancePage() {
                 `invoices/${invoiceDetail.id}/send`) })}>Mark sent</button>}
           {invoiceDetail.balance_minor > 0 && invoiceDetail.status !== "void" &&
             <button className="btn-primary text-sm" onClick={() => {
-              const amount = prompt("Payment amount in EUR:",
+              const amount = prompt(`Payment amount in ${invoiceDetail.currency}:`,
                 String(invoiceDetail.balance_minor / 100));
               if (amount) act.mutate({ path: bizPath(invoiceDetail.business_id, "payments"),
                 body: { invoice_id: invoiceDetail.id, amount_minor: toMinor(amount),

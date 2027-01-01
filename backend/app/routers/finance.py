@@ -12,16 +12,22 @@ import json
 import os
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 from ..audit import audit
 from ..db import get_db
 from ..deps import current_user, get_membership, require_permission
-from ..models import (Business, Company, ContactBusiness, Deal, Expense, Invoice,
-                      InvoiceLineItem, InvoiceSequence, Membership, Payment, Product,
-                      Subscription, SubscriptionEvent, User)
+from ..finance_import import MAX_FILE_BYTES, parse_import_file
+from ..finance_ledger import (CURRENCIES as LEDGER_CURRENCIES, RECURRING_INTERVALS,
+                              derived_payment_category, ensure_category,
+                              ensure_default_categories, expense_display_status,
+                              expense_item, is_manual_payment, ledger_query,
+                              normalize_name, payment_item, serialize_category)
+from ..models import (Business, Company, ContactBusiness, Deal, Expense, FinanceCategory,
+                      Invoice, InvoiceLineItem, InvoiceSequence, Membership, Payment,
+                      Product, Subscription, SubscriptionEvent, User)
 from ..permissions import has_permission
 from .contacts import check_company, check_owner, event, get_cb
 from .deals import get_deal, get_product
@@ -163,6 +169,10 @@ class PaymentIn(BaseModel):
     paid_at: datetime | None = None
     external_id: str | None = Field(default=None, max_length=160)
     description: str | None = Field(default=None, max_length=500)
+    category: str | None = Field(default=None, max_length=120)
+    account: str | None = Field(default=None, max_length=200)
+    counterparty: str | None = Field(default=None, max_length=200)
+    recurring_interval: str = "none"
 
 
 class RefundIn(BaseModel):
@@ -172,7 +182,13 @@ class RefundIn(BaseModel):
 
 class ExpenseIn(BaseModel):
     category: str = Field(min_length=1, max_length=120)
+    title: str | None = Field(default=None, max_length=500)
     vendor: str | None = Field(default=None, max_length=200)
+    account: str | None = Field(default=None, max_length=200)
+    status: str = "paid"  # paid|pending|overdue
+    due_date: datetime | None = None
+    paid_at: datetime | None = None
+    method: str | None = Field(default=None, max_length=30)
     amount_minor: int = Field(gt=0, le=10**12)
     currency: str = CURRENCY
     expense_date: datetime | None = None
@@ -184,7 +200,13 @@ class ExpenseIn(BaseModel):
 
 class ExpensePatch(BaseModel):
     category: str | None = Field(default=None, min_length=1, max_length=120)
+    title: str | None = Field(default=None, max_length=500)
     vendor: str | None = Field(default=None, max_length=200)
+    account: str | None = Field(default=None, max_length=200)
+    status: str | None = None
+    due_date: datetime | None = None
+    paid_at: datetime | None = None
+    method: str | None = Field(default=None, max_length=30)
     amount_minor: int | None = Field(default=None, gt=0, le=10**12)
     currency: str | None = Field(default=None, min_length=3, max_length=3, pattern=r"^[A-Z]{3}$")
     expense_date: datetime | None = None
@@ -359,6 +381,9 @@ def serialize_payment(db, pay: Payment) -> dict:
         "method": pay.method, "status": pay.status, "paid_at": iso(pay.paid_at),
         "external_id": pay.external_id, "refund_of_payment_id": pay.refund_of_payment_id,
         "description": pay.description, "source": pay.source,
+        "category": derived_payment_category(pay), "account": pay.account,
+        "counterparty": pay.counterparty,
+        "recurring_interval": pay.recurring_interval or "none",
         "created_at": iso(pay.created_at),
     }
 
@@ -368,7 +393,10 @@ def serialize_expense(db, exp: Expense) -> dict:
     return {
         "id": exp.id, "business_id": exp.business_id,
         "business_name": business.name if business else None,
-        "category": exp.category, "vendor": exp.vendor,
+        "category": exp.category, "title": exp.title, "vendor": exp.vendor,
+        "account": exp.account, "status": expense_display_status(exp),
+        "due_date": iso(exp.due_date), "paid_at": iso(exp.paid_at),
+        "method": exp.method,
         "amount_minor": exp.amount_minor, "currency": exp.currency,
         "expense_date": iso(exp.expense_date),
         "recurring_interval": exp.recurring_interval,
@@ -538,6 +566,9 @@ def finance_summary(db, business_ids: list[str]) -> dict:
         "mrr_minor": 0, "arr_minor": 0, "collected_total_minor": 0,
         "collected_month_minor": 0, "outstanding_minor": 0, "overdue_minor": 0,
         "expenses_total_minor": 0, "expenses_month_minor": 0,
+        "pending_income_minor": 0, "pending_income_month_minor": 0,
+        "pending_expenses_minor": 0, "pending_expenses_month_minor": 0,
+        "overdue_expenses_minor": 0, "overdue_expenses_month_minor": 0,
         "profit_total_minor": 0, "profit_month_minor": 0,
         "active_subscriptions": 0, "trial_subscriptions": 0,
         "past_due_subscriptions": 0, "cancelled_last_30d": 0,
@@ -560,18 +591,36 @@ def finance_summary(db, business_ids: list[str]) -> dict:
             if invoice_is_overdue(inv):
                 currencies[inv.currency]["overdue_minor"] += invoice_balance(inv)
     for pay in payments:
+        bucket = currencies[pay.currency]
+        if pay.status == "pending":
+            bucket["pending_income_minor"] += pay.amount_minor
+            if aware(pay.paid_at) >= month_start:
+                bucket["pending_income_month_minor"] += pay.amount_minor
+            continue
         amount = collected_amount(pay)
         if amount == 0:
             continue
-        bucket = currencies[pay.currency]
         bucket["collected_total_minor"] += amount
         if aware(pay.paid_at) >= month_start:
             bucket["collected_month_minor"] += amount
     for exp in expenses:
+        # Only paid expenses count toward expenses/profit; pending and
+        # overdue are reported separately (never silently in profit).
         bucket = currencies[exp.currency]
-        bucket["expenses_total_minor"] += exp.amount_minor
-        if aware(exp.expense_date) >= month_start:
-            bucket["expenses_month_minor"] += exp.amount_minor
+        status = expense_display_status(exp, moment)
+        in_month = aware(exp.expense_date) >= month_start
+        if status == "paid":
+            bucket["expenses_total_minor"] += exp.amount_minor
+            if in_month:
+                bucket["expenses_month_minor"] += exp.amount_minor
+        elif status == "pending":
+            bucket["pending_expenses_minor"] += exp.amount_minor
+            if in_month:
+                bucket["pending_expenses_month_minor"] += exp.amount_minor
+        elif status == "overdue":
+            bucket["overdue_expenses_minor"] += exp.amount_minor
+            if in_month:
+                bucket["overdue_expenses_month_minor"] += exp.amount_minor
     # Expansion/contraction from plan-change events this month.
     if business_ids:
         events = (db.query(SubscriptionEvent)
@@ -599,7 +648,13 @@ def finance_summary(db, business_ids: list[str]) -> dict:
             end = add_interval(start, "monthly")
             total = sum(collected_amount(p) for p in payments
                         if p.currency == currency and start <= aware(p.paid_at) < end)
-            series.append({"month": start.strftime("%Y-%m"), "collected_minor": total})
+            spent = sum(e.amount_minor for e in expenses
+                        if e.currency == currency
+                        and expense_display_status(e, moment) == "paid"
+                        and start <= aware(e.expense_date) < end)
+            series.append({"month": start.strftime("%Y-%m"),
+                           "collected_minor": total, "income_minor": total,
+                           "expenses_minor": spent, "net_minor": total - spent})
         bucket["monthly_series"] = series
         bucket["arr_minor"] = bucket["mrr_minor"] * 12
         bucket["profit_total_minor"] = bucket["collected_total_minor"] - bucket["expenses_total_minor"]
@@ -1357,6 +1412,10 @@ def create_payment(business_id: str, payload: PaymentIn,
         raise HTTPException(422, "Invalid payment method")
     if payload.status not in PAYMENT_STATUSES:
         raise HTTPException(422, "Invalid payment status")
+    if payload.currency not in LEDGER_CURRENCIES:
+        raise HTTPException(422, "Currency must be HUF, EUR or USD")
+    if payload.recurring_interval not in RECURRING_INTERVALS:
+        raise HTTPException(422, "Invalid recurring interval")
     if payload.external_id:
         existing = (db.query(Payment)
                     .filter_by(business_id=business_id, external_id=payload.external_id)
@@ -1384,6 +1443,10 @@ def create_payment(business_id: str, payload: PaymentIn,
         get_cb(db, business_id, cb_id)
     check_company(db, business_id, company_id)
     check_owner(db, business_id, owner_id)
+    ensure_default_categories(db, business_id)
+    category = (payload.category or "").strip() or None
+    if category:
+        category = ensure_category(db, business_id, category, "income").name
     pay = Payment(
         business_id=business_id, invoice_id=payload.invoice_id,
         subscription_id=payload.subscription_id or (inv.subscription_id if inv else None),
@@ -1391,7 +1454,14 @@ def create_payment(business_id: str, payload: PaymentIn,
         amount_minor=payload.amount_minor, currency=payload.currency,
         method=payload.method, status=payload.status,
         paid_at=aware(payload.paid_at) or now(), external_id=payload.external_id,
-        description=payload.description, source="manual")
+        description=payload.description, source="manual",
+        category=category,
+        account=(payload.account or "").strip() or
+                ("Stripe" if payload.method == "stripe" else None),
+        counterparty=(payload.counterparty or "").strip() or None,
+        recurring_interval=payload.recurring_interval)
+    if not pay.category:
+        pay.category = derived_payment_category(pay)
     db.add(pay)
     db.flush()
     linked_sub = sub or (get_subscription(db, business_id, pay.subscription_id)
@@ -1466,7 +1536,10 @@ def refund_payment(business_id: str, payment_id: str, payload: RefundIn,
         company_id=original.company_id, owner_user_id=original.owner_user_id,
         amount_minor=amount, currency=original.currency, method=original.method,
         status="refunded", paid_at=now(), refund_of_payment_id=original.id,
-        description=payload.reason or "Refund", source="manual")
+        description=payload.reason or "Refund", source="manual",
+        category=derived_payment_category(original), account=original.account,
+        counterparty=original.counterparty,
+        recurring_interval=original.recurring_interval or "none")
     db.add(refund)
     db.flush()
     if original.invoice_id:
@@ -1502,15 +1575,29 @@ def create_expense(business_id: str, payload: ExpenseIn,
                    db: Session = Depends(get_db)):
     if payload.recurring_interval not in EXPENSE_INTERVALS:
         raise HTTPException(422, "Invalid recurring interval")
+    if payload.currency not in LEDGER_CURRENCIES:
+        raise HTTPException(422, "Currency must be HUF, EUR or USD")
+    if payload.status not in {"paid", "pending", "overdue"}:
+        raise HTTPException(422, "Expense status must be paid, pending or overdue")
     if payload.project_id:
         from ..models import Project as _Project
         if not db.query(_Project).filter_by(id=payload.project_id,
                                             business_id=business_id).first():
             raise HTTPException(422, "project_id not found in this business")
-    exp = Expense(business_id=business_id, category=payload.category,
-                  vendor=payload.vendor, amount_minor=payload.amount_minor,
+    ensure_default_categories(db, business_id)
+    category = ensure_category(db, business_id, payload.category, "expense").name
+    expense_date = aware(payload.expense_date) or now()
+    exp = Expense(business_id=business_id, category=category,
+                  title=(payload.title or "").strip() or payload.vendor or category,
+                  vendor=payload.vendor,
+                  account=(payload.account or "").strip() or None,
+                  status=payload.status, due_date=aware(payload.due_date),
+                  paid_at=(aware(payload.paid_at) or expense_date)
+                          if payload.status == "paid" else None,
+                  method=payload.method,
+                  amount_minor=payload.amount_minor,
                   currency=payload.currency,
-                  expense_date=aware(payload.expense_date) or now(),
+                  expense_date=expense_date,
                   recurring_interval=payload.recurring_interval,
                   receipt_note=payload.receipt_note, notes=payload.notes,
                   project_id=payload.project_id, source="manual", created_by_user_id=user.id)
@@ -1531,13 +1618,26 @@ def patch_expense(business_id: str, expense_id: str, payload: ExpensePatch,
     data = payload.model_dump(exclude_unset=True)
     if data.get("recurring_interval") and data["recurring_interval"] not in EXPENSE_INTERVALS:
         raise HTTPException(422, "Invalid recurring interval")
+    if data.get("currency") and data["currency"] not in LEDGER_CURRENCIES:
+        raise HTTPException(422, "Currency must be HUF, EUR or USD")
+    if data.get("status") and data["status"] not in {"paid", "pending", "overdue"}:
+        raise HTTPException(422, "Expense status must be paid, pending or overdue")
+    if data.get("category"):
+        ensure_default_categories(db, business_id)
+        data["category"] = ensure_category(db, business_id, data["category"],
+                                           "expense").name
     if data.get("project_id"):
         from ..models import Project as _Project
         if not db.query(_Project).filter_by(id=data["project_id"],
                                             business_id=business_id).first():
             raise HTTPException(422, "project_id not found in this business")
     for field, value in data.items():
-        setattr(exp, field, aware(value) if field == "expense_date" else value)
+        setattr(exp, field, aware(value) if field in
+                {"expense_date", "due_date", "paid_at"} else value)
+    if exp.status == "paid" and not exp.paid_at:
+        exp.paid_at = aware(exp.expense_date)
+    elif exp.status != "paid" and "status" in data:
+        exp.paid_at = None
     audit(db, business_id=business_id, actor_id=user.id, action="finance.expense_updated",
           entity_type="expense", entity_id=exp.id)
     db.commit()
@@ -1600,6 +1700,715 @@ def authorized_finance_business_ids(db, user) -> list[str]:
 def all_finance_summary(user: User = Depends(current_user),
                         db: Session = Depends(get_db)):
     return finance_summary(db, authorized_finance_business_ids(db, user))
+
+
+
+# ---------- ledger: categories, unified entries, import ----------
+# NOTE: these routes must stay ABOVE the /api/v1/finance/{collection}
+# catch-all at the bottom of this file.
+class CategoryIn(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    kind: str  # income|expense
+    color: str | None = Field(default=None, pattern=r"^#[0-9A-Fa-f]{6}$")
+    sort_order: int | None = Field(default=None, ge=0, le=100000)
+
+
+class CategoryPatch(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    kind: str | None = None
+    color: str | None = Field(default=None, pattern=r"^#[0-9A-Fa-f]{6}$")
+    sort_order: int | None = Field(default=None, ge=0, le=100000)
+
+
+class LedgerIn(BaseModel):
+    entry_type: str  # income|expense
+    date: datetime
+    category: str | None = Field(default=None, max_length=120)
+    description: str | None = Field(default=None, max_length=500)
+    counterparty: str | None = Field(default=None, max_length=200)
+    account: str | None = Field(default=None, max_length=200)
+    amount_minor: int = Field(gt=0, le=10**12)
+    currency: str | None = Field(default=None, min_length=3, max_length=3)
+    status: str = "paid"  # paid|pending|overdue
+    recurring_interval: str = "none"
+    method: str | None = Field(default=None, max_length=30)
+    due_date: datetime | None = None
+
+
+class LedgerPatch(BaseModel):
+    entry_type: str | None = None
+    date: datetime | None = None
+    category: str | None = Field(default=None, max_length=120)
+    description: str | None = Field(default=None, max_length=500)
+    counterparty: str | None = Field(default=None, max_length=200)
+    account: str | None = Field(default=None, max_length=200)
+    amount_minor: int | None = Field(default=None, gt=0, le=10**12)
+    currency: str | None = Field(default=None, min_length=3, max_length=3)
+    status: str | None = None
+    recurring_interval: str | None = None
+    method: str | None = Field(default=None, max_length=30)
+    due_date: datetime | None = None
+
+
+def authorized_business_ids(db, user, permission: str) -> list[str]:
+    memberships = (db.query(Membership).filter_by(user_id=user.id)
+                   .join(Business, Business.id == Membership.business_id)
+                   .filter(Business.deleted_at.is_(None)).all())
+    return [m.business_id for m in memberships
+            if has_permission(m.role, permission)]
+
+
+def _validate_ledger_values(entry_type, currency, status, recurring, method):
+    if entry_type not in {"income", "expense"}:
+        raise HTTPException(422, "entry_type must be income or expense")
+    if currency is not None and currency.upper() not in LEDGER_CURRENCIES:
+        raise HTTPException(422, "Currency must be HUF, EUR or USD")
+    if status is not None and status not in {"paid", "pending", "overdue"}:
+        raise HTTPException(422, "Status must be paid, pending or overdue")
+    if recurring is not None and recurring not in RECURRING_INTERVALS:
+        raise HTTPException(422, "recurring_interval must be none, monthly or yearly")
+    if method is not None and method not in PAYMENT_METHODS:
+        raise HTTPException(422, "Invalid payment method")
+
+
+def _create_ledger_entry(db, business_id, data: dict, *, source: str,
+                         user_id=None):
+    """Create a manual/imported ledger entry as Expense or Payment.
+    Returns (record_type, row). Caller commits."""
+    ensure_default_categories(db, business_id)
+    entry_type = data["entry_type"]
+    category_name = (data.get("category") or "").strip() or (
+        "Other income" if entry_type == "income" else "Other")
+    category = ensure_category(db, business_id, category_name, entry_type,
+                               source="import" if source == "ledger_import"
+                               else "ledger").name
+    description = (data.get("description") or "").strip() or category
+    counterparty = (data.get("counterparty") or "").strip() or None
+    account = (data.get("account") or "").strip() or None
+    date = aware(data["date"])
+    status = data.get("status") or "paid"
+    currency = (data.get("currency") or "HUF").upper()
+    recurring = data.get("recurring_interval") or "none"
+    if entry_type == "expense":
+        row = Expense(
+            business_id=business_id, category=category, title=description,
+            vendor=counterparty, account=account, status=status,
+            due_date=aware(data.get("due_date")),
+            paid_at=date if status == "paid" else None,
+            method=data.get("method"), amount_minor=data["amount_minor"],
+            currency=currency, expense_date=date, recurring_interval=recurring,
+            source=source, created_by_user_id=user_id)
+        db.add(row)
+        db.flush()
+        return "expense", row
+    row = Payment(
+        business_id=business_id, amount_minor=data["amount_minor"],
+        currency=currency, method=data.get("method") or "manual",
+        status="succeeded" if status == "paid" else "pending",
+        paid_at=date, description=description, source=source,
+        category=category, account=account, counterparty=counterparty,
+        recurring_interval=recurring)
+    db.add(row)
+    db.flush()
+    return "payment", row
+
+
+def _ledger_item_for(db, record_type: str, row) -> dict:
+    business = db.get(Business, row.business_id)
+    name = business.name if business else None
+    return (payment_item(row, name) if record_type == "payment"
+            else expense_item(row, name))
+
+
+def _ledger_range(date_from, date_to, month):
+    """Parse ledger date filters; date_to is inclusive for date-only input,
+    month=YYYY-MM selects that calendar month. Returns [from, to)."""
+    start = end = None
+    try:
+        if month:
+            parsed = datetime.strptime(month, "%Y-%m").replace(tzinfo=timezone.utc)
+            start, end = parsed, add_interval(parsed, "monthly")
+        if date_from:
+            start = aware(datetime.fromisoformat(date_from))
+        if date_to:
+            end = aware(datetime.fromisoformat(date_to))
+            if len(date_to.strip()) == 10:  # date only -> include that day
+                end = end + timedelta(days=1)
+    except ValueError:
+        raise HTTPException(422, "Invalid date filter (use YYYY-MM-DD or month=YYYY-MM)")
+    if start and end and end <= start:
+        raise HTTPException(422, "date_to must be after date_from")
+    return start, end
+
+
+def _ledger_response(db, business_ids, *, date_from, date_to, month, type,
+                     category, account, status, currency, search, limit, offset):
+    if type is not None and type not in {"income", "expense"}:
+        raise HTTPException(422, "type must be income or expense")
+    if status is not None and status not in {
+            "paid", "pending", "overdue", "refunded", "failed"}:
+        raise HTTPException(422, "Invalid status filter")
+    if currency is not None and currency.upper() not in LEDGER_CURRENCIES:
+        raise HTTPException(422, "Currency must be HUF, EUR or USD")
+    for bid in business_ids:
+        ensure_default_categories(db, bid)
+    db.commit()
+    start, end = _ledger_range(date_from, date_to, month)
+    return ledger_query(
+        db, business_ids, date_from=start, date_to=end, entry_type=type,
+        category=category, account=account, status=status,
+        currency=currency.upper() if currency else None, search=search,
+        limit=max(1, min(limit, 1000)), offset=max(0, offset))
+
+
+@router.get("/api/v1/businesses/{business_id}/finance/ledger")
+def business_ledger(business_id: str, date_from: str | None = None,
+                    date_to: str | None = None, month: str | None = None,
+                    type: str | None = None, category: str | None = None,
+                    account: str | None = None, status: str | None = None,
+                    currency: str | None = None, search: str | None = None,
+                    limit: int = 200, offset: int = 0,
+                    m: Membership = Depends(require_permission("finance.view")),
+                    db: Session = Depends(get_db)):
+    return _ledger_response(db, [business_id], date_from=date_from,
+                            date_to=date_to, month=month, type=type,
+                            category=category, account=account, status=status,
+                            currency=currency, search=search, limit=limit,
+                            offset=offset)
+
+
+@router.get("/api/v1/finance/ledger")
+def all_ledger(business_id: str | None = None, date_from: str | None = None,
+               date_to: str | None = None, month: str | None = None,
+               type: str | None = None, category: str | None = None,
+               account: str | None = None, status: str | None = None,
+               currency: str | None = None, search: str | None = None,
+               limit: int = 200, offset: int = 0,
+               user: User = Depends(current_user), db: Session = Depends(get_db)):
+    authorized = authorized_business_ids(db, user, "finance.view")
+    # Optional business filter intersects with authorized businesses; an
+    # unauthorized id yields an empty ledger, never another business's rows.
+    scope = [business_id] if business_id in authorized else (
+        [] if business_id else authorized)
+    return _ledger_response(db, scope, date_from=date_from, date_to=date_to,
+                            month=month, type=type, category=category,
+                            account=account, status=status, currency=currency,
+                            search=search, limit=limit, offset=offset)
+
+
+@router.post("/api/v1/businesses/{business_id}/finance/ledger", status_code=201)
+def create_ledger_entry(business_id: str, payload: LedgerIn,
+                        user: User = Depends(current_user),
+                        m: Membership = Depends(require_permission("finance.edit")),
+                        db: Session = Depends(get_db)):
+    business = db.get(Business, business_id)
+    currency = (payload.currency or
+                (business.currency if business and
+                 business.currency in LEDGER_CURRENCIES else "HUF"))
+    _validate_ledger_values(payload.entry_type, currency, payload.status,
+                            payload.recurring_interval, payload.method)
+    data = payload.model_dump()
+    data["currency"] = currency
+    record_type, row = _create_ledger_entry(
+        db, business_id, data, source="ledger_manual", user_id=user.id)
+    audit(db, business_id=business_id, actor_id=user.id,
+          action="finance.ledger_created", entity_type=record_type,
+          entity_id=row.id, details={"entry_type": payload.entry_type,
+                                     "amount_minor": payload.amount_minor,
+                                     "currency": currency})
+    db.commit()
+    return _ledger_item_for(db, record_type, row)
+
+
+@router.patch("/api/v1/businesses/{business_id}/finance/ledger/{record_type}/{record_id}")
+def patch_ledger_entry(business_id: str, record_type: str, record_id: str,
+                       payload: LedgerPatch,
+                       user: User = Depends(current_user),
+                       m: Membership = Depends(require_permission("finance.edit")),
+                       db: Session = Depends(get_db)):
+    if record_type not in {"payment", "expense"}:
+        raise HTTPException(404, "Ledger entry not found")
+    data = payload.model_dump(exclude_unset=True)
+    expected_type = "income" if record_type == "payment" else "expense"
+    if data.get("entry_type") and data["entry_type"] != expected_type:
+        raise HTTPException(422, "entry_type cannot be changed")
+    _validate_ledger_values(expected_type, data.get("currency"),
+                            data.get("status"), data.get("recurring_interval"),
+                            data.get("method"))
+    ensure_default_categories(db, business_id)
+    if record_type == "expense":
+        exp = get_expense(db, business_id, record_id)
+        if "category" in data and data["category"]:
+            exp.category = ensure_category(
+                db, business_id, data["category"], "expense").name
+        if "description" in data:
+            exp.title = (data["description"] or "").strip() or exp.category
+        if "counterparty" in data:
+            exp.vendor = (data["counterparty"] or "").strip() or None
+        if "account" in data:
+            exp.account = (data["account"] or "").strip() or None
+        if "amount_minor" in data and data["amount_minor"] is not None:
+            exp.amount_minor = data["amount_minor"]
+        if "currency" in data and data["currency"]:
+            exp.currency = data["currency"].upper()
+        if "date" in data and data["date"]:
+            exp.expense_date = aware(data["date"])
+        if "due_date" in data:
+            exp.due_date = aware(data["due_date"])
+        if "recurring_interval" in data and data["recurring_interval"]:
+            exp.recurring_interval = data["recurring_interval"]
+        if "method" in data:
+            exp.method = data["method"]
+        if "status" in data and data["status"]:
+            exp.status = data["status"]
+            exp.paid_at = (aware(exp.expense_date)
+                           if exp.status == "paid" else None)
+        elif exp.status == "paid" and "date" in data:
+            exp.paid_at = aware(exp.expense_date)
+        audit(db, business_id=business_id, actor_id=user.id,
+              action="finance.ledger_updated", entity_type="expense",
+              entity_id=exp.id)
+        db.commit()
+        return _ledger_item_for(db, "expense", exp)
+
+    pay = get_payment(db, business_id, record_id)
+    if not is_manual_payment(pay):
+        # Automatic payments (invoice/subscription/external/refund/sample):
+        # annotation only — category, account, description.
+        current_status = {"succeeded": "paid", "pending": "pending"}.get(
+            pay.status, pay.status)
+        core_checks = {
+            "amount_minor": (data.get("amount_minor"), pay.amount_minor),
+            "currency": ((data.get("currency") or "").upper() or None,
+                         pay.currency),
+            "status": (data.get("status"), current_status),
+            "counterparty": (data.get("counterparty"), pay.counterparty),
+            "recurring_interval": (data.get("recurring_interval"),
+                                   pay.recurring_interval or "none"),
+            "method": (data.get("method"), pay.method),
+        }
+        for field, (new, old) in core_checks.items():
+            if field in data and new is not None and new != old:
+                raise HTTPException(
+                    422, "Automatic payments can only be annotated "
+                         "(category, account, description)")
+        if "date" in data and data["date"] and \
+                aware(data["date"]).date() != aware(pay.paid_at).date():
+            raise HTTPException(
+                422, "Automatic payments can only be annotated "
+                     "(category, account, description)")
+    else:
+        if "amount_minor" in data and data["amount_minor"] is not None:
+            pay.amount_minor = data["amount_minor"]
+        if "currency" in data and data["currency"]:
+            pay.currency = data["currency"].upper()
+        if "date" in data and data["date"]:
+            pay.paid_at = aware(data["date"])
+        if "counterparty" in data:
+            pay.counterparty = (data["counterparty"] or "").strip() or None
+        if "recurring_interval" in data and data["recurring_interval"]:
+            pay.recurring_interval = data["recurring_interval"]
+        if "method" in data and data["method"]:
+            pay.method = data["method"]
+        if "status" in data and data["status"]:
+            pay.status = "succeeded" if data["status"] == "paid" else "pending"
+    if "category" in data and data["category"]:
+        pay.category = ensure_category(
+            db, business_id, data["category"], "income").name
+    if "account" in data:
+        pay.account = (data["account"] or "").strip() or None
+    if "description" in data:
+        pay.description = (data["description"] or "").strip() or None
+    audit(db, business_id=business_id, actor_id=user.id,
+          action="finance.ledger_updated", entity_type="payment",
+          entity_id=pay.id)
+    db.commit()
+    return _ledger_item_for(db, "payment", pay)
+
+
+@router.delete("/api/v1/businesses/{business_id}/finance/ledger/{record_type}/{record_id}")
+def delete_ledger_entry(business_id: str, record_type: str, record_id: str,
+                        user: User = Depends(current_user),
+                        m: Membership = Depends(require_permission("finance.edit")),
+                        db: Session = Depends(get_db)):
+    if record_type == "expense":
+        row = get_expense(db, business_id, record_id)
+    elif record_type == "payment":
+        row = get_payment(db, business_id, record_id)
+        if not is_manual_payment(row):
+            raise HTTPException(
+                422, "Automatic payments cannot be deleted from the ledger")
+    else:
+        raise HTTPException(404, "Ledger entry not found")
+    row.deleted_at = now()
+    audit(db, business_id=business_id, actor_id=user.id,
+          action="finance.ledger_deleted", entity_type=record_type,
+          entity_id=row.id)
+    db.commit()
+    return {"deleted": True, "id": f"{record_type}:{row.id}",
+            "record_id": row.id, "record_type": record_type}
+
+
+# ---------- finance categories ----------
+def _category_list(db, business_ids, kind=None):
+    for bid in business_ids:
+        ensure_default_categories(db, bid)
+    db.commit()
+    q = (db.query(FinanceCategory)
+         .filter(FinanceCategory.business_id.in_(business_ids))
+         .filter(FinanceCategory.deleted_at.is_(None))) if business_ids else None
+    rows = q.all() if q is not None else []
+    if kind:
+        rows = [r for r in rows if r.kind == kind]
+    rows.sort(key=lambda c: (c.business_id, c.kind, c.sort_order, c.name.lower()))
+    return [serialize_category(db, c) for c in rows]
+
+
+@router.get("/api/v1/businesses/{business_id}/finance/categories")
+def business_categories(business_id: str, kind: str | None = None,
+                        m: Membership = Depends(require_permission("finance.view")),
+                        db: Session = Depends(get_db)):
+    if kind is not None and kind not in {"income", "expense"}:
+        raise HTTPException(422, "kind must be income or expense")
+    return _category_list(db, [business_id], kind)
+
+
+@router.get("/api/v1/finance/categories")
+def all_categories(business_id: str | None = None, kind: str | None = None,
+                   user: User = Depends(current_user),
+                   db: Session = Depends(get_db)):
+    if kind is not None and kind not in {"income", "expense"}:
+        raise HTTPException(422, "kind must be income or expense")
+    authorized = authorized_business_ids(db, user, "finance.view")
+    scope = [business_id] if business_id in authorized else (
+        [] if business_id else authorized)
+    return _category_list(db, scope, kind)
+
+
+@router.post("/api/v1/businesses/{business_id}/finance/categories", status_code=201)
+def create_category(business_id: str, payload: CategoryIn,
+                    user: User = Depends(current_user),
+                    m: Membership = Depends(require_permission("finance.edit")),
+                    db: Session = Depends(get_db)):
+    if payload.kind not in {"income", "expense"}:
+        raise HTTPException(422, "kind must be income or expense")
+    ensure_default_categories(db, business_id)
+    existing = (db.query(FinanceCategory)
+                .filter_by(business_id=business_id, kind=payload.kind,
+                           name_normalized=normalize_name(payload.name)).first())
+    if existing and existing.deleted_at is None:
+        raise HTTPException(409, "Category already exists for this business")
+    cat = ensure_category(db, business_id, payload.name.strip(), payload.kind,
+                          source="manual")
+    if payload.color:
+        cat.color = payload.color
+    if payload.sort_order is not None:
+        cat.sort_order = payload.sort_order
+    audit(db, business_id=business_id, actor_id=user.id,
+          action="finance.category_created", entity_type="finance_category",
+          entity_id=cat.id, details={"name": cat.name, "kind": cat.kind})
+    db.commit()
+    return serialize_category(db, cat)
+
+
+def _get_category(db, business_id, category_id) -> FinanceCategory:
+    cat = (db.query(FinanceCategory)
+           .filter_by(id=category_id, business_id=business_id)
+           .filter(FinanceCategory.deleted_at.is_(None)).first())
+    if not cat:
+        raise HTTPException(404, "Category not found")
+    return cat
+
+
+@router.patch("/api/v1/businesses/{business_id}/finance/categories/{category_id}")
+def patch_category(business_id: str, category_id: str, payload: CategoryPatch,
+                   user: User = Depends(current_user),
+                   m: Membership = Depends(require_permission("finance.edit")),
+                   db: Session = Depends(get_db)):
+    cat = _get_category(db, business_id, category_id)
+    data = payload.model_dump(exclude_unset=True)
+    if data.get("kind") and data["kind"] != cat.kind:
+        raise HTTPException(422, "Category kind cannot be changed")
+    if data.get("name"):
+        clash = (db.query(FinanceCategory)
+                 .filter_by(business_id=business_id, kind=cat.kind,
+                            name_normalized=normalize_name(data["name"]))
+                 .filter(FinanceCategory.id != cat.id)
+                 .filter(FinanceCategory.deleted_at.is_(None)).first())
+        if clash:
+            raise HTTPException(409, "Category already exists for this business")
+        # Entries keep their text category; renaming does not rewrite history.
+        cat.name = data["name"].strip()
+        cat.name_normalized = normalize_name(data["name"])
+    if "color" in data:
+        cat.color = data["color"]
+    if data.get("sort_order") is not None:
+        cat.sort_order = data["sort_order"]
+    audit(db, business_id=business_id, actor_id=user.id,
+          action="finance.category_updated", entity_type="finance_category",
+          entity_id=cat.id)
+    db.commit()
+    return serialize_category(db, cat)
+
+
+@router.delete("/api/v1/businesses/{business_id}/finance/categories/{category_id}")
+def delete_category(business_id: str, category_id: str,
+                    user: User = Depends(current_user),
+                    m: Membership = Depends(require_permission("finance.edit")),
+                    db: Session = Depends(get_db)):
+    cat = _get_category(db, business_id, category_id)
+    cat.deleted_at = now()
+    cat.is_default = False  # explicit delete: lazy seeding must not revive it
+    audit(db, business_id=business_id, actor_id=user.id,
+          action="finance.category_deleted", entity_type="finance_category",
+          entity_id=cat.id)
+    db.commit()
+    return {"deleted": True, "id": cat.id}
+
+
+# ---------- ledger import (CSV/XLSX) ----------
+def _json_form(raw: str | None, field: str) -> dict:
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        raise HTTPException(422, f"{field} must be a JSON object")
+    if not isinstance(parsed, dict):
+        raise HTTPException(422, f"{field} must be a JSON object")
+    return parsed
+
+
+async def _read_upload(file: UploadFile) -> bytes:
+    content = await file.read(MAX_FILE_BYTES + 1)
+    if len(content) > MAX_FILE_BYTES:
+        raise HTTPException(422, "File is larger than 5 MB")
+    return content
+
+
+def _duplicate_key(business_id, entry_type, date_value, amount_minor,
+                   description, account, category, currency):
+    day = aware(date_value).date().isoformat() if isinstance(
+        date_value, datetime) else str(date_value)[:10]
+    return (business_id, entry_type, day, abs(amount_minor),
+            normalize_name(description or ""), normalize_name(account or ""),
+            normalize_name(category or ""), currency)
+
+
+def _prepare_import(db, user, content: bytes, filename: str, mapping: dict,
+                    options: dict, fixed_business_id: str | None) -> dict:
+    """Parse + resolve businesses + flag duplicates. Raises HTTPException for
+    whole-file problems; per-row problems land in row['errors']."""
+    default_currency = str(options.get("default_currency") or "HUF").upper()
+    try:
+        parsed = parse_import_file(content, filename, mapping or None,
+                                   default_currency)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc))
+    edit_ids = authorized_business_ids(db, user, "finance.edit")
+    if fixed_business_id:
+        if fixed_business_id not in edit_ids:
+            raise HTTPException(403, "Missing permission: finance.edit")
+        edit_ids = [fixed_business_id]
+    elif not edit_ids:
+        raise HTTPException(403, "Missing permission: finance.edit")
+    businesses = {b.id: b for b in db.query(Business)
+                  .filter(Business.id.in_(edit_ids)).all()}
+    by_key = {}
+    for business in businesses.values():
+        by_key[normalize_name(business.name)] = business
+        by_key[normalize_name(business.slug)] = business
+        by_key[business.id] = business
+    default_business_id = options.get("default_business_id") or fixed_business_id
+    if default_business_id and default_business_id not in businesses:
+        raise HTTPException(422, "default_business_id is not a business you "
+                                 "can edit finance for")
+    if not fixed_business_id and "business" not in parsed["mapping"] \
+            and not default_business_id:
+        raise HTTPException(
+            422, "All-business import needs a Business column or "
+                 "default_business_id")
+    for row in parsed["rows"]:
+        business = None
+        if row["business"]:
+            business = by_key.get(normalize_name(row["business"])) or \
+                by_key.get(row["business"])
+            if business is None:
+                row["errors"].append(
+                    f"Business not found or not editable: {row['business']}")
+            elif fixed_business_id and business.id != fixed_business_id:
+                row["errors"].append(
+                    "Business column does not match this business")
+                business = None
+        elif default_business_id:
+            business = businesses[default_business_id]
+        else:
+            row["errors"].append("No business for this row")
+        row["business_id"] = business.id if business else None
+        row["business_name"] = business.name if business else None
+        row["valid"] = not row["errors"]
+    # Duplicates: existing entries + earlier rows in the same file.
+    involved = sorted({r["business_id"] for r in parsed["rows"]
+                       if r["business_id"]})
+    seen = set()
+    if involved:
+        for pay in (db.query(Payment)
+                    .filter(Payment.business_id.in_(involved))
+                    .filter(Payment.deleted_at.is_(None)).all()):
+            seen.add(_duplicate_key(
+                pay.business_id, "income", pay.paid_at, pay.amount_minor,
+                pay.description, pay.account, derived_payment_category(pay),
+                pay.currency))
+        for exp in (db.query(Expense)
+                    .filter(Expense.business_id.in_(involved))
+                    .filter(Expense.deleted_at.is_(None)).all()):
+            seen.add(_duplicate_key(
+                exp.business_id, "expense", exp.expense_date, exp.amount_minor,
+                exp.title or exp.vendor or exp.category, exp.account,
+                exp.category, exp.currency))
+    duplicates = 0
+    for row in parsed["rows"]:
+        if not row["valid"]:
+            continue
+        key = _duplicate_key(row["business_id"], row["entry_type"], row["date"],
+                             row["amount_minor"], row["description"],
+                             row["account"], row["category"], row["currency"])
+        if key in seen:
+            row["duplicate"] = True
+            duplicates += 1
+        else:
+            seen.add(key)
+    valid = sum(1 for r in parsed["rows"] if r["valid"])
+    parsed["summary"] = {"total": len(parsed["rows"]), "valid": valid,
+                         "invalid": len(parsed["rows"]) - valid,
+                         "duplicates": duplicates}
+    return parsed
+
+
+@router.post("/api/v1/businesses/{business_id}/finance/ledger/import/preview")
+async def business_import_preview(business_id: str, file: UploadFile = File(...),
+                                  mapping: str | None = Form(default=None),
+                                  options: str | None = Form(default=None),
+                                  default_currency: str | None = Form(default=None),
+                                  user: User = Depends(current_user),
+                                  m: Membership = Depends(
+                                      require_permission("finance.edit")),
+                                  db: Session = Depends(get_db)):
+    opts = _json_form(options, "options")
+    if default_currency:
+        opts.setdefault("default_currency", default_currency)
+    content = await _read_upload(file)
+    return _prepare_import(db, user, content, file.filename or "",
+                           _json_form(mapping, "mapping"), opts, business_id)
+
+
+@router.post("/api/v1/finance/ledger/import/preview")
+async def all_import_preview(file: UploadFile = File(...),
+                             mapping: str | None = Form(default=None),
+                             options: str | None = Form(default=None),
+                             default_currency: str | None = Form(default=None),
+                             default_business_id: str | None = Form(default=None),
+                             user: User = Depends(current_user),
+                             db: Session = Depends(get_db)):
+    opts = _json_form(options, "options")
+    if default_currency:
+        opts.setdefault("default_currency", default_currency)
+    if default_business_id:
+        opts.setdefault("default_business_id", default_business_id)
+    content = await _read_upload(file)
+    return _prepare_import(db, user, content, file.filename or "",
+                           _json_form(mapping, "mapping"), opts, None)
+
+
+def _run_import(db, user, parsed: dict, options: dict) -> dict:
+    skip_duplicates = options.get("skip_duplicates", True)
+    created = skipped = errors = 0
+    results = []
+    touched: set[str] = set()
+    for row in parsed["rows"]:
+        if not row["valid"]:
+            errors += 1
+            results.append({"row_number": row["row_number"], "outcome": "error",
+                            "errors": row["errors"]})
+            continue
+        if row["duplicate"] and skip_duplicates:
+            skipped += 1
+            results.append({"row_number": row["row_number"],
+                            "outcome": "skipped_duplicate", "errors": []})
+            continue
+        try:
+            with db.begin_nested():
+                record_type, entry = _create_ledger_entry(db, row["business_id"], {
+                    "entry_type": row["entry_type"],
+                    "date": datetime.fromisoformat(row["date"]),
+                    "category": row["category"],
+                    "description": row["description"],
+                    "counterparty": row["counterparty"],
+                    "account": row["account"],
+                    "amount_minor": row["amount_minor"],
+                    "currency": row["currency"], "status": row["status"],
+                    "recurring_interval": row["recurring_interval"],
+                }, source="ledger_import", user_id=user.id)
+        except Exception as exc:  # per-row failure must not sink the file
+            errors += 1
+            results.append({"row_number": row["row_number"], "outcome": "error",
+                            "errors": [str(exc)[:300]]})
+            continue
+        created += 1
+        touched.add(row["business_id"])
+        results.append({"row_number": row["row_number"], "outcome": "created",
+                        "record_type": record_type, "record_id": entry.id,
+                        "business_id": row["business_id"], "errors": []})
+    for bid in touched:
+        audit(db, business_id=bid, actor_id=user.id,
+              action="finance.ledger_imported", entity_type="business",
+              entity_id=bid, details={"created": created, "skipped": skipped,
+                                      "errors": errors})
+    db.commit()
+    summary = {"created": created, "skipped": skipped, "errors": errors,
+               "duplicates": parsed["summary"]["duplicates"],
+               "total": parsed["summary"]["total"],
+               "valid": parsed["summary"]["valid"],
+               "invalid": parsed["summary"]["invalid"]}
+    return {**summary, "summary": summary, "rows": results,
+            "note": parsed["note"]}
+
+
+@router.post("/api/v1/businesses/{business_id}/finance/ledger/import")
+async def business_import(business_id: str, file: UploadFile = File(...),
+                          mapping: str | None = Form(default=None),
+                          options: str | None = Form(default=None),
+                          default_currency: str | None = Form(default=None),
+                          user: User = Depends(current_user),
+                          m: Membership = Depends(
+                              require_permission("finance.edit")),
+                          db: Session = Depends(get_db)):
+    opts = _json_form(options, "options")
+    if default_currency:
+        opts.setdefault("default_currency", default_currency)
+    content = await _read_upload(file)
+    parsed = _prepare_import(db, user, content, file.filename or "",
+                             _json_form(mapping, "mapping"), opts, business_id)
+    return _run_import(db, user, parsed, opts)
+
+
+@router.post("/api/v1/finance/ledger/import")
+async def all_import(file: UploadFile = File(...),
+                     mapping: str | None = Form(default=None),
+                     options: str | None = Form(default=None),
+                     default_currency: str | None = Form(default=None),
+                     default_business_id: str | None = Form(default=None),
+                     user: User = Depends(current_user),
+                     db: Session = Depends(get_db)):
+    opts = _json_form(options, "options")
+    if default_currency:
+        opts.setdefault("default_currency", default_currency)
+    if default_business_id:
+        opts.setdefault("default_business_id", default_business_id)
+    content = await _read_upload(file)
+    parsed = _prepare_import(db, user, content, file.filename or "",
+                             _json_form(mapping, "mapping"), opts, None)
+    return _run_import(db, user, parsed, opts)
 
 
 @router.get("/api/v1/finance/{collection}")

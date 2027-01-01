@@ -447,3 +447,62 @@ Management permission api_keys.manage (owner/admin only).
   detection; `POST /businesses/{id}/projects/import/fluentboards`
   (projects.edit) maps board->project, stage/list->stage, done-like stages
   completed, assignee email matched to members, dedupe on re-import.
+
+
+## Finance ledger (2027-01-01, migration 0013)
+
+- Unified ledger is a read model over `payments` + `expenses`
+  (`app/finance_ledger.py`); manual/imported entries are rows in those
+  tables with `source='ledger_manual'|'ledger_import'`, never a parallel
+  table, so revenue/profit always reconcile with payments (source of
+  truth). Money integer minor + currency, grouped by currency, no FX.
+  Ledger/payment/expense-entry currencies restricted to HUF/EUR/USD.
+- Rows: succeeded payment +income/paid, refunded -amount/refunded,
+  pending +amount/pending (excluded from profit), failed listed but
+  excluded from all totals; expense -amount with status paid|pending|
+  overdue (pending past `due_date` displays/totals as overdue). Only
+  PAID expenses count in expenses/profit (summary, dashboard, project
+  profitability); pending/overdue expenses + pending income are separate
+  fields everywhere.
+- Origin/editability: `sample_seed` source = sample_seed; manual =
+  source manual/ledger_manual/ledger_import with no invoice/subscription/
+  external/refund link (fully editable/deletable); everything else
+  automatic — annotation only (category/account/description), core-field
+  changes and delete rejected 422. Expenses always editable/deletable.
+  `entry_type` can never change. All ledger/category/import writes audit.
+- Categories: `finance_categories` per business, unique
+  (business, kind, name_normalized); defaults (income Subscriptions/
+  Setup fees/Services/Other income; expense Marketing/Ads, Hosting/
+  Software, Contractors, Salaries, Office, Travel, Taxes/Fees, Other)
+  lazy-seeded idempotently by category/ledger endpoints + seed.py.
+  Defaults are not sample data (sample removal keeps them; explicit
+  delete sets is_default=false and is not revived). Entries keep the
+  category as text: deleting/renaming a category never deletes/rewrites
+  entries. Custom category typed in ledger/import is create-or-reused.
+- API: `GET/POST /businesses/{id}/finance/ledger`,
+  `PATCH/DELETE .../ledger/{payment|expense}/{id}`,
+  `GET /finance/ledger` (finance.view businesses only; optional
+  business_id intersects authorized, unauthorized = empty, no leak),
+  category CRUD per business + `GET /finance/categories`. Filters
+  date_from/date_to/month/type/category/account/status/currency/search,
+  limit default 200 max 1000; totals cover the filtered set, filter
+  lists cover the authorized scope. finance.view read, finance.edit
+  write (incl. import preview — upload requires edit).
+- Import (`app/finance_import.py`, pure parser): CSV + XLSX only,
+  <=5 MB, <=5000 rows, openpyxl data_only (formulas never execute;
+  formula cells are row errors), zip uncompressed cap. Auto-detects
+  Account & Expenses/Source/Month/Amount/Fizetett + HU/EN aliases;
+  mapping override {field: header|index}. Hungarian amounts
+  (97,650 Ft thousands comma, -97 650 Ft, 1.234,56 EUR, parentheses),
+  dates Nov-25/2025-11/2025.11.03/dd.mm.yyyy/Excel serials; month-only
+  -> 1st + warning. Sign decides income/expense unless Type column.
+  Blank mapped Paid column = pending; no status column = paid.
+  All-business import maps Business column by id/name/slug to
+  finance.edit businesses only, else requires default_business_id.
+  Dedupe on business+date+abs amount+type+description+account+category+
+  currency (existing + in-file), skip_duplicates default true.
+- Dashboard analytics adds finance_series (monthly, zero-filled, <=36
+  months), finance_by_category/business/account, finance_currencies for
+  the selected range, finance.view businesses only (empty when redacted).
+  Finance summary monthly_series carries income/expenses/net alongside
+  collected_minor (backward compatible).

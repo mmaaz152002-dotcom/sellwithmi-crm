@@ -545,7 +545,34 @@ class Payment(Base):
     external_id: Mapped[str | None] = mapped_column(String(160), index=True, nullable=True)
     refund_of_payment_id: Mapped[str | None] = mapped_column(ForeignKey("payments.id", ondelete="SET NULL"), index=True, nullable=True)
     description: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    # Ledger annotation fields (migration 0013): category/account are editable
+    # even on automatic payments; counterparty/recurring only on manual rows.
+    category: Mapped[str | None] = mapped_column(String(120), index=True, nullable=True)
+    account: Mapped[str | None] = mapped_column(String(200), index=True, nullable=True)
+    counterparty: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    recurring_interval: Mapped[str] = mapped_column(String(20), default="none")  # none|monthly|yearly
     source: Mapped[str | None] = mapped_column(String(60), index=True, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+class FinanceCategory(Base):
+    """Managed ledger category per business. Entries keep the category as
+    text, so deleting/renaming a category never deletes or rewrites entries.
+    Defaults are lazy-seeded (finance_ledger.ensure_default_categories) and
+    are NOT sample data (source='default', kept by sample removal)."""
+    __tablename__ = "finance_categories"
+    __table_args__ = (UniqueConstraint("business_id", "kind", "name_normalized",
+                                       name="uq_finance_category_business_kind_name"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), index=True)
+    name: Mapped[str] = mapped_column(String(120))
+    name_normalized: Mapped[str] = mapped_column(String(120), index=True)
+    kind: Mapped[str] = mapped_column(String(20), index=True)  # income|expense
+    color: Mapped[str | None] = mapped_column(String(7), nullable=True)
+    sort_order: Mapped[int] = mapped_column(Integer, default=0)
+    is_default: Mapped[bool] = mapped_column(Boolean, default=False)
+    source: Mapped[str | None] = mapped_column(String(60), index=True, nullable=True)  # default|manual|ledger|import
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -555,7 +582,13 @@ class Expense(Base):
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
     business_id: Mapped[str] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), index=True)
     category: Mapped[str] = mapped_column(String(120), index=True)
-    vendor: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    title: Mapped[str | None] = mapped_column(String(500), nullable=True)  # ledger description
+    vendor: Mapped[str | None] = mapped_column(String(200), nullable=True)  # ledger counterparty
+    account: Mapped[str | None] = mapped_column(String(200), index=True, nullable=True)  # Source column
+    status: Mapped[str] = mapped_column(String(20), default="paid", index=True)  # paid|pending|overdue
+    due_date: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    paid_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    method: Mapped[str | None] = mapped_column(String(30), nullable=True)
     amount_minor: Mapped[int] = mapped_column(Integer)
     currency: Mapped[str] = mapped_column(String(3), default="EUR")
     expense_date: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, index=True)

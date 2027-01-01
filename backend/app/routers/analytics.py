@@ -34,6 +34,7 @@ from ..models import (AuditLog, Business, ContactBusiness, Deal, DealExit,
                       TaskAssignee, TimelineEvent, User)
 from ..permissions import has_permission
 from .deals import line_totals
+from ..finance_ledger import expense_display_status, finance_analytics
 from .finance import (collected_amount, finance_summary, invoice_balance,
                       invoice_is_overdue, subscription_mrr)
 
@@ -131,6 +132,8 @@ def dashboard_data(db, business_ids, finance_ids, start, end, prev_start, prev_e
         "collected_prev_minor": 0, "collected_delta_percent": None,
         "recurring_collected_minor": 0, "one_time_collected_minor": 0,
         "expenses_minor": 0, "profit_minor": 0, "outstanding_minor": 0,
+        "pending_income_minor": 0, "pending_expenses_minor": 0,
+        "overdue_expenses_minor": 0,
         "overdue_minor": 0, "open_pipeline_mrr_minor": 0,
         "open_pipeline_one_time_minor": 0, "weighted_mrr_minor": 0,
         "weighted_one_time_minor": 0})
@@ -148,9 +151,17 @@ def dashboard_data(db, business_ids, finance_ids, start, end, prev_start, prev_e
             bucket[key] += amount
         if in_range(pay.paid_at, prev_start, prev_end):
             bucket["collected_prev_minor"] += amount
+    for pay in payments:
+        if pay.status == "pending" and in_range(pay.paid_at, start, end):
+            currencies[pay.currency]["pending_income_minor"] += pay.amount_minor
     for exp in expenses:
+        # Paid expenses only in expenses/profit; pending/overdue separate.
         if in_range(exp.expense_date, start, end):
-            currencies[exp.currency]["expenses_minor"] += exp.amount_minor
+            status = expense_display_status(exp, moment)
+            key = {"paid": "expenses_minor", "pending": "pending_expenses_minor",
+                   "overdue": "overdue_expenses_minor"}.get(status)
+            if key:
+                currencies[exp.currency][key] += exp.amount_minor
     for inv in invoices:
         if inv.status in {"sent", "partially_paid", "overdue"}:
             currencies[inv.currency]["outstanding_minor"] += invoice_balance(inv)
@@ -248,6 +259,12 @@ def dashboard_data(db, business_ids, finance_ids, start, end, prev_start, prev_e
         row["mrr_minor"] += subscription_mrr(sub)
 
     fin = finance_summary(db, finance_ids) if finance_ids else None
+    # Ledger aggregates (series/category/business/account), finance.view
+    # businesses only; empty structures when redacted, never leaked numbers.
+    finance_extra = finance_analytics(db, finance_ids, start, end) if finance_ids else {
+        "finance_series": [], "finance_by_category": {"income": [], "expense": []},
+        "finance_by_business": [], "finance_by_account": [],
+        "finance_currencies": []}
     top_customers = fin["revenue_per_contact"][:10] if fin else []
     revenue_by_product = fin["revenue_by_product"] if fin else []
 
@@ -382,6 +399,7 @@ def dashboard_data(db, business_ids, finance_ids, start, end, prev_start, prev_e
         "marketing": {"status": "not_configured", "phase": "7-8",
                       "emails_sent": None, "replies": None, "meetings_booked": None,
                       "note": "Email sending/inbox arrive in Phase 7/8; no numbers invented."},
+        **finance_extra,
         "sample_data_present": sample,
         "note": "Collected = succeeded payments minus refunds. Amounts grouped "
                 "by currency; no FX conversion applied.",

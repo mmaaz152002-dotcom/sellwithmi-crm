@@ -19,6 +19,9 @@ def main():
             b = Business(name=name, slug=slug); db.add(b); db.flush(); print(f"created business {name}")
         if not db.query(Membership).filter_by(user_id=user.id, business_id=b.id).first():
             db.add(Membership(user_id=user.id, business_id=b.id, role="owner"))
+        # Default finance categories are defaults, not sample data.
+        from .finance_ledger import ensure_default_categories
+        ensure_default_categories(db, b.id)
     db.commit(); print("seed complete")
     seed_samples(db, user)
     seed_phase4(db, user)
@@ -213,10 +216,13 @@ def seed_phase5(db, owner):
                    amount_minor=invoice.total_minor, currency="EUR", method="bank_transfer",
                    status="succeeded", paid_at=moment - timedelta(days=2),
                    external_id="sample-seed-payment-1",
-                   description="Sample seed payment", source="sample_seed"))
+                   description="Sample seed payment", source="sample_seed",
+                   category="Subscriptions"))
     db.flush()
     recompute_invoice(db, invoice)
-    db.add(Expense(business_id=kh.id, category="Hosting", vendor="Sample VPS (sample)",
+    db.add(Expense(business_id=kh.id, category="Hosting/Software",
+                   title="Sample VPS (sample)", vendor="Sample VPS (sample)",
+                   status="paid", paid_at=moment - timedelta(days=3),
                    amount_minor=2000, currency="EUR",
                    expense_date=moment - timedelta(days=3),
                    recurring_interval="monthly", receipt_note="Sample seed expense",

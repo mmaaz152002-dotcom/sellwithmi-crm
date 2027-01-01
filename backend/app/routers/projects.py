@@ -492,7 +492,8 @@ def profitability(db, p: Project) -> dict:
                 e.duration_seconds * e.hourly_rate_minor // 3600
     expenses: dict[str, int] = {}
     for exp in db.query(Expense).filter_by(business_id=p.business_id, project_id=p.id) \
-            .filter(Expense.deleted_at.is_(None)).all():
+            .filter(Expense.deleted_at.is_(None)) \
+            .filter(Expense.status == "paid").all():  # paid only, like ledger profit
         expenses[exp.currency] = expenses.get(exp.currency, 0) + exp.amount_minor
     currencies = sorted(set(collected) | set(time_cost) | set(expenses)
                         | {p.currency})

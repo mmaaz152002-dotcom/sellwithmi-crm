@@ -131,6 +131,11 @@ Easypanel settings:
 - First deploy with `RUN_SEED=true` (creates owner + sample data), log in,
   then set `RUN_SEED=false` and redeploy. Remove sample data when ready:
   run `python -m app.remove_sample_data --yes` in the backend container.
+- Redeploys run Alembic migrations automatically on backend startup
+  (entrypoint `alembic upgrade head`), including 0013 finance ledger;
+  keep `RUN_SEED=false` after first boot. Default finance categories
+  are lazy-seeded per business on first ledger/category use and are
+  kept when sample data is removed.
 
 ```env
 DOMAIN=crm.yourdomain.com

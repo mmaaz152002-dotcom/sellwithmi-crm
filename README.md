@@ -18,7 +18,9 @@ Docker Compose, PWA.
   stages, drag-drop Kanban, priced product line items (MRR/one-time),
   stage history, required lost/exit reasons
 - **Finance:** subscriptions, invoices + PDF, payments/refunds, expenses,
-  contact finance (LTV/MRR), revenue per product/person/business, renewals
+  contact finance (LTV/MRR), revenue per product/person/business, renewals,
+  unified all-business ledger (manual income/expenses, categories,
+  CSV/XLSX import with Hungarian amount/date parsing, paid-only profit)
 - **Dashboards/reports:** global + per-business KPIs, funnel chart
   (entered/current/conversion/lost/avg-days/MRR per stage), lost-reason
   analysis, weighted forecast, CSV export

@@ -107,7 +107,7 @@ Contact/Company → Deal (sales Kanban, product line items with prices)
 - `backend/app/` — FastAPI app: `main.py`, `config.py`, `db.py`, `models.py`,
   `permissions.py`, `security.py`, `schemas.py`, `deps.py`, `audit.py`,
   `routers/auth.py`, `routers/businesses.py`, `routers/contacts.py`, `routers/deals.py`,
-  `routers/finance.py`, `routers/analytics.py`, `routers/email.py`, `routers/inbox.py`, `routers/automations.py`, `routers/projects.py`, `email_service.py`, `inbox_service.py`, `automation_service.py`, `project_service.py` (templates/tasks/recurring/overdue scan), `seed.py`, `worker.py` (email queue + replies + mailbox sync + automations + overdue tasks)
+  `routers/finance.py` (+ `finance_ledger.py` ledger/categories/analytics aggregates, `finance_import.py` CSV/XLSX parser), `routers/analytics.py`, `routers/email.py`, `routers/inbox.py`, `routers/automations.py`, `routers/projects.py`, `email_service.py`, `inbox_service.py`, `automation_service.py`, `project_service.py` (templates/tasks/recurring/overdue scan), `seed.py`, `worker.py` (email queue + replies + mailbox sync + automations + overdue tasks)
 - `backend/alembic/` migrations; `backend/tests/` pytest suite
 - `frontend/src/` — `main.tsx`, `components/Shell.tsx`, `pages/` (Dashboard (+Reports/funnel/lost/forecast),
   Contacts, Pipeline (+Products/ContactDeals), Finance (+ContactFinance), Email, Inbox, Automations, Projects (+ContactProjects/TaskDrawer),
@@ -119,6 +119,21 @@ Contact/Company → Deal (sales Kanban, product line items with prices)
 
 ## Current status
 
+- Finance ledger upgrade (backend, 2027-01-01): unified Excel-style ledger
+  over Payment+Expense (migration 0013: payment category/account/
+  counterparty/recurring, expense title/status/due_date/paid_at/account/
+  method, managed finance_categories lazy-seeded defaults per business,
+  backfill subscription->Subscriptions/invoice->Services). APIs:
+  GET/POST/PATCH/DELETE businesses/{id}/finance/ledger[/{type}/{id}],
+  GET /finance/ledger (all authorized), categories CRUD per business +
+  GET /finance/categories, CSV/XLSX import preview+import per business and
+  all-business (Hungarian amounts/dates, Fizetett, dedupe, formula cells
+  rejected; openpyxl==3.1.5). Paid expenses only in profit; pending/
+  overdue/pending-income separate; automatic payments annotation-only.
+  Dashboard finance_series/by_category/by_business/by_account added.
+  Tests: backend 103 passed (93 + 10 test_finance_ledger), migration
+  0013 up/down/up + backfill on SQLite, seed x2 idempotent, sample
+  removal keeps categories. Frontend ledger UI is a separate task.
 - Phase: 14 complete (2027-01-01) — ALL PHASES 0-14 DONE. Hardening/
   deployment/launch: prod config fail-fast, security headers/request IDs/
   logging, failed-login rate limiting, TOTP 2FA + sessions, /health/ready,
@@ -389,6 +404,12 @@ Contact/Company → Deal (sales Kanban, product line items with prices)
 - 2027-01-01 — Phase 4: exit stage = stage exited from; exit reasons customizable
   per business (seeded defaults, lazy-seeded for new businesses); deal delete is
   soft-delete via exit flow requiring a reason.
+- 2027-01-01 — Finance ledger: manual/imported entries live in Payment/
+  Expense rows (source ledger_manual/ledger_import), never a parallel
+  table, so reports reconcile; categories are managed per business but
+  entries keep text category (delete/rename never rewrites entries);
+  ledger currencies restricted to HUF/EUR/USD; month-only import dates
+  land on the 1st; blank Paid column = pending.
 - 2027-01-01 — Phase 5: payments are collected-revenue truth (succeeded minus
   refund rows); invoice amount_paid cached from payments; multi-currency grouped
   by currency (no fake FX) until exchange-rate snapshots exist; renewal invoices

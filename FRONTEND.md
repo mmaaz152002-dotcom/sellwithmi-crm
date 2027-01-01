@@ -322,3 +322,17 @@ state until hidden; never persisted in frontend storage.
   :focus-visible ring, aria-labels on icon-only buttons, error boundary +
   real 404 page, Hungarian accents (Ágnes, Béla, Pécs) must render — UTF-8
   everywhere, no mojibake.
+
+## Finance ledger + dashboard graphs (2027-01-01)
+
+- Finance default tab is the Excel-like Ledger (All Businesses + single
+  business): inline add/edit/duplicate/delete, filters, signed amounts,
+  totals grouped by currency (never summed across currencies), HUF shown
+  as Ft. Automatic subscription/invoice payments are annotation-only in
+  the ledger; manual income/expenses are fully editable.
+- Ledger import modal supports CSV/XLSX preview, editable column mapping,
+  duplicate skipping, and per-row errors before importing.
+- Dashboard finance graphs use analytics `finance_series`,
+  `finance_by_category`, `finance_by_business`, and `finance_by_account`;
+  currency selector + 6/12/24-month timeline; no graphs when finance
+  figures are redacted (no finance.view).

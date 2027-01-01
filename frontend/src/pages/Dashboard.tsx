@@ -2,12 +2,12 @@ import { useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useNavigate } from "react-router-dom";
 import {
-  Area, AreaChart, CartesianGrid, Cell, Pie, PieChart, ResponsiveContainer,
-  Tooltip, XAxis, YAxis,
+  Area, AreaChart, Bar, BarChart, CartesianGrid, Cell, ComposedChart, Legend,
+  Line, Pie, PieChart, ResponsiveContainer, Tooltip, XAxis, YAxis,
 } from "recharts";
 import { api } from "../lib/api";
 import { useAuth } from "../lib/auth";
-import { money } from "./Finance";
+import { money, signedMoney } from "../lib/money";
 import { AiBriefingCard, AiRejectionCard } from "../components/Ai";
 
 type Period = "7d" | "30d" | "90d" | "365d" | "custom";
@@ -235,6 +235,255 @@ export function ForecastSection() {
   </section>;
 }
 
+
+/* ---------------- Finance analytics (ledger-backed graphs) ---------------- */
+type FinanceSeriesPoint = { month: string; currency: string;
+  income_minor: number; expenses_minor: number; net_minor: number };
+type FinanceCategoryRow = { category: string; currency: string; amount_minor: number };
+type FinanceBusinessRow = { business_id: string; business_name?: string;
+  currency: string; income_minor: number; expenses_minor: number; net_minor: number };
+type FinanceAccountRow = { account: string; currency: string;
+  income_minor: number; expenses_minor: number; net_minor: number };
+type FinanceAnalyticsData = {
+  finance_series?: FinanceSeriesPoint[] | null;
+  finance_by_category?: { income?: FinanceCategoryRow[]; expense?: FinanceCategoryRow[] } | null;
+  finance_by_business?: FinanceBusinessRow[] | null;
+  finance_by_account?: FinanceAccountRow[] | null;
+  finance_currencies?: string[] | null;
+  finance_access?: boolean;
+};
+const CHART_COLORS = ["#00B14F", "#2E2E2E", "#7ED3B2", "#F59E0B", "#8B5CF6", "#3B82F6"];
+const monthLabel = (month: string) => {
+  const [y, m] = month.split("-").map(Number);
+  return y && m ? new Date(Date.UTC(y, m - 1, 1)).toLocaleDateString("en-GB",
+    { month: "short", year: "2-digit", timeZone: "UTC" }) : month;
+};
+const compactMoney = (major: number, currency: string) =>
+  new Intl.NumberFormat(currency === "HUF" ? "hu-HU" : "en-IE", {
+    style: "currency", currency, notation: "compact", maximumFractionDigits: 1,
+  }).format(major);
+
+export function FinanceAnalyticsSection({ data, primaryCurrency }: {
+  data: FinanceAnalyticsData; primaryCurrency: string }) {
+  const series = data.finance_series;
+  const [currencyChoice, setCurrencyChoice] = useState("");
+  const [months, setMonths] = useState<6 | 12 | 24>(12);
+  const currencies = useMemo(() => {
+    const found = new Set<string>(data.finance_currencies || []);
+    (series || []).forEach(r => found.add(r.currency));
+    (data.finance_by_business || []).forEach(r => found.add(r.currency));
+    return [...found];
+  }, [data, series]);
+  /* Finance figures are redacted without finance.view: no series, no graphs. */
+  if (!series || data.finance_access === false) return null;
+  const currency = currencies.includes(currencyChoice) ? currencyChoice
+    : currencies.includes(primaryCurrency) ? primaryCurrency
+    : currencies[0] || primaryCurrency;
+
+  const inCurrency = [...series].filter(r => r.currency === currency)
+    .sort((a, b) => a.month.localeCompare(b.month));
+  const latest = inCurrency[inCurrency.length - 1]?.month;
+  const cutoff = latest ? (() => {
+    const [y, m] = latest.split("-").map(Number);
+    const d = new Date(Date.UTC(y, m - months, 1));
+    return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}`;
+  })() : "";
+  const chartData = inCurrency.filter(r => r.month >= cutoff).map(r => ({
+    month: monthLabel(r.month),
+    Income: r.income_minor / 100,
+    Expenses: Math.abs(r.expenses_minor) / 100,
+    Net: r.net_minor / 100,
+  }));
+  const totals = inCurrency.filter(r => r.month >= cutoff).reduce(
+    (acc, r) => ({ income: acc.income + r.income_minor,
+      expenses: acc.expenses + Math.abs(r.expenses_minor),
+      net: acc.net + r.net_minor }), { income: 0, expenses: 0, net: 0 });
+
+  const categoryRows = (kind: "income" | "expense") =>
+    (data.finance_by_category?.[kind] || [])
+      .filter(r => r.currency === currency && r.amount_minor !== 0)
+      .map(r => ({ name: r.category || "Uncategorized",
+        value: Math.abs(r.amount_minor) / 100, minor: Math.abs(r.amount_minor) }))
+      .sort((a, b) => b.value - a.value);
+  const expenseCats = categoryRows("expense");
+  const expenseDonut = expenseCats.length > 7
+    ? [...expenseCats.slice(0, 7),
+       { name: "Other", minor: expenseCats.slice(7).reduce((n, r) => n + r.minor, 0),
+         value: expenseCats.slice(7).reduce((n, r) => n + r.value, 0) }]
+    : expenseCats;
+  const incomeCats = categoryRows("income").slice(0, 8);
+  const byBusiness = (data.finance_by_business || [])
+    .filter(r => r.currency === currency);
+  const byAccount = (data.finance_by_account || [])
+    .filter(r => r.currency === currency && r.account);
+  const tooltipMoney = (value: number | string, name: string) =>
+    [signedMoney(Math.round(Number(value) * 100), currency), name] as [string, string];
+
+  return <section className="space-y-4" aria-label="Finance graphs">
+    <div className="flex flex-wrap items-end gap-3">
+      <div className="flex-1 min-w-[220px]">
+        <h2 className="text-lg font-semibold">Income vs expenses</h2>
+        <p className="text-xs text-[#777]">
+          From the finance ledger. The timeline selector filters this monthly
+          chart; the period picker at the top still controls the KPI cards.
+          Amounts are shown per currency — never converted.</p>
+      </div>
+      <label className="text-sm">Currency{" "}
+        <select aria-label="Finance graph currency" className="input !w-28 !h-9"
+          value={currency} onChange={e => setCurrencyChoice(e.target.value)}>
+          {(currencies.length ? currencies : [currency]).map(c =>
+            <option key={c} value={c}>{c}</option>)}
+        </select></label>
+      <div className="flex bg-white border border-[#E5E7EB] rounded-full p-1"
+        role="group" aria-label="Finance timeline">
+        {([6, 12, 24] as const).map(n =>
+          <button key={n} onClick={() => setMonths(n)}
+            className={`px-3 py-1.5 rounded-full text-sm font-semibold ${
+              months === n ? "bg-[#00B14F] text-white" : "text-[#555]"}`}>
+            {n} mo</button>)}
+      </div>
+    </div>
+
+    <div className="card p-5">
+      <div className="flex flex-wrap gap-x-6 gap-y-1 text-sm tabular-nums mb-2">
+        <span>Income <b className="text-[#007A38]">
+          {signedMoney(totals.income, currency)}</b></span>
+        <span>Expenses <b className="text-[#B91C1C]">
+          {signedMoney(-totals.expenses, currency)}</b></span>
+        <span>Net <b className={totals.net < 0 ? "text-[#B91C1C]" : "text-[#007A38]"}>
+          {signedMoney(totals.net, currency)}</b></span>
+        <span className="text-[#777]">last {months} months ({currency})</span>
+      </div>
+      {chartData.length === 0
+        ? <p className="text-sm text-[#777] py-10 text-center">
+            No ledger entries in {currency} yet. Add or import entries in Finance → Ledger.</p>
+        : <div className="h-72"><ResponsiveContainer>
+            <ComposedChart data={chartData}>
+              <CartesianGrid stroke="#E5E7EB" vertical={false} />
+              <XAxis dataKey="month" fontSize={12} />
+              <YAxis fontSize={12} tickFormatter={(v: number) => compactMoney(v, currency)} />
+              <Tooltip formatter={tooltipMoney} />
+              <Legend />
+              <Bar dataKey="Income" fill="#00B14F" radius={[4, 4, 0, 0]} />
+              <Bar dataKey="Expenses" fill="#DC2626" radius={[4, 4, 0, 0]} />
+              <Line type="monotone" dataKey="Net" stroke="#2E2E2E" strokeWidth={2.5}
+                dot={{ r: 3 }} />
+            </ComposedChart></ResponsiveContainer></div>}
+    </div>
+
+    <div className="grid lg:grid-cols-2 gap-4">
+      <section className="card p-5" aria-label="Expenses by category">
+        <h3 className="font-semibold">Expenses by category ({currency})</h3>
+        {expenseDonut.length === 0
+          ? <p className="text-sm text-[#777] py-8 text-center">
+              No categorized expenses in {currency}.</p>
+          : <div className="flex flex-wrap items-center gap-4">
+              <div className="h-52 w-52 shrink-0"><ResponsiveContainer>
+                <PieChart>
+                  <Pie data={expenseDonut} dataKey="value" nameKey="name"
+                    innerRadius={55} outerRadius={82} paddingAngle={2}>
+                    {expenseDonut.map((row, i) =>
+                      <Cell key={row.name} fill={CHART_COLORS[i % CHART_COLORS.length]} />)}
+                  </Pie>
+                  <Tooltip formatter={tooltipMoney} />
+                </PieChart></ResponsiveContainer></div>
+              <ul className="flex-1 min-w-[180px] space-y-1.5">
+                {expenseDonut.map((row, i) =>
+                  <li key={row.name} className="flex items-center gap-2 text-sm">
+                    <span className="w-2.5 h-2.5 rounded-full shrink-0"
+                      style={{ background: CHART_COLORS[i % CHART_COLORS.length] }} />
+                    <span className="flex-1 truncate">{row.name}</span>
+                    <span className="font-semibold tabular-nums">
+                      {money(row.minor, currency)}</span></li>)}
+              </ul>
+            </div>}
+      </section>
+      <section className="card p-5" aria-label="Income by category">
+        <h3 className="font-semibold">Income by category ({currency})</h3>
+        {incomeCats.length === 0
+          ? <p className="text-sm text-[#777] py-8 text-center">
+              No categorized income in {currency}.</p>
+          : <div className="h-60 mt-2"><ResponsiveContainer>
+              <BarChart data={incomeCats} layout="vertical"
+                margin={{ left: 24, right: 16 }}>
+                <CartesianGrid stroke="#E5E7EB" horizontal={false} />
+                <XAxis type="number" fontSize={12}
+                  tickFormatter={(v: number) => compactMoney(v, currency)} />
+                <YAxis type="category" dataKey="name" fontSize={12} width={110} />
+                <Tooltip formatter={tooltipMoney} />
+                <Bar dataKey="value" name="Income" fill="#00B14F"
+                  radius={[0, 4, 4, 0]} />
+              </BarChart></ResponsiveContainer></div>}
+      </section>
+    </div>
+
+    {(byBusiness.length > 0 || byAccount.length > 0) &&
+      <div className="grid lg:grid-cols-2 gap-4">
+        {byBusiness.length > 0 && <section className="card p-5"
+          aria-label="Finance by business">
+          <h3 className="font-semibold mb-3">By business ({currency})</h3>
+          {byBusiness.length > 1 && <div className="h-48 mb-3"><ResponsiveContainer>
+            <BarChart data={byBusiness.map(r => ({
+              name: r.business_name || r.business_id,
+              Income: r.income_minor / 100,
+              Expenses: Math.abs(r.expenses_minor) / 100,
+              Net: r.net_minor / 100 }))}>
+              <CartesianGrid stroke="#E5E7EB" vertical={false} />
+              <XAxis dataKey="name" fontSize={12} />
+              <YAxis fontSize={12}
+                tickFormatter={(v: number) => compactMoney(v, currency)} />
+              <Tooltip formatter={tooltipMoney} /><Legend />
+              <Bar dataKey="Income" fill="#00B14F" radius={[4, 4, 0, 0]} />
+              <Bar dataKey="Expenses" fill="#DC2626" radius={[4, 4, 0, 0]} />
+              <Bar dataKey="Net" fill="#2E2E2E" radius={[4, 4, 0, 0]} />
+            </BarChart></ResponsiveContainer></div>}
+          <div className="overflow-x-auto"><table className="w-full text-sm">
+            <thead><tr className="text-left text-xs text-[#777]">
+              <th className="py-2 pr-3">Business</th>
+              <th className="py-2 pr-3 text-right">Income</th>
+              <th className="py-2 pr-3 text-right">Expenses</th>
+              <th className="py-2 text-right">Net</th></tr></thead>
+            <tbody>{byBusiness.map(r =>
+              <tr key={`${r.business_id}-${r.currency}`}
+                className="border-t border-[#F0F2F1]">
+                <td className="py-2 pr-3 font-medium">{r.business_name || r.business_id}</td>
+                <td className="py-2 pr-3 text-right tabular-nums text-[#007A38]">
+                  {signedMoney(r.income_minor, currency)}</td>
+                <td className="py-2 pr-3 text-right tabular-nums text-[#B91C1C]">
+                  {signedMoney(-Math.abs(r.expenses_minor), currency)}</td>
+                <td className={`py-2 text-right tabular-nums font-semibold ${
+                  r.net_minor < 0 ? "text-[#B91C1C]" : "text-[#007A38]"}`}>
+                  {signedMoney(r.net_minor, currency)}</td>
+              </tr>)}</tbody>
+          </table></div>
+        </section>}
+        {byAccount.length > 0 && <section className="card p-5"
+          aria-label="Finance by account">
+          <h3 className="font-semibold mb-3">By account / source ({currency})</h3>
+          <div className="overflow-x-auto"><table className="w-full text-sm">
+            <thead><tr className="text-left text-xs text-[#777]">
+              <th className="py-2 pr-3">Account</th>
+              <th className="py-2 pr-3 text-right">Income</th>
+              <th className="py-2 pr-3 text-right">Expenses</th>
+              <th className="py-2 text-right">Net</th></tr></thead>
+            <tbody>{byAccount.map(r =>
+              <tr key={`${r.account}-${r.currency}`}
+                className="border-t border-[#F0F2F1]">
+                <td className="py-2 pr-3 font-medium">{r.account}</td>
+                <td className="py-2 pr-3 text-right tabular-nums text-[#007A38]">
+                  {signedMoney(r.income_minor, currency)}</td>
+                <td className="py-2 pr-3 text-right tabular-nums text-[#B91C1C]">
+                  {signedMoney(-Math.abs(r.expenses_minor), currency)}</td>
+                <td className={`py-2 text-right tabular-nums font-semibold ${
+                  r.net_minor < 0 ? "text-[#B91C1C]" : "text-[#007A38]"}`}>
+                  {signedMoney(r.net_minor, currency)}</td>
+              </tr>)}</tbody>
+          </table></div>
+        </section>}
+      </div>}
+  </section>;
+}
+
 /* ---------------- Dashboard ---------------- */
 export default function Dashboard() {
   const { me, businessId } = useAuth();
@@ -354,6 +603,8 @@ export default function Dashboard() {
             </ul>
           </section>
         </div>
+
+        <FinanceAnalyticsSection data={d} primaryCurrency={cur} />
 
         <FunnelSection period={period} from={from} to={to} compact />
         <div className="grid lg:grid-cols-2 gap-4">
