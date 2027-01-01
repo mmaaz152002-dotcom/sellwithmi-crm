@@ -9,15 +9,12 @@ import { api } from "../lib/api";
 import { useAuth } from "../lib/auth";
 import { money, signedMoney } from "../lib/money";
 import { AiBriefingCard, AiRejectionCard } from "../components/Ai";
+import { FunnelSection, funnelPeriodQs, type FunnelPeriod } from "../components/PipelineFunnel";
 
-type Period = "7d" | "30d" | "90d" | "365d" | "custom";
+type Period = FunnelPeriod;
 const BIZ_COLORS = ["#00B14F", "#2E2E2E", "#3B82F6", "#F59E0B", "#8B5CF6", "#EC4899"];
 
-function periodQs(period: Period, from: string, to: string) {
-  if (period === "custom" && from && to)
-    return `date_from=${encodeURIComponent(from)}&date_to=${encodeURIComponent(to)}`;
-  return `period=${period === "custom" ? "30d" : period}`;
-}
+const periodQs = funnelPeriodQs;
 
 function PeriodPicker({ period, setPeriod, from, setFrom, to, setTo }: {
   period: Period; setPeriod: (p: Period) => void;
@@ -61,90 +58,6 @@ function State({ loading, error, empty, children }: {
 
 const dateText = (v?: string) => v
   ? new Date(v).toLocaleDateString("en-GB", { day: "numeric", month: "short" }) : "—";
-
-/* ---------------- Funnel ---------------- */
-export function FunnelSection({ period, from, to, compact = false }: {
-  period: Period; from: string; to: string; compact?: boolean;
-}) {
-  const { me, businessId, setBusinessId } = useAuth();
-  const nav = useNavigate();
-  const [biz, setBiz] = useState("");
-  const [pipelineId, setPipelineId] = useState("");
-  const funnelBiz = businessId !== "all" ? businessId
-    : (biz || me?.memberships[0]?.business_id || "");
-  const pipelines = useQuery({
-    queryKey: ["pipelines", funnelBiz], enabled: !!funnelBiz,
-    queryFn: () => api.get<any[]>(`/api/v1/businesses/${funnelBiz}/pipelines`) });
-  const activePipeline = pipelineId || pipelines.data?.find(p => p.is_default)?.id
-    || pipelines.data?.[0]?.id || "";
-  const qs = periodQs(period, from, to);
-  const funnel = useQuery({
-    queryKey: ["analytics", "funnel", funnelBiz, activePipeline, qs],
-    enabled: !!funnelBiz && !!activePipeline,
-    queryFn: () => api.get<any>(
-      `/api/v1/businesses/${funnelBiz}/analytics/funnel?pipeline_id=${activePipeline}&${qs}`) });
-  const stages: any[] = funnel.data?.stages || [];
-  const maxEntered = Math.max(1, ...stages.map(s => s.entered_in_period));
-  return <section className="card p-5" aria-label="Pipeline funnel">
-    <div className="flex flex-wrap items-center gap-2 mb-1">
-      <h2 className="font-semibold flex-1">Pipeline funnel</h2>
-      {businessId === "all" && <select aria-label="Funnel business" className="input !w-44"
-        value={funnelBiz} onChange={e => { setBiz(e.target.value); setPipelineId(""); }}>
-        {me?.memberships.map(m =>
-          <option key={m.business_id} value={m.business_id}>{m.business_name}</option>)}
-      </select>}
-      <select aria-label="Funnel pipeline" className="input !w-48" value={activePipeline}
-        onChange={e => setPipelineId(e.target.value)}>
-        {pipelines.data?.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
-      </select>
-      {!compact && <button className="btn-ghost text-sm" disabled={!activePipeline}
-        onClick={() => api.download(
-          `/api/v1/businesses/${funnelBiz}/analytics/funnel?pipeline_id=${activePipeline}&${qs}&format=csv`,
-          "funnel.csv")}>Export CSV</button>}
-    </div>
-    <p className="text-xs text-[#777] mb-4">
-      Entered in period · conversion to next stage · lost from stage · avg days · MRR in stage.
-      Click a stage to open it on the board.</p>
-    <State loading={pipelines.isLoading || funnel.isLoading}
-      error={pipelines.error || funnel.error}
-      empty={!pipelines.isLoading && !pipelines.data?.length
-        ? "No pipeline for this business yet." : undefined}>
-      <div className="space-y-2">
-        {stages.map(s => <button key={s.stage_id}
-          onClick={() => {
-            setBusinessId(funnelBiz);
-            nav(`/pipeline?pipeline_id=${activePipeline}&stage_id=${s.stage_id}`);
-          }}
-          className="w-full text-left group" aria-label={`Open ${s.stage_name} deals`}>
-          <div className="flex flex-wrap items-baseline gap-x-3 text-sm">
-            <span className="font-semibold w-32 shrink-0 flex items-center gap-1.5">
-              <span className="w-2.5 h-2.5 rounded-full shrink-0"
-                style={{ background: s.color }} />{s.stage_name}</span>
-            <span className="tabular-nums"><b>{s.entered_in_period}</b> entered</span>
-            <span className="text-[#555] tabular-nums">{s.current_count} current</span>
-            <span className="text-[#555] tabular-nums">
-              {s.conversion_to_next_percent === null ? "—"
-                : `${s.conversion_to_next_percent}% → next`}</span>
-            {s.exited_lost > 0 && <span className="text-[#B91C1C] font-semibold tabular-nums">
-              {s.exited_lost} lost</span>}
-            <span className="text-[#777] tabular-nums">
-              avg {s.avg_days_in_stage === null ? "—" : `${s.avg_days_in_stage}d`}</span>
-            <span className="ml-auto font-semibold tabular-nums">
-              {money(s.mrr_minor, s.primary_currency)} MRR</span>
-          </div>
-          <div className="h-3.5 rounded-full bg-[#F0F2F1] mt-1 overflow-hidden">
-            <div className="h-full rounded-full transition-all group-hover:opacity-80"
-              style={{ width: `${Math.max(2, s.entered_in_period / maxEntered * 100)}%`,
-                       background: s.color }} />
-          </div>
-        </button>)}
-        {stages.length > 0 && stages.every(s => s.entered_in_period === 0) &&
-          <p className="text-sm text-[#777] text-center py-3">
-            No deals entered this pipeline in the selected period.</p>}
-      </div>
-    </State>
-  </section>;
-}
 
 /* ---------------- Lost reasons ---------------- */
 export function LostReasonsSection({ period, from, to, compact = false }: {
@@ -516,6 +429,7 @@ export default function Dashboard() {
     .filter((r: any) => r.currency === cur && r.amount_minor > 0)
     .map((r: any) => ({ name: r.business_name, value: r.amount_minor / 100 }));
   const delta = d?.collected_delta_percent;
+  const isAll = businessId === "all";
   return <div className="space-y-4">
     <div className="flex flex-wrap items-end gap-3">
       <div className="flex-1 min-w-[220px]">
@@ -527,6 +441,12 @@ export default function Dashboard() {
       <PeriodPicker period={period} setPeriod={setPeriod} from={from} setFrom={setFrom}
         to={to} setTo={setTo} />
     </div>
+    {/* Specific business: the pipeline funnel is the hero. Collected
+        revenue by business only makes sense across businesses, so that
+        chart/share stay All-Businesses-only; finance KPIs and the
+        cashflow graphs remain below the funnel. */}
+    {!isAll && <FunnelSection key="hero-funnel" variant="hero"
+      period={period} from={from} to={to} />}
     <State loading={q.isLoading} error={q.error}>
       {d && <>
         <div className="grid grid-cols-2 xl:grid-cols-4 gap-4">
@@ -560,7 +480,7 @@ export default function Dashboard() {
               {a.title}</li>)}
           </ul></section>}
 
-        <div className="grid lg:grid-cols-3 gap-4">
+        {isAll && <div className="grid lg:grid-cols-3 gap-4">
           <section className="card p-5 lg:col-span-2">
             <h2 className="font-semibold">Collected revenue by business</h2>
             <p className="text-xs text-[#777]">Last 12 months from real payments ({cur}),
@@ -602,11 +522,12 @@ export default function Dashboard() {
                   </span></li>)}
             </ul>
           </section>
-        </div>
+        </div>}
 
         <FinanceAnalyticsSection data={d} primaryCurrency={cur} />
 
-        <FunnelSection period={period} from={from} to={to} compact />
+        {isAll && <FunnelSection key="standard-funnel" period={period}
+          from={from} to={to} compact />}
         <div className="grid lg:grid-cols-2 gap-4">
           <LostReasonsSection period={period} from={from} to={to} compact />
           <ForecastSection />

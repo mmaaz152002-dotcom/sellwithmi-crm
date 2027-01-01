@@ -122,9 +122,10 @@ Define once as CSS variables + Tailwind theme. Never hard-code hex in components
   each stage shows deal/contact count, conversion % to next, lost exits,
   avg days, MRR; clicking a stage opens that stage's deals. Lost-reason panel
   with AI summary (numbers from API, AI text clearly labeled). Implemented
-  Phase 6: period picker (7/30/90/365d/custom), funnel bars are buttons that
+  Phase 6: period picker (7/30/90/365d/custom), funnel bands are buttons that
   open the board filtered to that stage (?pipeline_id=&stage_id=), Reports
-  page reuses funnel/lost/forecast sections with CSV export.
+  page reuses funnel/lost/forecast sections with CSV export. Per-business
+  funnel hero: see "Per-business dashboard funnel" below.
 - Contacts/companies: name, company, email/phone, owner, tags, lifecycle,
   lead score first; profile tabs Overview / Finance / Deals / Projects /
   Timeline / Notes. Finance tab: LTV, MRR, outstanding, subscriptions,
@@ -395,3 +396,30 @@ state until hidden; never persisted in frontend storage.
   show-warnings + capture-warnings toggles, retention settings,
   search/filters, pagination 10/50/100, detail drawer with stack/
   context/copy, delete one/filtered/all with confirmation.
+
+## Per-business dashboard funnel (2027-01-01)
+
+- Specific-business dashboard: pipeline funnel is the hero directly under
+  the header/period picker (`components/PipelineFunnel.tsx`, variant
+  `hero`). Collected-revenue-by-business chart + revenue-share donut are
+  All-Businesses-only; finance KPI cards and FinanceAnalytics cashflow
+  graphs stay below the funnel. All Businesses keeps revenue hero + the
+  standard funnel lower down; Reports reuses the standard funnel + CSV.
+- True funnel: centered SVG trapezoid bands tapering to the next stage,
+  filled with the editable pipeline stage color (hex-validated, label
+  contrast computed), width proportional to the selected count with a
+  minimum band width for readability. Zero-count bands are greyed/dashed
+  with 0; won gets a check, lost a hatched fill + X (never color alone).
+  Each band shows stage name + prominent count; the metrics line under it
+  shows the other count (entered/current), conversion % to next stage,
+  lost, avg days, MRR and one-time value. Full numbers are in the band
+  button's aria-label; clicking opens `/pipeline?pipeline_id=&stage_id=`.
+- Pipeline selector: that business's pipelines, default/first preselected,
+  last choice remembered per business in localStorage
+  (`crm-funnel-pipeline:<business_id>`; a deleted pipeline falls back to
+  default/first). All-Businesses funnel also has a business selector.
+- Toggle Current snapshot (hero default) vs Entered in period (standard
+  default); the dashboard period picker drives entered/conversion/lost
+  in both modes. Empty states: no pipeline (create prompt), no stages,
+  zero leads (greyed bands + Add leads), entered-zero hint to switch to
+  snapshot, single-stage note. No chart library for the funnel (CSS/SVG).

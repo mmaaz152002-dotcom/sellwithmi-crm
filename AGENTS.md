@@ -120,6 +120,27 @@ Contact/Company → Deal (sales Kanban, product line items with prices)
 
 ## Current status
 
+- Per-business dashboard funnel (2027-01-01): specific-business dashboard
+  now leads with a true pipeline funnel hero (components/PipelineFunnel.tsx,
+  CSS/SVG tapered stage bands in editable stage colors, width proportional
+  to leads with a readable minimum, greyed dashed zero bands, won check /
+  lost hatched + X, stage + prominent count, entered/current, conversion
+  to next, lost, avg days, MRR + one-time; band click opens board filtered
+  pipeline+stage). Pipeline selector lists that business's pipelines,
+  defaults to default/first, remembers last choice per business in
+  localStorage (`crm-funnel-pipeline:<business_id>`, stale id falls back).
+  Current snapshot (hero default) vs Entered in period toggle; period
+  picker drives entered/conversion/lost. Empty states: no pipeline
+  (create prompt), no stages, zero leads (Add leads -> board new-deal),
+  entered-zero switch hint, single-stage note. All Businesses keeps
+  collected-revenue KPIs/charts hero with the funnel lower (entered
+  default, business + pipeline selectors); specific business drops the
+  collected-by-business chart + revenue-share donut, keeps finance KPI
+  cards + FinanceAnalytics cashflow graphs below the funnel. Reports
+  reuses the standard funnel + CSV. No backend change (funnel API already
+  had current/entered/conversion/lost/avg/MRR/one-time/is_won/is_lost/
+  color), so backend suite not rerun; frontend build passed, strict TS,
+  no new `any`.
 - Admin Logs backend (2027-01-01): diagnostic system logs separate from
   AuditLog (migration 0016: system_logs level error|warning|critical,
   source api|worker|email|imap|automation|ai|system, message/exception/
