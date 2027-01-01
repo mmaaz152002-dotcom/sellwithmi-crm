@@ -25,10 +25,23 @@ type FunnelStage = {
   one_time_minor: number;
   primary_currency: string;
 };
+type LostSummary = {
+  stage_ids: string[];
+  stage_name: string | null;
+  current_count: number;
+  lost_in_period: number;
+  won_entered_in_period: number;
+  lost_rate_percent: number | null;
+  primary_currency: string;
+  mrr_minor: number;
+  one_time_minor: number;
+  top_reasons: { reason_name: string; count: number; percent: number }[];
+};
 type FunnelData = {
   business_name?: string;
   pipeline_name?: string;
   stages: FunnelStage[];
+  lost_summary?: LostSummary;
   totals?: {
     current_deals: number;
     entered_in_period: number;
@@ -201,7 +214,21 @@ export function FunnelSection({ period, from, to, compact = false, variant = "st
     enabled: !!funnelBiz && !!activePipeline,
     queryFn: () => api.get<FunnelData>(
       `/api/v1/businesses/${funnelBiz}/analytics/funnel?pipeline_id=${activePipeline}&${qs}`) });
-  const stages = funnel.data?.stages || [];
+  const allStages = funnel.data?.stages || [];
+  /* Lost is never a funnel segment: the funnel ends at Won (anything
+     after the first won stage is not part of the funnel either). Lost
+     gets its own counter below. */
+  const wonIndex = allStages.findIndex(s => s.is_won);
+  const stages = allStages
+    .slice(0, wonIndex >= 0 ? wonIndex + 1 : undefined)
+    .filter(s => !s.is_lost);
+  const lostStages = allStages.filter(s => s.is_lost);
+  const lost = funnel.data?.lost_summary;
+  const lostCurrent = lost?.current_count
+    ?? lostStages.reduce((n, s) => n + s.current_count, 0);
+  const lostInPeriod = lost?.lost_in_period
+    ?? funnel.data?.totals?.exited_lost_in_period ?? 0;
+  const showLostCounter = lostStages.length > 0 || lostInPeriod > 0;
   const businessName = funnel.data?.business_name
     || me?.memberships.find(m => m.business_id === funnelBiz)?.business_name || "";
   const countOf = (s: FunnelStage) =>
@@ -217,6 +244,60 @@ export function FunnelSection({ period, from, to, compact = false, variant = "st
   const loading = pipelines.isLoading || (!!activePipeline && funnel.isLoading);
   const error = pipelines.error || funnel.error;
   const noPipeline = !pipelines.isLoading && !!pipelines.data && pipelines.data.length === 0;
+
+  const lostCounter = showLostCounter && funnel.data ? (() => {
+    const currency = lost?.primary_currency || lostStages[0]?.primary_currency || "EUR";
+    const mrr = lost?.mrr_minor
+      ?? lostStages.reduce((n, s) => n + s.mrr_minor, 0);
+    const oneTime = lost?.one_time_minor
+      ?? lostStages.reduce((n, s) => n + s.one_time_minor, 0);
+    const rate = lost?.lost_rate_percent;
+    const reasons = lost?.top_reasons || [];
+    const targetStage = lost?.stage_ids[0] || lostStages[0]?.stage_id;
+    const label = `Lost: ${lostCurrent} current, ${lostInPeriod} lost in period` +
+      `${rate !== null && rate !== undefined ? `, ${rate}% lost rate` : ""}` +
+      `${mrr > 0 ? `, ${money(mrr, currency)} MRR lost` : ""}` +
+      `${oneTime > 0 ? `, ${money(oneTime, currency)} one-time lost` : ""}` +
+      `${reasons.length ? `. Top reasons: ${reasons.map(r =>
+        `${r.reason_name} ${r.count}`).join(", ")}` : ""}` +
+      `${targetStage ? ". Open Lost on the pipeline board." : ""}`;
+    const inner = <>
+      <span className="flex shrink-0 rounded-full bg-[#FEE2E2] p-2 text-[#B91C1C]"
+        aria-hidden="true"><X size={16} strokeWidth={3} /></span>
+      <span className="min-w-0 flex-1 text-left">
+        <span className="flex flex-wrap items-baseline gap-x-2">
+          <span className="text-sm font-bold text-[#2E2E2E]">
+            {lost?.stage_name || lostStages[0]?.stage_name || "Lost"}</span>
+          <span className="text-xl font-extrabold tabular-nums text-[#B91C1C]">
+            {lostCurrent}</span>
+          <span className="text-xs font-semibold uppercase tracking-wide text-[#777]">
+            current</span>
+        </span>
+        <span className="mt-0.5 block text-[13px] tabular-nums text-[#555]">
+          {lostInPeriod} lost in period
+          {rate !== null && rate !== undefined &&
+            <> · <span className="font-semibold text-[#B91C1C]">{rate}% lost rate</span></>}
+          {mrr > 0 && <> · {money(mrr, currency)} MRR lost</>}
+          {oneTime > 0 && <> · {money(oneTime, currency)} one-time lost</>}
+        </span>
+        {reasons.length > 0 &&
+          <span className="mt-1 block truncate text-xs text-[#777]"
+            title={reasons.map(r => `${r.reason_name}: ${r.count} (${r.percent}%)`).join(" · ")}>
+            Top reasons: {reasons.map(r =>
+              `${r.reason_name} ${r.count} (${r.percent}%)`).join(" · ")}
+          </span>}
+      </span>
+    </>;
+    const cls = `mx-auto mt-4 flex w-full items-center gap-3 rounded-2xl
+      border border-[#FECACA] bg-[#FEF2F2] px-4 py-3 ${hero ? "max-w-[980px]" : "max-w-[900px]"}`;
+    return targetStage
+      ? <button type="button" className={`${cls} transition-colors
+          hover:bg-[#FEE2E2] focus-visible:outline-none
+          focus-visible:ring-2 focus-visible:ring-[#A84A5A]`}
+          aria-label={label} title={label}
+          onClick={() => openStage(targetStage)}>{inner}</button>
+      : <div className={cls} role="status" aria-label={label}>{inner}</div>;
+  })() : null;
 
   const stat = (label: string, value: string, tone = "text-[#2E2E2E]") =>
     <div key={label} className="min-w-0">
@@ -288,11 +369,6 @@ export function FunnelSection({ period, from, to, compact = false, variant = "st
           bg-[#F0F2F1] px-2.5 py-1 tabular-nums text-[#555]">
           <span className="h-1.5 w-1.5 rounded-full bg-[#0E8577]" aria-hidden="true" />
           {funnel.data.totals.entered_in_period} entered first stage in period</span>
-        {funnel.data.totals.exited_lost_in_period > 0 &&
-          <span className="inline-flex items-center gap-1.5 rounded-full
-            bg-[#FEE2E2] px-2.5 py-1 tabular-nums text-[#B91C1C]">
-            <span className="h-1.5 w-1.5 rounded-full bg-[#A84A5A]" aria-hidden="true" />
-            {funnel.data.totals.exited_lost_in_period} lost in period</span>}
       </div>}
     </div>
 
@@ -320,7 +396,7 @@ export function FunnelSection({ period, from, to, compact = false, variant = "st
             onClick={() => { setBusinessId(funnelBiz); nav("/pipeline"); }}>
             Create a pipeline</button>
         </div>
-      : stages.length === 0
+      : allStages.length === 0
       ? <div className="py-8 text-center">
           <p className="text-sm text-[#555]">This pipeline has no stages yet.</p>
           <button className="btn-primary mt-3 text-sm"
@@ -346,6 +422,8 @@ export function FunnelSection({ period, from, to, compact = false, variant = "st
                   onClick={() => setMode("current")}>
                   See the current snapshot</button></p>
             : null}
+          {stages.length === 0 && <p className="mb-3 text-center text-sm text-[#555]">
+            This pipeline has no funnel stages (only Lost) — add stages on the board.</p>}
           {stages.length === 1 && <p className="mb-3 text-center text-xs text-[#777]">
             Single-stage pipeline — add stages on the board to see conversion between them.</p>}
 
@@ -358,14 +436,13 @@ export function FunnelSection({ period, from, to, compact = false, variant = "st
               const base = stageColor(s, i);
               const fill = count === 0 ? zeroColor(base) : base;
               const gradientId = `funnel-grad-${uid}-${i}`;
-              const hatchId = `funnel-hatch-${uid}-${i}`;
               const conversion = s.conversion_to_next_percent === null
                 ? null : `${s.conversion_to_next_percent}%`;
               const otherCount = mode === "current"
                 ? s.entered_in_period : s.current_count;
               const mrr = money(s.mrr_minor, s.primary_currency);
               const aria = `${s.stage_name}${s.is_won ? ", won stage" : ""}` +
-                `${s.is_lost ? ", lost stage" : ""}: ${count} ` +
+                `: ${count} ` +
                 `${mode === "current" ? "current leads" : "entered in period"}, ` +
                 `${s.current_count} current, ${s.entered_in_period} entered in period` +
                 `${conversion && next
@@ -404,27 +481,19 @@ export function FunnelSection({ period, from, to, compact = false, variant = "st
                         <stop offset="55%" stopColor={fill} />
                         <stop offset="100%" stopColor={mix(fill, [0, 0, 0], 0.16)} />
                       </linearGradient>
-                      {s.is_lost && <pattern id={hatchId} width="7" height="7"
-                        patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
-                        <rect width="2.2" height="7" fill="#FFFFFF" opacity="0.16" />
-                      </pattern>}
                     </defs>
                     <polygon points={points} fill={`url(#${gradientId})`}
                       opacity={count === 0 ? 0.78 : 1}
                       className="funnel-separator" strokeWidth={2.5}
                       vectorEffect="non-scaling-stroke" />
-                    {s.is_lost && <polygon points={points}
-                      fill={`url(#${hatchId})`} aria-hidden="true" />}
                   </svg>
                   <span className="relative z-10 mx-auto flex h-full items-center
                       justify-center gap-2.5 px-2 text-white"
                     style={{ width: `${(top + bottom) / 2}%` }}>
-                    {(s.is_won || s.is_lost) &&
+                    {s.is_won &&
                       <span className="flex shrink-0 rounded-full bg-white/25 p-1"
                         aria-hidden="true">
-                        {s.is_won
-                          ? <Check size={13} strokeWidth={3} />
-                          : <X size={13} strokeWidth={3} />}</span>}
+                        <Check size={13} strokeWidth={3} /></span>}
                     <span className="min-w-0 truncate text-sm font-bold
                       drop-shadow-sm sm:text-base">{s.stage_name}</span>
                     <span className={`shrink-0 font-extrabold tabular-nums
@@ -516,6 +585,7 @@ export function FunnelSection({ period, from, to, compact = false, variant = "st
               })}
             </ul>
           </div>
+          {lostCounter}
         </>}
   </section>;
 }

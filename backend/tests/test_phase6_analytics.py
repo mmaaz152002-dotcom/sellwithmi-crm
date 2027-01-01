@@ -142,7 +142,20 @@ def test_funnel_cohort_conversion_lost_and_avg_days():
     assert stages["Won"]["current_count"] == 1
     assert stages["Won"]["conversion_to_next_percent"] is None
     assert stages["Lost"]["current_count"] == 1  # B (E exited without moving)
+    assert stages["Lost"]["conversion_to_next_percent"] is None
     assert r.json()["totals"]["exited_lost_in_period"] == 2
+    # Lost is a separate counter, not a funnel segment: current lost,
+    # period exits, closed-outcome rate (2 lost / (1 won + 2 lost)),
+    # current lost value (B: 5000 MRR + 9900 one-time), top reasons.
+    lost = r.json()["lost_summary"]
+    assert lost["stage_name"] == "Lost" and lost["current_count"] == 1
+    assert lost["lost_in_period"] == 2 and lost["won_entered_in_period"] == 1
+    assert lost["lost_rate_percent"] == 66.7
+    assert lost["mrr_minor"] == 5000 and lost["one_time_minor"] == 9900
+    assert {x["reason_name"]: x["count"] for x in lost["top_reasons"]} == {
+        "Price": 1, "Timing": 1}
+    # Funnel totals exclude the lost stage (2 New + 1 Trial + 1 Won).
+    assert r.json()["totals"]["current_deals"] == 4
     # date range filtering: a past window sees no entries
     past = client.get(f"/api/v1/businesses/{kh()}/analytics/funnel"
                       f"?pipeline_id={setup()['pipe']['id']}"

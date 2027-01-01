@@ -8,8 +8,12 @@ Funnel cohort logic (documented):
 - entered_in_period: distinct deals with a stage-history row INTO the stage
   inside the period (initial creation writes such a row).
 - conversion_to_next_percent: of that cohort, the share that has a history
-  row into the NEXT stage (in stage order) at any time after entering.
+  row into the NEXT funnel stage (in stage order, skipping lost stages;
+  the funnel ends at Won) at any time after entering.
   Skipping a stage therefore does not count as converting through it.
+- lost_summary: lost stages are not funnel segments; current lost deals,
+  exits in period, closed-outcome lost rate (lost / (won entered + lost)),
+  lost value and top exit reasons are reported separately.
 - exited_lost: deal_exits rows whose exit_stage is this stage in period.
 - avg_days_in_stage: mean of completed stays (history duration_seconds when
   leaving the stage) and current stays (now - stage_entered_at for deals
@@ -554,11 +558,14 @@ def funnel_data(db, business_id, pipeline_id, start, end):
         if h.from_stage_id and h.duration_seconds is not None:
             completed_by_stage[h.from_stage_id].append(h.duration_seconds / 86400)
     exits_by_stage: dict[str, list] = defaultdict(list)
+    period_exits = []
     for e in (db.query(DealExit.deal_id, DealExit.exit_stage_id,
-                       DealExit.exit_type, DealExit.created_at)
+                       DealExit.exit_type, DealExit.created_at,
+                       DealExit.category, DealExit.reason_name)
               .filter_by(business_id=business_id).all()):
         if e.deal_id in deal_ids and in_range(e.created_at, start, end):
             exits_by_stage[e.exit_stage_id].append(e)
+            period_exits.append(e)
     deals_by_stage: dict[str, list] = defaultdict(list)
     for d in deals:
         if d.deleted_at is None:
@@ -569,7 +576,9 @@ def funnel_data(db, business_id, pipeline_id, start, end):
     for idx, stage in enumerate(stages):
         current = deals_by_stage.get(stage.id, [])
         entered_ids = entered_period.get(stage.id, set())
-        next_stage = stages[idx + 1] if idx + 1 < len(stages) else None
+        # Funnel ends at Won: lost stages are never a conversion target.
+        next_stage = next((s for s in stages[idx + 1:] if not s.is_lost), None) \
+            if not stage.is_won else None
         converted = None
         conversion = None
         if next_stage and not stage.is_won and not stage.is_lost:
@@ -583,7 +592,7 @@ def funnel_data(db, business_id, pipeline_id, start, end):
         all_days = completed_days + current_days
         values: dict[str, dict] = defaultdict(lambda: {"mrr_minor": 0, "one_time_minor": 0})
         for deal in current:
-            if deal.status in {"open", "won"}:
+            if deal.status in {"open", "won"} or (stage.is_lost and deal.status == "lost"):
                 totals = line_totals(items_by_deal.get(deal.id, []))
                 values[deal.currency]["mrr_minor"] += totals["mrr_minor"]
                 values[deal.currency]["one_time_minor"] += (
@@ -611,20 +620,57 @@ def funnel_data(db, business_id, pipeline_id, start, end):
             "mrr_minor": values[primary]["mrr_minor"] if primary in values else 0,
             "one_time_minor": values[primary]["one_time_minor"] if primary in values else 0,
         })
+    lost_rows = [r for r in rows if r["is_lost"]]
+    lost_in_period = sum(r["exited_lost"] for r in rows)
+    won_entered = sum(r["entered_in_period"] for r in rows if r["is_won"])
+    closed = won_entered + lost_in_period
+    lost_values: dict[str, dict] = defaultdict(
+        lambda: {"mrr_minor": 0, "one_time_minor": 0})
+    for r in lost_rows:
+        for currency, vals in r["values_by_currency"].items():
+            lost_values[currency]["mrr_minor"] += vals["mrr_minor"]
+            lost_values[currency]["one_time_minor"] += vals["one_time_minor"]
+    lost_primary = primary_currency(set(lost_values))
+    reason_counts: dict[str, int] = defaultdict(int)
+    for e in period_exits:
+        reason_counts[e.reason_name or e.category or "Unspecified"] += 1
+    lost_summary = {
+        "stage_ids": [r["stage_id"] for r in lost_rows],
+        "stage_name": lost_rows[0]["stage_name"] if lost_rows else None,
+        "current_count": sum(r["current_count"] for r in lost_rows),
+        "lost_in_period": lost_in_period,
+        "won_entered_in_period": won_entered,
+        "lost_rate_percent": round(lost_in_period * 100 / closed, 1) if closed else None,
+        "values_by_currency": dict(lost_values),
+        "primary_currency": lost_primary,
+        "mrr_minor": lost_values[lost_primary]["mrr_minor"]
+            if lost_primary in lost_values else 0,
+        "one_time_minor": lost_values[lost_primary]["one_time_minor"]
+            if lost_primary in lost_values else 0,
+        "top_reasons": [{"reason_name": name, "count": count,
+                         "percent": round(count * 100 / lost_in_period, 1)
+                             if lost_in_period else 0}
+                        for name, count in sorted(
+                            reason_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:3]],
+    }
+    funnel_rows = [r for r in rows if not r["is_lost"]]
     return {
         "business_id": business_id, "business_name": business_name(db, business_id),
         "pipeline_id": pipeline.id, "pipeline_name": pipeline.name,
         "period": {"start": iso(start), "end": iso(end)},
         "stages": rows,
+        "lost_summary": lost_summary,
         "totals": {
-            "current_deals": sum(r["current_count"] for r in rows),
-            "entered_in_period": rows[0]["entered_in_period"] if rows else 0,
-            "exited_lost_in_period": sum(r["exited_lost"] for r in rows),
+            "current_deals": sum(r["current_count"] for r in funnel_rows),
+            "entered_in_period": funnel_rows[0]["entered_in_period"] if funnel_rows else 0,
+            "exited_lost_in_period": lost_in_period,
             "open_mrr_minor": sum(r["mrr_minor"] for r in rows if not r["is_won"] and not r["is_lost"]),
         },
         "method": "entered = distinct deals with history into stage in period; "
-                  "conversion = cohort share later entering the next stage; "
-                  "avg days = completed stays + current stays.",
+                  "conversion = cohort share later entering the next funnel "
+                  "stage (lost excluded, funnel ends at Won); avg days = "
+                  "completed stays + current stays; lost rate = lost exits / "
+                  "(won entered + lost exits) in period.",
     }
 
 

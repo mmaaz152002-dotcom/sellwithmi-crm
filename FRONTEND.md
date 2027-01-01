@@ -545,8 +545,13 @@ state until hidden; never persisted in frontend storage.
   Colours: vibrant position palette teal -> green -> lime -> amber ->
   orange -> violet (then blue/pink/cyan/indigo); a custom non-grey stage
   colour is respected (darkened when white text would be unreadable),
-  seeded grey falls back to the palette, Won is Sellwithmi green, Lost
-  muted rose with hatch + X (never color alone), won gets a check.
+  seeded grey falls back to the palette, Won is Sellwithmi green with a
+  check and is always the final segment — lost stages are never funnel
+  segments (funnel truncates at first Won). Lost gets a separate counter
+  card below the funnel (muted rose, X icon, never color alone): current
+  lost, lost in period, closed-outcome lost rate, lost MRR/one-time
+  value, top exit reasons; clicking opens the board filtered to Lost.
+  Per-stage exited_lost stays in segment metrics.
   Zero-count segments keep their colour desaturated at reduced opacity
   — never grey/dashed. Subtle vertical gradient, white bold stage name
   + big count inside the segment, hover lift + brightness, rich tooltip,

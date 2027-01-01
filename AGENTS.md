@@ -120,6 +120,14 @@ Contact/Company → Deal (sales Kanban, product line items with prices)
 
 ## Current status
 
+- Funnel ends at Won (2027-01-01): lost stages are not funnel segments
+  (funnel truncates at first Won); separate Lost counter below the funnel
+  shows current lost, lost in period, closed-outcome lost rate
+  (lost/(won entered+lost)), lost MRR/one-time value, top exit reasons,
+  click opens board filtered to Lost. Backend funnel conversion targets
+  next non-lost stage and returns `lost_summary`; per-stage exited_lost
+  kept. Verify: specific-business dashboard funnel last segment = Won,
+  Lost counter underneath.
 - Fresh-start / no auto-seed (2027-01-01): deployment NEVER seeds or
   deletes data — entrypoint = wait DB + migrations only, RUN_SEED removed
   from entrypoint/compose/.env.example, app.seed + sample generation +

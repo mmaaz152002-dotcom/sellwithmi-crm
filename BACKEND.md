@@ -148,7 +148,11 @@ Follow OWASP Top 10 + API Security Top 10 + ASVS; defense in depth; fail securel
 - Analytics (Phase 6): every dashboard/funnel/lost/forecast number derives
   from payments, immutable stage history, and deal exits — never invented.
   Funnel conversion is cohort-based (entered stage in period -> later entered
-  immediate next stage). Finance figures in analytics require finance.view
+  next funnel stage; lost stages are excluded as targets and the funnel
+  ends at Won). Funnel response carries `lost_summary` (current lost,
+  exits in period, lost rate = lost/(won entered+lost), lost value by
+  currency, top exit reasons); funnel totals exclude lost stages.
+  Finance figures in analytics require finance.view
   (redact, don't leak via aggregates); all-businesses aggregates include only
   businesses the user is authorized for. Metrics for unbuilt modules return
   null + status, not zeros presented as real.
