@@ -120,6 +120,27 @@ Contact/Company → Deal (sales Kanban, product line items with prices)
 
 ## Current status
 
+- Pipeline funnel visual polish (frontend, 2027-01-01): PipelineFunnel
+  rebuilt as one continuous connected funnel — shared boundary widths
+  (each segment's top = previous segment's bottom, no gaps/detached
+  rectangles), count-proportional (sqrt) widths blended with an ideal
+  taper and clamped per-segment drop so 10 -> 0 still tapers smoothly,
+  white seams (card colour in dark), subtle vertical gradient, hover
+  lift + brightness, rich tooltip. Vibrant palette by position
+  (teal -> green -> lime -> amber -> orange -> violet -> blue/pink/
+  cyan/indigo); custom non-grey stage colours respected (darkened if
+  white text would be unreadable), seeded grey falls back to palette,
+  Won = Sellwithmi green, Lost = muted rose + hatch + X. Zero stages
+  keep their colour desaturated at reduced opacity (no grey dashed
+  bands). White bold stage name + big count inside the segment;
+  conversion chip with down arrow on the seam between segments;
+  entered/current, conversion, lost, avg days, MRR (+ one-time) in an
+  aligned right-hand metrics column on desktop, compact list under the
+  funnel on mobile. Header icon, toggle track and totals chips
+  polished; dark-mode text/seam overrides added in index.css. Data,
+  API, stage click, snapshot/entered toggle and CSV export unchanged;
+  frontend only. Verified: frontend build passed (strict TS, no new
+  any; pre-existing chunk-size warning only). Not pushed.
 - Email settings UX redesign (frontend, 2027-01-01): Settings -> Email
   rebuilt around goals instead of Connection/Identity/Assignments.
   Overview: System email / Campaign senders / Personal inboxes purpose
@@ -143,7 +164,7 @@ Contact/Company → Deal (sales Kanban, product line items with prices)
   pytest smoke of the exact wizard payloads (SES campaign selected-
   users+default, system with empty assignments, Google inbox, SES API
   keys, PATCH blank-secret retry) 8 passed incl. foundation, then
-  removed. Not pushed.
+  removed. Pushed (040164d0).
 
 - Inbox add-to-pipeline backend (2027-01-01): migration 0017
   deals.description (Text nullable; DealIn/DealPatch/serialize_deal +

@@ -446,15 +446,27 @@ state until hidden; never persisted in frontend storage.
   All-Businesses-only; finance KPI cards and FinanceAnalytics cashflow
   graphs stay below the funnel. All Businesses keeps revenue hero + the
   standard funnel lower down; Reports reuses the standard funnel + CSV.
-- True funnel: centered SVG trapezoid bands tapering to the next stage,
-  filled with the editable pipeline stage color (hex-validated, label
-  contrast computed), width proportional to the selected count with a
-  minimum band width for readability. Zero-count bands are greyed/dashed
-  with 0; won gets a check, lost a hatched fill + X (never color alone).
-  Each band shows stage name + prominent count; the metrics line under it
-  shows the other count (entered/current), conversion % to next stage,
-  lost, avg days, MRR and one-time value. Full numbers are in the band
-  button's aria-label; clicking opens `/pipeline?pipeline_id=&stage_id=`.
+- True funnel: one continuous connected shape — centered SVG trapezoid
+  segments with shared boundary widths (each segment's top width equals
+  the previous segment's bottom width, white seams, no gaps or detached
+  rectangles). Boundary widths blend count-proportional width
+  (square-root scaled, readable minimum so zero/small stages stay
+  visible but narrower) with an ideal taper profile, with the
+  per-segment drop clamped so a cliff (10 -> 0) still tapers smoothly.
+  Colours: vibrant position palette teal -> green -> lime -> amber ->
+  orange -> violet (then blue/pink/cyan/indigo); a custom non-grey stage
+  colour is respected (darkened when white text would be unreadable),
+  seeded grey falls back to the palette, Won is Sellwithmi green, Lost
+  muted rose with hatch + X (never color alone), won gets a check.
+  Zero-count segments keep their colour desaturated at reduced opacity
+  — never grey/dashed. Subtle vertical gradient, white bold stage name
+  + big count inside the segment, hover lift + brightness, rich tooltip,
+  visible focus glow. A conversion chip with a down arrow sits on the
+  seam between segments; entered/current, conversion, lost, avg days,
+  MRR and one-time value sit in an aligned right-hand metrics column on
+  desktop and a compact list under the funnel on mobile. Full numbers
+  are in the segment button's aria-label; clicking opens
+  `/pipeline?pipeline_id=&stage_id=`.
 - Pipeline selector: that business's pipelines, default/first preselected,
   last choice remembered per business in localStorage
   (`crm-funnel-pipeline:<business_id>`; a deleted pipeline falls back to
@@ -462,7 +474,7 @@ state until hidden; never persisted in frontend storage.
 - Toggle Current snapshot (hero default) vs Entered in period (standard
   default); the dashboard period picker drives entered/conversion/lost
   in both modes. Empty states: no pipeline (create prompt), no stages,
-  zero leads (greyed bands + Add leads), entered-zero hint to switch to
+  zero leads (desaturated coloured bands + Add leads), entered-zero hint to switch to
   snapshot, single-stage note. No chart library for the funnel (CSS/SVG).
 
 ## Inbox add-to-pipeline + deal description (2027-01-01)
