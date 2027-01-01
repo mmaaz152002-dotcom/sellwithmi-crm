@@ -324,6 +324,7 @@ class Deal(Base):
     company_id: Mapped[str | None] = mapped_column(ForeignKey("companies.id", ondelete="SET NULL"), index=True, nullable=True)
     owner_user_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
     title: Mapped[str] = mapped_column(String(300))
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
     status: Mapped[str] = mapped_column(String(20), default="open", index=True)  # open|won|lost|disqualified|archived
     currency: Mapped[str] = mapped_column(String(3), default="EUR")
     probability: Mapped[int] = mapped_column(Integer, default=10)

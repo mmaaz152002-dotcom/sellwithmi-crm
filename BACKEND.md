@@ -772,3 +772,68 @@ Management permission api_keys.manage (owner/admin only).
   throttled (5 min) on log writes and in the worker loop. SQLite runs
   WAL + busy_timeout=2000 so sessionless log writes don't block on
   request read transactions.
+
+## Inbox add-to-pipeline + deal description (2027-01-01, migration 0017)
+
+- `deals.description` Text nullable. `DealIn`/`DealPatch` (max 10000,
+  blank stored NULL on create), `serialize_deal` (also
+  `expected_close_at` alias of `expected_close_date`; line items carry
+  both `interval` and `recurring_interval`), deal list/board `search`,
+  global search and public-API deal list search/create all include it.
+- `GET /businesses/{id}/inbox/conversations/{id}/deal-options`
+  (inbox.view/edit + deals.view/edit, mailbox access rechecked, else
+  404): `{pipelines:[serialize_pipeline with stages], products:
+  [serialize_product, active only], owners/members:[{id,user_id,name,
+  email,role}], companies:[{id,name,domain,industry,website}],
+  contact:{id,contact_business_id,name,email,company_id,company_name}
+  (participant fallback with null ids), defaults:{pipeline_id,
+  stage_id, owner_user_id, company_id, contact_business_id, title,
+  description, probability, currency, source}}`. All options are always
+  returned; defaults auto-select default/first active pipeline, its
+  first stage, current user as owner, the contact's company or the
+  only company, title `"<contact> — <subject without Re:/Fwd:>"`.
+- `POST .../conversations/{id}/create-deal` (inbox.view/edit +
+  deals.edit, isolation + mailbox recheck): every field optional —
+  `{title, description, contact_business_id, company_id, pipeline_id,
+  stage_id, owner_user_id, currency, probability,
+  expected_close_at|expected_close_date, next_action,
+  next_action_date|next_action_at, source='inbox', line_items:
+  [{product_id,name,quantity,unit_price_minor,currency,
+  interval|recurring_interval ('none'=one_time),discount_percent,
+  setup_fee_minor,trial_days}], force=false}`. Defaults mirror
+  deal-options. Contact: explicit (validated in-business) >
+  conversation contact > participant-email match in this business >
+  find-or-create person + contact record from the participant (only
+  with contacts.edit; otherwise deal has no contact). Company defaults
+  to the contact's. Deal currency: explicit > first line-item currency
+  > first product currency > business currency; mismatched line-item
+  currency is 422 (existing product-currency check also applies).
+  Duplicate guard: an OPEN deal for the same contact in the chosen
+  pipeline returns `409 {"detail": {"message": ..., "existing_deals":
+  [{id,title,pipeline_id,stage_id,stage_name}]}}` (JSONResponse, since
+  the global handler stringifies dict details) and creates nothing —
+  not even the participant contact; `force=true` creates anyway.
+  Success reuses `create_deal` (stage history, line-item snapshots,
+  automation event), then links `conversation.deal_id` (and
+  `contact_business_id` when it was empty), writes an
+  `inbox_deal_created` timeline event + `inbox.deal_created` audit,
+  returns 201 with the deal dict plus `conversation_id`.
+- `POST .../conversations/{id}/ai-summary` (ai.use + inbox.view/edit,
+  isolation + mailbox recheck) `{mode:'full'|'selected',
+  message_ids:[]}`: inbound/outbound messages only (internal notes
+  excluded); selected ids are deduped, must be non-empty and all
+  belong to this conversation (else 422). Implemented in
+  `ai_service.conversation_summary` over the existing OpenRouter
+  `call_ai` (task `summary`, fake-transport injectable): messages are
+  `<untrusted_data>`-delimited with the prompt-injection system guard,
+  structured JSON `{summary,who,need,requirements[],budget,timeline,
+  objections[],next_step}` with null/empty instead of invented facts,
+  transcript clipped to a ~24k-char (~6k-token) budget (4k per message)
+  with `truncated=true` when clipped/omitted. Response `{summary,
+  structured, who, need, requirements, budget, timeline, objections,
+  next_step, configured, fallback_excerpt, message_count, truncated,
+  mode, conversation_id}`. No key or AI disabled for the business ->
+  200 `{configured:false, summary:null, structured:null,
+  fallback_excerpt:<chosen messages excerpt>, ...}` — never fake AI
+  text; budget/rate/provider failures keep the usual 402/429/502.
+  Audited as `inbox.ai_summary` (mode/counts only, no content).

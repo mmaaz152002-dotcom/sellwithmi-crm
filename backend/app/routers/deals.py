@@ -131,6 +131,7 @@ class LineItemIn(BaseModel):
 
 class DealIn(BaseModel):
     title: str = Field(min_length=1, max_length=300)
+    description: str | None = Field(default=None, max_length=10000)
     pipeline_id: str
     stage_id: str | None = None
     contact_business_id: str | None = None
@@ -148,6 +149,7 @@ class DealIn(BaseModel):
 
 class DealPatch(BaseModel):
     title: str | None = Field(default=None, min_length=1, max_length=300)
+    description: str | None = Field(default=None, max_length=10000)
     contact_business_id: str | None = None
     company_id: str | None = None
     owner_user_id: str | None = None
@@ -286,6 +288,7 @@ def serialize_line(it: DealLineItem) -> dict:
     return {"id": it.id, "product_id": it.product_id, "name": it.name,
             "quantity": it.quantity, "unit_price_minor": it.unit_price_minor,
             "currency": it.currency, "interval": it.interval,
+            "recurring_interval": it.interval,
             "discount_percent": it.discount_percent, "setup_fee_minor": it.setup_fee_minor,
             "trial_days": it.trial_days, "sort_order": it.sort_order}
 
@@ -311,9 +314,11 @@ def serialize_deal(db, d: Deal, detail: bool = False) -> dict:
         "company_role": cb.company_role if cb else None,
         "lead_score": cb.lead_score if cb else None,
         "owner_user_id": d.owner_user_id, "owner_name": owner.name if owner else None,
-        "title": d.title, "status": d.status, "currency": d.currency,
+        "title": d.title, "description": d.description,
+        "status": d.status, "currency": d.currency,
         "probability": d.probability,
         "expected_close_date": aware(d.expected_close_date).isoformat() if d.expected_close_date else None,
+        "expected_close_at": aware(d.expected_close_date).isoformat() if d.expected_close_date else None,
         "source": d.source, "next_action": d.next_action,
         "next_action_date": aware(d.next_action_date).isoformat() if d.next_action_date else None,
         "stage_entered_at": entered.isoformat(), "days_in_stage": days,
@@ -724,7 +729,8 @@ def deal_query(db, business_id, pipeline_id=None, status=None, owner_user_id=Non
     if search:
         like = f"%{search}%"
         q = q.outerjoin(Company, Company.id == Deal.company_id).filter(
-            or_(Deal.title.ilike(like), Company.name.ilike(like)))
+            or_(Deal.title.ilike(like), Deal.description.ilike(like),
+                Company.name.ilike(like)))
     return q.distinct()
 
 
@@ -782,6 +788,7 @@ def create_deal(business_id: str, payload: DealIn,
     d = Deal(business_id=business_id, pipeline_id=p.id, stage_id=stage.id,
              contact_business_id=payload.contact_business_id, company_id=payload.company_id,
              owner_user_id=payload.owner_user_id or user.id, title=payload.title,
+             description=(payload.description.strip() or None) if payload.description else None,
              currency=payload.currency,
              probability=payload.probability if payload.probability is not None else stage.probability,
              expected_close_date=aware(payload.expected_close_date), source=payload.source,

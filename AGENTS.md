@@ -120,6 +120,43 @@ Contact/Company → Deal (sales Kanban, product line items with prices)
 
 ## Current status
 
+- Inbox add-to-pipeline backend (2027-01-01): migration 0017
+  deals.description (Text nullable; DealIn/DealPatch/serialize_deal +
+  deal list/board search, global search and public-API deal search/
+  create include it; expected_close_at + line-item recurring_interval
+  returned as aliases of expected_close_date/interval). New inbox
+  endpoints: GET .../inbox/conversations/{id}/deal-options
+  {pipelines+stages, products, owners/members, companies, contact,
+  defaults{pipeline_id,stage_id,owner_user_id,company_id,
+  contact_business_id,title,description,probability,currency,source}}
+  (all options always returned; defaults = default/first pipeline, its
+  first stage, current user, contact's or the only company, title from
+  contact + cleaned subject); POST .../create-deal (all fields optional:
+  title, description, contact_business_id, company_id, pipeline_id,
+  stage_id, owner_user_id, currency, probability,
+  expected_close_at|expected_close_date, next_action,
+  next_action_date|next_action_at, source='inbox',
+  line_items[{product_id,name,quantity,unit_price_minor,currency,
+  interval|recurring_interval,discount_percent,setup_fee_minor,
+  trial_days}], force) -> 201 deal dict + conversation_id, links
+  conversation.deal_id, inbox_deal_created timeline + audit; contact
+  defaults to conversation/participant match and is find-or-created
+  from the participant when contacts.edit; open deal for same
+  contact+pipeline -> 409 {detail:{message,existing_deals[{id,title,
+  pipeline_id,stage_id,stage_name}]}} unless force. Permissions:
+  inbox.view/edit + deals.edit (options deals.view/edit), business
+  isolation + mailbox access rechecked (404). POST .../ai-summary
+  {mode:full|selected, message_ids} (ai.use + inbox.view/edit) ->
+  {summary, structured{summary,who,need,requirements,budget,timeline,
+  objections,next_step}, who/need/... top-level, configured,
+  fallback_excerpt, message_count, truncated, mode, conversation_id};
+  OpenRouter via ai_service.conversation_summary (untrusted-delimited,
+  no invented facts, ~24k-char transcript budget, selected ids must
+  belong to the conversation); not configured/disabled -> 200
+  configured=false, summary=null, fallback excerpt of the chosen
+  messages. Tests: backend 150 passed (143 + 7
+  test_inbox_add_to_pipeline), migration 0017 up/down/up on SQLite.
+  Frontend modal is a separate task.
 - Per-business dashboard funnel (2027-01-01): specific-business dashboard
   now leads with a true pipeline funnel hero (components/PipelineFunnel.tsx,
   CSS/SVG tapered stage bands in editable stage colors, width proportional

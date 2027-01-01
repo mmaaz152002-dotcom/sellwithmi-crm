@@ -198,6 +198,7 @@ class ListAttachIn(BaseModel):
 
 class DealApiIn(BaseModel):
     title: str = Field(min_length=1, max_length=300)
+    description: str | None = Field(default=None, max_length=10000)
     pipeline_id: str | None = None
     pipeline_name: str | None = Field(default=None, max_length=200)
     stage_id: str | None = None
@@ -1087,7 +1088,8 @@ def public_list_deals(request: Request, limit: int = Query(default=50, ge=1, le=
     if stage_id:
         q = q.filter(Deal.stage_id == stage_id)
     if search:
-        q = q.filter(Deal.title.ilike(f"%{search}%"))
+        q = q.filter(or_(Deal.title.ilike(f"%{search}%"),
+                             Deal.description.ilike(f"%{search}%")))
     q = _apply_cursor(q, Deal, cursor)
     rows = q.order_by(Deal.updated_at.asc(), Deal.id.asc()).limit(limit + 1).all()
     db.commit()
@@ -1148,6 +1150,7 @@ def public_create_deal(body: DealApiIn, request: Request, db: Session = Depends(
                 contact_business_id=cb.id if cb else None,
                 company_id=body.company_id or (cb.company_id if cb else None),
                 owner_user_id=body.owner_user_id, title=body.title,
+                description=(body.description.strip() or None) if body.description else None,
                 currency=body.currency,
                 probability=body.probability if body.probability is not None else stage.probability,
                 expected_close_date=aware(body.expected_close_date),

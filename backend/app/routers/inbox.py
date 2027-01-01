@@ -5,14 +5,16 @@ accounts), one-click actions, notifications, inbound webhook. All
 business-scoped and permission-checked; inbound HTML sanitized in
 inbox_service; mailbox passwords Fernet-encrypted, never returned.
 """
-import base64, hashlib, hmac, json
+import base64, hashlib, hmac, json, re
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, EmailStr, Field
-from sqlalchemy import or_
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
+from .. import ai_service
 from ..audit import audit
 from ..config import get_settings
 from ..db import get_db
@@ -21,11 +23,11 @@ from ..email_service import (encrypt_secret, is_suppressed, now, render_email,
                              send_smtp, suppress)
 from ..inbox_service import (CLASSIFICATIONS, normalize_subject, parse_raw_email,
                              process_inbound, send_outbound_message, sync_mailbox)
-from ..models import (Business, Company, ContactBusiness, ContactList,
+from ..models import (Business, Company, Contact, ContactBusiness, ContactList,
                       ContactListMember, ContactTag, Conversation, Deal,
                       DealActivity, EmailJob, EmailSequence, ExitReason,
                       InboxMessage, Mailbox, Membership, Note, Notification,
-                      Pipeline, PipelineStage, SendingAccount,
+                      Pipeline, PipelineStage, Product, SendingAccount,
                       SequenceEnrollment, Tag, TimelineEvent, User)
 from ..permissions import has_permission
 from ..email_connections_service import (can_access_conversation,
@@ -33,8 +35,10 @@ from ..email_connections_service import (can_access_conversation,
                                          ensure_identity_for_mailbox,
                                          inbox_account_error, route_inbound_by_to)
 from ..email_service import default_identity_account, validate_email_host
-from .deals import (DealIn, ExitIn, MoveIn, apply_exit, create_deal,
-                    get_pipeline, move_deal, serialize_deal)
+from .contacts import check_company, check_owner, get_cb
+from .deals import (DealIn, ExitIn, LineItemIn, MoveIn, apply_exit,
+                    create_deal, get_pipeline, get_stage, move_deal,
+                    serialize_deal, serialize_pipeline, serialize_product)
 
 router = APIRouter(tags=["inbox"])
 B = "/api/v1/businesses/{business_id}/inbox"
@@ -904,6 +908,404 @@ def conversation_action(business_id: str, conversation_id: str, body: ActionIn,
         return {"ok": True, "deal": result,
                 "conversation": conversation_dict(db, c, detail=True, membership=m)}
     raise HTTPException(422, f"Unknown action: {action}")
+
+
+
+# ---------------- add to pipeline (deal from conversation) ----------------
+class InboxLineItemIn(BaseModel):
+    """Existing deal line-item shape, plus currency/recurring_interval
+    aliases the inbox modal sends (interval is the stored field)."""
+    product_id: str | None = None
+    name: str | None = Field(default=None, max_length=240)
+    quantity: int = Field(default=1, ge=1, le=100000)
+    unit_price_minor: int | None = Field(default=None, ge=0, le=10**12)
+    currency: str | None = Field(default=None, min_length=3, max_length=3,
+                                 pattern=r"^[A-Z]{3}$")
+    interval: str | None = None
+    recurring_interval: str | None = None
+    discount_percent: int = Field(default=0, ge=0, le=100)
+    setup_fee_minor: int | None = Field(default=None, ge=0, le=10**12)
+    trial_days: int | None = Field(default=None, ge=0, le=365)
+
+
+class InboxCreateDealIn(BaseModel):
+    title: str | None = Field(default=None, max_length=300)
+    description: str | None = Field(default=None, max_length=10000)
+    contact_business_id: str | None = None
+    company_id: str | None = None
+    pipeline_id: str | None = None
+    stage_id: str | None = None
+    owner_user_id: str | None = None
+    currency: str | None = Field(default=None, min_length=3, max_length=3,
+                                 pattern=r"^[A-Z]{3}$")
+    probability: int | None = Field(default=None, ge=0, le=100)
+    expected_close_at: datetime | None = None
+    expected_close_date: datetime | None = None  # existing deal field name
+    next_action: str | None = Field(default=None, max_length=300)
+    next_action_date: datetime | None = None
+    next_action_at: datetime | None = None
+    source: str | None = Field(default="inbox", max_length=120)
+    line_items: list[InboxLineItemIn] = Field(default_factory=list,
+                                              max_length=100)
+    force: bool = False
+
+
+class AiSummaryIn(BaseModel):
+    mode: str = Field(default="full", pattern=r"^(full|selected)$")
+    message_ids: list[str] = Field(default_factory=list, max_length=200)
+
+
+def _membership_with(db, user, business_id, *permissions):
+    """Membership first (non-member = 404, no existence leak), then any-of
+    permission check (403)."""
+    m = get_membership(db, user, business_id)
+    if not any(has_permission(m.role, p) for p in permissions):
+        raise HTTPException(403, f"Missing permission: {permissions[0]}")
+    return m
+
+
+def _accessible_conversation(db, user, business_id, conversation_id):
+    return _require_conversation_access(
+        db, user, get_conversation(db, business_id, conversation_id))
+
+
+def _active_pipelines(db, business_id):
+    return (db.query(Pipeline).filter_by(business_id=business_id,
+                                         status="active")
+            .filter(Pipeline.deleted_at.is_(None))
+            .order_by(Pipeline.sort_order, Pipeline.created_at).all())
+
+
+def _default_pipeline(db, business_id):
+    pipelines = _active_pipelines(db, business_id)
+    return next((p for p in pipelines if p.is_default),
+                pipelines[0] if pipelines else None)
+
+
+def _clean_subject(subject):
+    text = (subject or "").strip()
+    while True:
+        stripped = re.sub(r"^(re|fwd?|aw|wg)\s*:\s*", "", text,
+                          flags=re.IGNORECASE)
+        if stripped == text:
+            return text
+        text = stripped.strip()
+
+
+def _default_deal_title(db, conv, cb):
+    contact = cb.contact if cb else None
+    name = ((f"{contact.first_name} {contact.last_name}".strip()
+             or contact.email) if contact
+            else (conv.participant_name or conv.participant_email))
+    subject = _clean_subject(conv.subject)
+    if name and subject:
+        return f"{name} — {subject}"[:300]
+    return (subject or name or "Inbox lead")[:300]
+
+
+def _existing_contact_cb(db, business_id, conv, explicit_id):
+    """Resolve an existing contact without creating anything: explicit id
+    (validated in-business), the conversation's contact, or a contact in
+    this business matching the participant email."""
+    if explicit_id:
+        return get_cb(db, business_id, explicit_id)
+    if conv.contact_business_id:
+        cb = db.query(ContactBusiness).filter_by(
+            id=conv.contact_business_id, business_id=business_id).filter(
+            ContactBusiness.deleted_at.is_(None)).first()
+        if cb:
+            return cb
+    if conv.participant_email:
+        person = db.query(Contact).filter(
+            func.lower(Contact.email) == conv.participant_email.strip().lower()
+        ).first()
+        if person:
+            return db.query(ContactBusiness).filter_by(
+                business_id=business_id, contact_id=person.id).filter(
+                ContactBusiness.deleted_at.is_(None)).first()
+    return None
+
+
+def _create_participant_contact(db, business_id, conv, company_id):
+    """Participant-only conversation: find-or-create the person (stored
+    once globally) + this business's contact record, like inbox sync
+    with create_contacts on. Caller checked contacts.edit."""
+    email = (conv.participant_email or "").strip().lower()
+    if not email or "@" not in email:
+        return None
+    person = db.query(Contact).filter(
+        func.lower(Contact.email) == email).first()
+    if not person:
+        parts = (conv.participant_name or "").strip().split(" ", 1)
+        person = Contact(first_name=parts[0][:120] if parts else "",
+                         last_name=parts[1][:120] if len(parts) > 1 else "",
+                         email=email)
+        db.add(person); db.flush()
+    cb = db.query(ContactBusiness).filter_by(
+        business_id=business_id, contact_id=person.id).first()
+    if cb:  # soft-deleted record: revive rather than duplicate (unique pair)
+        cb.deleted_at = None
+        if company_id and not cb.company_id:
+            cb.company_id = company_id
+    else:
+        cb = ContactBusiness(business_id=business_id, contact_id=person.id,
+                             company_id=company_id, source="inbox",
+                             lifecycle_stage="lead")
+        db.add(cb)
+    db.flush()
+    return cb
+
+
+def _contact_option(db, conv, cb):
+    if cb:
+        contact = cb.contact
+        company = db.get(Company, cb.company_id) if cb.company_id else None
+        return {"id": cb.id, "contact_business_id": cb.id,
+                "name": (f"{contact.first_name} {contact.last_name}".strip()
+                         or contact.email) if contact else None,
+                "email": contact.email if contact else None,
+                "company_id": cb.company_id,
+                "company_name": company.name if company else None}
+    return {"id": None, "contact_business_id": None,
+            "name": conv.participant_name, "email": conv.participant_email,
+            "company_id": None, "company_name": None}
+
+
+@router.get(B + "/conversations/{conversation_id}/deal-options")
+def conversation_deal_options(business_id: str, conversation_id: str,
+                              user: User = Depends(current_user),
+                              db: Session = Depends(get_db)):
+    """Everything the Add-to-pipeline modal needs in one call. All options
+    are always returned; defaults auto-select the default/first pipeline,
+    its first stage, the current user as owner, the contact's company
+    (or the only company), and a title from subject/contact."""
+    m = _membership_with(db, user, business_id, "inbox.view", "inbox.edit")
+    if not (has_permission(m.role, "deals.view")
+            or has_permission(m.role, "deals.edit")):
+        raise HTTPException(403, "Missing permission: deals.view")
+    conv = _accessible_conversation(db, user, business_id, conversation_id)
+    pipelines = _active_pipelines(db, business_id)
+    default_pipeline = next((p for p in pipelines if p.is_default),
+                            pipelines[0] if pipelines else None)
+    default_stage = (default_pipeline.stages[0]
+                     if default_pipeline and default_pipeline.stages
+                     else None)
+    products = (db.query(Product).filter_by(business_id=business_id,
+                                            is_active=True)
+                .filter(Product.deleted_at.is_(None))
+                .order_by(Product.sort_order, Product.name).all())
+    members = db.query(Membership).filter_by(business_id=business_id).all()
+    owners = []
+    for member in members:
+        member_user = db.get(User, member.user_id)
+        if member_user:
+            owners.append({"id": member_user.id,
+                           "user_id": member_user.id,
+                           "name": member_user.name,
+                           "email": member_user.email,
+                           "role": member.role})
+    owners.sort(key=lambda o: o["name"].lower())
+    companies = (db.query(Company).filter_by(business_id=business_id)
+                 .filter(Company.deleted_at.is_(None))
+                 .order_by(Company.name).limit(500).all())
+    cb = _existing_contact_cb(db, business_id, conv, None)
+    contact = _contact_option(db, conv, cb)
+    business = db.get(Business, business_id)
+    default_company_id = contact["company_id"] or (
+        companies[0].id if len(companies) == 1 else None)
+    return {
+        "pipelines": [serialize_pipeline(db, p) for p in pipelines],
+        "products": [serialize_product(p) for p in products],
+        "owners": owners,
+        "members": owners,
+        "companies": [{"id": c.id, "name": c.name, "domain": c.domain,
+                       "industry": c.industry, "website": c.website}
+                      for c in companies],
+        "contact": contact,
+        "defaults": {
+            "pipeline_id": default_pipeline.id if default_pipeline else None,
+            "stage_id": default_stage.id if default_stage else None,
+            "owner_user_id": user.id,
+            "company_id": default_company_id,
+            "contact_business_id": contact["contact_business_id"],
+            "title": _default_deal_title(db, conv, cb),
+            "description": None,
+            "probability": default_stage.probability if default_stage else None,
+            "currency": business.currency if business else "EUR",
+            "source": "inbox",
+        },
+    }
+
+
+@router.post(B + "/conversations/{conversation_id}/create-deal",
+             status_code=201)
+def conversation_create_deal(business_id: str, conversation_id: str,
+                             body: InboxCreateDealIn = InboxCreateDealIn(),
+                             user: User = Depends(current_user),
+                             db: Session = Depends(get_db)):
+    """Create a deal from a conversation and link it. Omitted fields fall
+    back to the deal-options defaults. An existing OPEN deal for the same
+    contact in the same pipeline is a 409 unless force=true."""
+    m = _membership_with(db, user, business_id, "inbox.view", "inbox.edit")
+    if not has_permission(m.role, "deals.edit"):
+        raise HTTPException(403, "Missing permission: deals.edit")
+    conv = _accessible_conversation(db, user, business_id, conversation_id)
+
+    pipeline = (get_pipeline(db, business_id, body.pipeline_id)
+                if body.pipeline_id
+                else _default_pipeline(db, business_id))
+    if not pipeline:
+        raise HTTPException(422, "No pipeline in this business")
+    if pipeline.status != "active":
+        raise HTTPException(422, "Pipeline is archived")
+    if not pipeline.stages:
+        raise HTTPException(422, "Pipeline has no stages")
+    stage = (get_stage(db, business_id, pipeline.id, body.stage_id)
+             if body.stage_id else pipeline.stages[0])
+    check_company(db, business_id, body.company_id)
+    check_owner(db, business_id, body.owner_user_id)
+
+    cb = _existing_contact_cb(db, business_id, conv,
+                              body.contact_business_id)
+    if cb and not body.force:
+        existing = (db.query(Deal).filter_by(
+            business_id=business_id, pipeline_id=pipeline.id,
+            contact_business_id=cb.id, status="open")
+            .filter(Deal.deleted_at.is_(None))
+            .order_by(Deal.updated_at.desc()).all())
+        if existing:
+            return JSONResponse(status_code=409, content={"detail": {
+                "message": "An open deal for this contact already exists "
+                           "in this pipeline",
+                "existing_deals": [{
+                    "id": d.id, "title": d.title,
+                    "pipeline_id": d.pipeline_id, "stage_id": d.stage_id,
+                    "stage_name": (db.get(PipelineStage, d.stage_id).name
+                                   if db.get(PipelineStage, d.stage_id)
+                                   else None),
+                } for d in existing]}})
+
+    company_id = body.company_id or (cb.company_id if cb else None)
+    if not cb and has_permission(m.role, "contacts.edit"):
+        cb = _create_participant_contact(db, business_id, conv, company_id)
+        if cb and not company_id:
+            company_id = cb.company_id
+
+    # Deal currency: explicit, else first line item, else its product,
+    # else the business currency. Line items must match it (money rules).
+    currency = body.currency
+    if not currency and body.line_items:
+        currency = next((li.currency for li in body.line_items
+                         if li.currency), None)
+    if not currency and body.line_items:
+        for li in body.line_items:
+            if li.product_id:
+                product = db.query(Product).filter_by(
+                    id=li.product_id, business_id=business_id).filter(
+                    Product.deleted_at.is_(None)).first()
+                if product:
+                    currency = product.currency
+                    break
+    if not currency:
+        business = db.get(Business, business_id)
+        currency = business.currency if business else "EUR"
+    line_items = []
+    for li in body.line_items:
+        if li.currency and li.currency != currency:
+            raise HTTPException(
+                422, f"Line item currency {li.currency} does not match "
+                     f"deal currency {currency}")
+        interval = li.interval or li.recurring_interval
+        if interval == "none":
+            interval = "one_time"
+        line_items.append(LineItemIn(
+            product_id=li.product_id, name=li.name, quantity=li.quantity,
+            unit_price_minor=li.unit_price_minor, interval=interval,
+            discount_percent=li.discount_percent,
+            setup_fee_minor=li.setup_fee_minor, trial_days=li.trial_days))
+
+    title = (body.title or "").strip() or _default_deal_title(db, conv, cb)
+    result = create_deal(business_id, DealIn(
+        title=title[:300],
+        description=(body.description.strip() or None)
+        if body.description else None,
+        pipeline_id=pipeline.id, stage_id=stage.id,
+        contact_business_id=cb.id if cb else None,
+        company_id=company_id,
+        owner_user_id=body.owner_user_id or user.id,
+        currency=currency, probability=body.probability,
+        expected_close_date=body.expected_close_at
+        or body.expected_close_date,
+        source=(body.source or "inbox").strip() or "inbox",
+        next_action=body.next_action,
+        next_action_date=body.next_action_date or body.next_action_at,
+        line_items=line_items), m, user, db)
+    # create_deal committed; link the conversation + timeline in one go.
+    conv = get_conversation(db, business_id, conversation_id)
+    conv.deal_id = result["id"]
+    if cb and not conv.contact_business_id:
+        conv.contact_business_id = cb.id
+    db.add(TimelineEvent(
+        business_id=business_id,
+        contact_business_id=cb.id if cb else None,
+        company_id=company_id, actor_user_id=user.id,
+        event_type="inbox_deal_created",
+        title=f"Deal created from inbox: {result['title']}"[:300],
+        details=json.dumps({"conversation_id": conv.id,
+                            "deal_id": result["id"],
+                            "pipeline_id": pipeline.id,
+                            "stage_id": stage.id})))
+    audit(db, business_id=business_id, actor_id=user.id,
+          action="inbox.deal_created", entity_type="deal",
+          entity_id=result["id"],
+          details={"conversation_id": conv.id, "pipeline_id": pipeline.id,
+                   "stage_id": stage.id, "forced": body.force})
+    db.commit()
+    return {**result, "conversation_id": conv.id}
+
+
+@router.post(B + "/conversations/{conversation_id}/ai-summary")
+def conversation_ai_summary(business_id: str, conversation_id: str,
+                            body: AiSummaryIn = AiSummaryIn(),
+                            user: User = Depends(current_user),
+                            db: Session = Depends(get_db)):
+    """AI summary of the full thread or selected messages, for prefilling
+    the deal description. Not configured is a 200 with configured=false
+    and a fallback excerpt (never fake AI text)."""
+    m = _membership_with(db, user, business_id, "inbox.view", "inbox.edit")
+    if not has_permission(m.role, "ai.use"):
+        raise HTTPException(403, "Missing permission: ai.use")
+    conv = _accessible_conversation(db, user, business_id, conversation_id)
+    query = db.query(InboxMessage).filter_by(
+        business_id=business_id, conversation_id=conv.id).filter(
+        InboxMessage.direction.in_(("inbound", "outbound")))
+    if body.mode == "selected":
+        ids = list(dict.fromkeys(body.message_ids))
+        if not ids:
+            raise HTTPException(
+                422, "message_ids is required when mode is selected")
+        messages = query.filter(InboxMessage.id.in_(ids)).order_by(
+            InboxMessage.created_at).all()
+        if len(messages) != len(ids):
+            raise HTTPException(
+                422, "Message not found in this conversation")
+    else:
+        messages = query.order_by(InboxMessage.created_at).all()
+    if not messages:
+        raise HTTPException(422, "No messages to summarize")
+    try:
+        out = ai_service.conversation_summary(db, conv, user.id, messages)
+    except ai_service.AiError as exc:
+        db.commit()  # persist usage log for the failed attempt
+        raise HTTPException(exc.status, str(exc))
+    audit(db, business_id=business_id, actor_id=user.id,
+          action="inbox.ai_summary", entity_type="conversation",
+          entity_id=conv.id,
+          details={"mode": body.mode, "message_count": len(messages),
+                   "configured": out["configured"],
+                   "truncated": out["truncated"]})
+    db.commit()
+    return {**out, "mode": body.mode, "conversation_id": conv.id}
 
 
 # ---------------- notifications + unread ----------------

@@ -105,7 +105,8 @@ def global_search(q: str = Query(min_length=1, max_length=120),
     if ids:
         for d in (db.query(Deal).filter(
                 Deal.business_id.in_(ids), Deal.deleted_at.is_(None),
-                func.lower(Deal.title).like(like)).limit(limit).all()):
+                or_(func.lower(Deal.title).like(like),
+                    func.lower(Deal.description).like(like))).limit(limit).all()):
             add("deals", d.business_id, names, d.id, d.title,
                 f"{d.status} · {d.currency}", f"/pipeline?deal_id={d.id}")
 

@@ -4,7 +4,8 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { CalendarClock, Check, GripVertical, List, Plus, Search, Settings2, SquareKanban, Trash2, X } from "lucide-react";
 import { api, type Member } from "../lib/api";
 import { useAuth } from "../lib/auth";
-import type { Contact } from "./Contacts";
+import { BusinessLineItemsEditor, DealForm as SharedDealForm,
+  isoOrUndefined, lineItemsPayload, type DealFormValues } from "../components/DealForm";
 
 export type Product = { id: string; name: string; description?: string; product_type: string;
   pricing_model: string; price_minor: number; currency: string; setup_fee_minor: number;
@@ -19,7 +20,8 @@ export type LineItem = { id?: string; product_id?: string; name: string; quantit
 export type Deal = { id: string; business_id: string; pipeline_id: string; stage_id: string;
   stage_name?: string; contact_business_id?: string; contact_name?: string; company_id?: string;
   company_name?: string; company_role?: string; lead_score?: number; owner_user_id?: string;
-  owner_name?: string; title: string; status: string; currency: string; probability: number;
+  owner_name?: string; title: string; description?: string; status: string; currency: string;
+  probability: number; expected_close_date?: string; expected_close_at?: string;
   source?: string; next_action?: string; next_action_date?: string; days_in_stage: number;
   is_stale: boolean; exit_category?: string; subscription_status?: string; project_status?: string;
   tags: { id: string; name: string; color: string }[]; line_items: LineItem[];
@@ -32,7 +34,6 @@ export type Deal = { id: string; business_id: string; pipeline_id: string; stage
 type Board = { pipeline: PipelineT; columns: (Stage & { deals: Deal[]; count: number;
   mrr_minor: number; one_time_minor: number })[] };
 type ExitReason = { id: string; name: string; category: string };
-type CompanyLite = { id: string; name: string };
 
 export const money = (minor: number, currency = "EUR") =>
   new Intl.NumberFormat(undefined, { style: "currency", currency, maximumFractionDigits: minor % 100 ? 2 : 0 })
@@ -60,143 +61,32 @@ const statusBadge = (s: string) => s === "won" ? "bg-[#E3FAF5] text-[#007A38]"
   : s === "lost" || s === "disqualified" ? "bg-[#FEE2E2] text-[#B91C1C]"
   : s === "archived" ? "bg-[#F0F2F1] text-[#555]" : "bg-[#DBEAFE] text-[#1D4ED8]";
 
-function LineItemsEditor({ businessId, items, setItems, currency }: { businessId: string;
-  items: LineItem[]; setItems: (v: LineItem[]) => void; currency: string }) {
-  const products = useQuery({ queryKey: ["products", businessId],
-    queryFn: () => api.get<Product[]>(`/api/v1/businesses/${businessId}/products`) });
-  const addProduct = (id: string) => {
-    const p = products.data?.find(x => x.id === id); if (!p) return;
-    setItems([...items, { product_id: p.id, name: p.name, quantity: 1,
-      unit_price_minor: p.price_minor, currency: p.currency, interval: p.pricing_model,
-      discount_percent: 0, setup_fee_minor: p.setup_fee_minor, trial_days: p.trial_days }]);
-  };
-  const patch = (i: number, v: Partial<LineItem>) =>
-    setItems(items.map((it, idx) => idx === i ? { ...it, ...v } : it));
-  const totals = useMemo(() => {
-    let one = 0, setup = 0, mrr = 0;
-    for (const it of items) {
-      const net = Math.round(it.quantity * it.unit_price_minor * (100 - it.discount_percent) / 100);
-      setup += it.quantity * it.setup_fee_minor;
-      if (it.interval === "monthly") mrr += net;
-      else if (it.interval === "yearly") mrr += Math.round(net / 12);
-      else one += net;
-    }
-    return { one, setup, mrr };
-  }, [items]);
-  return <div>
-    <div className="flex gap-2 mb-2">
-      <select aria-label="Add product" className="input flex-1" value=""
-        onChange={e => addProduct(e.target.value)}>
-        <option value="">Add product / plan…</option>
-        {products.data?.map(p => <option key={p.id} value={p.id}>
-          {p.name} — {money(p.price_minor, p.currency)}/{p.pricing_model}</option>)}
-      </select>
-      <button type="button" className="btn-ghost text-sm shrink-0" onClick={() => setItems([...items,
-        { name: "", quantity: 1, unit_price_minor: 0, currency, interval: "one_time",
-          discount_percent: 0, setup_fee_minor: 0, trial_days: 0 }])}>Custom item</button>
-    </div>
-    <div className="space-y-2">
-      {items.map((it, i) => <div key={i} className="border border-[#E5E7EB] rounded-xl p-3 grid grid-cols-2 sm:grid-cols-6 gap-2 items-end">
-        <div className="col-span-2"><Field label="Item">
-          <input className="input" value={it.name} onChange={e => patch(i, { name: e.target.value })} /></Field></div>
-        <Field label="Qty"><input type="number" min={1} className="input" value={it.quantity}
-          onChange={e => patch(i, { quantity: Math.max(1, Number(e.target.value) || 1) })} /></Field>
-        <Field label="Price"><input type="number" min={0} step="0.01" className="input"
-          value={it.unit_price_minor / 100}
-          onChange={e => patch(i, { unit_price_minor: Math.round((Number(e.target.value) || 0) * 100) })} /></Field>
-        <Field label="Interval"><select className="input" value={it.interval}
-          onChange={e => patch(i, { interval: e.target.value })}>
-          {["one_time", "monthly", "yearly", "hourly", "usage"].map(v => <option key={v}>{v}</option>)}
-        </select></Field>
-        <div className="flex items-end gap-1">
-          <Field label="Disc %"><input type="number" min={0} max={100} className="input" value={it.discount_percent}
-            onChange={e => patch(i, { discount_percent: Math.min(100, Math.max(0, Number(e.target.value) || 0)) })} /></Field>
-          <button type="button" aria-label="Remove item" className="p-2 text-[#B91C1C]"
-            onClick={() => setItems(items.filter((_, idx) => idx !== i))}><Trash2 size={16} /></button>
-        </div>
-        <div className="col-span-full text-xs text-[#777]">Setup {money(it.setup_fee_minor, currency)}
-          {it.trial_days ? ` · ${it.trial_days}-day trial` : ""}</div>
-      </div>)}
-      {!items.length && <div className="text-sm text-[#777]">No line items yet — add a product or custom item.</div>}
-    </div>
-    <div className="flex flex-wrap gap-2 mt-3 text-sm font-semibold">
-      <span className="px-3 py-1.5 rounded-full bg-[#E3FAF5] text-[#007A38]">{money(totals.mrr, currency)} MRR</span>
-      <span className="px-3 py-1.5 rounded-full bg-[#F0F2F1]">{money(totals.one + totals.setup, currency)} one-time
-        {totals.setup ? ` (incl. ${money(totals.setup, currency)} setup)` : ""}</span>
-    </div>
-  </div>;
-}
-
+/** Pipeline/contact create: shared DealForm (components/DealForm.tsx),
+    submitted to the standard deal endpoint. */
 export function DealForm({ businessId, pipeline, presetContactId, onDone }: { businessId: string;
   pipeline?: PipelineT; presetContactId?: string; onDone: () => void }) {
   const qc = useQueryClient();
-  const pipelines = useQuery({ queryKey: ["pipelines", businessId],
-    queryFn: () => api.get<PipelineT[]>(`/api/v1/businesses/${businessId}/pipelines`) });
-  const contacts = useQuery({ queryKey: ["contacts", businessId],
-    queryFn: () => api.get<Contact[]>(`/api/v1/businesses/${businessId}/contacts`) });
-  const companies = useQuery({ queryKey: ["companies", businessId],
-    queryFn: () => api.get<CompanyLite[]>(`/api/v1/businesses/${businessId}/companies`) });
-  const [pipelineId, setPipelineId] = useState(pipeline?.id || "");
-  const activePipeline = pipelines.data?.find(p => p.id === (pipelineId || pipeline?.id))
-    || pipelines.data?.find(p => p.is_default) || pipelines.data?.[0];
-  const [f, setF] = useState({ title: "", stage_id: "", contact_business_id: presetContactId || "",
-    company_id: "", source: "", next_action: "", next_action_date: "", expected_close_date: "" });
-  const [items, setItems] = useState<LineItem[]>([]);
-  const save = useMutation({
-    mutationFn: () => api.post(`/api/v1/businesses/${businessId}/deals`, {
-      title: f.title, pipeline_id: activePipeline!.id,
-      stage_id: f.stage_id || activePipeline!.stages[0]?.id,
+  const submit = async (f: DealFormValues) => {
+    await api.post(`/api/v1/businesses/${businessId}/deals`, {
+      title: f.title, description: f.description.trim() || undefined,
+      pipeline_id: f.pipeline_id, stage_id: f.stage_id,
       contact_business_id: f.contact_business_id || undefined,
-      company_id: f.company_id || undefined, source: f.source || undefined,
+      company_id: f.company_id || undefined,
+      owner_user_id: f.owner_user_id || undefined,
+      probability: f.probability ?? undefined,
+      expected_close_date: isoOrUndefined(f.expected_close_date),
+      source: f.source || undefined,
       next_action: f.next_action || undefined,
-      next_action_date: f.next_action_date ? new Date(f.next_action_date).toISOString() : undefined,
-      expected_close_date: f.expected_close_date ? new Date(f.expected_close_date).toISOString() : undefined,
-      currency: "EUR",
-      line_items: items.map(({ id, currency, ...rest }) => rest),
-    }),
-    onSuccess: () => { qc.invalidateQueries({ queryKey: ["board"] });
-      qc.invalidateQueries({ queryKey: ["deals"] }); onDone(); },
-  });
-  const set = (k: string) => (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) =>
-    setF({ ...f, [k]: e.target.value });
-  if (pipelines.isLoading) return <div className="text-sm text-[#777]">Loading pipelines…</div>;
-  if (!activePipeline) return <div className="text-sm text-[#555]">
-    No pipeline yet. Create one from the Pipeline page first.</div>;
-  return <form onSubmit={e => { e.preventDefault(); save.mutate(); }} className="space-y-4">
-    <ErrorBox error={save.error} />
-    <Field label="Deal title *"><input required className="input" value={f.title} onChange={set("title")}
-      placeholder="Al-Noor Mosque — Majlis" /></Field>
-    <div className="grid sm:grid-cols-2 gap-4">
-      <Field label="Pipeline"><select className="input" value={activePipeline.id}
-        onChange={e => { setPipelineId(e.target.value); setF({ ...f, stage_id: "" }); }}>
-        {pipelines.data?.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}</select></Field>
-      <Field label="Stage"><select className="input" value={f.stage_id || activePipeline.stages[0]?.id || ""}
-        onChange={set("stage_id")}>
-        {activePipeline.stages.filter(s => !s.is_lost).map(s =>
-          <option key={s.id} value={s.id}>{s.name}</option>)}</select></Field>
-      <Field label="Contact"><select className="input" value={f.contact_business_id} onChange={set("contact_business_id")}>
-        <option value="">No contact</option>
-        {contacts.data?.map(c => <option key={c.id} value={c.id}>
-          {c.name}{c.company_name ? ` · ${c.company_name}` : ""}</option>)}</select></Field>
-      <Field label="Company"><select className="input" value={f.company_id} onChange={set("company_id")}>
-        <option value="">No company</option>
-        {companies.data?.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}</select></Field>
-      <Field label="Source"><input className="input" value={f.source} onChange={set("source")}
-        placeholder="cold_email" /></Field>
-      <Field label="Expected close"><input type="date" className="input"
-        value={f.expected_close_date} onChange={set("expected_close_date")} /></Field>
-      <Field label="Next action"><input className="input" value={f.next_action} onChange={set("next_action")} /></Field>
-      <Field label="Next action date"><input type="datetime-local" className="input"
-        value={f.next_action_date} onChange={set("next_action_date")} /></Field>
-    </div>
-    <div><div className="text-[13px] font-medium mb-1.5">Products / line items</div>
-      <LineItemsEditor businessId={businessId} items={items} setItems={setItems} currency="EUR" /></div>
-    <div className="flex justify-end gap-2">
-      <button type="button" className="btn-ghost text-sm" onClick={onDone}>Cancel</button>
-      <button className="btn-primary text-sm" disabled={save.isPending || !f.title.trim()}>
-        {save.isPending ? "Creating…" : "Create deal"}</button>
-    </div>
-  </form>;
+      next_action_date: isoOrUndefined(f.next_action_date),
+      currency: f.currency,
+      line_items: lineItemsPayload(f.line_items),
+    });
+    qc.invalidateQueries({ queryKey: ["board"] });
+    qc.invalidateQueries({ queryKey: ["deals"] });
+    onDone();
+  };
+  return <SharedDealForm businessId={businessId} presetContactId={presetContactId}
+    presetPipelineId={pipeline?.id} onSubmit={submit} onCancel={onDone} />;
 }
 
 function ExitModal({ businessId, deal, exitType, targetStageId, onClose, onDone }: {
@@ -246,6 +136,26 @@ function ExitModal({ businessId, deal, exitType, targetStageId, onClose, onDone 
       </div>
     </form>
   </Modal>;
+}
+
+function DealDescriptionField({ description, saving, onSave }: {
+  description?: string; saving: boolean; onSave: (v: string) => void }) {
+  const [value, setValue] = useState(description ?? "");
+  const dirty = value !== (description ?? "");
+  return <div>
+    <Field label="Description">
+      <textarea className="input !h-28 py-2" value={value}
+        onChange={e => setValue(e.target.value)}
+        placeholder="What do they need, what was discussed, key context…" />
+    </Field>
+    {dirty && <div className="flex justify-end gap-2 mt-2">
+      <button type="button" className="btn-ghost text-sm"
+        onClick={() => setValue(description ?? "")}>Discard</button>
+      <button type="button" className="btn-primary text-sm" disabled={saving}
+        onClick={() => onSave(value.trim())}>
+        {saving ? "Saving…" : "Save description"}</button>
+    </div>}
+  </div>;
 }
 
 function DealDrawer({ businessId, dealId, pipeline, onClose }: { businessId: string;
@@ -310,6 +220,9 @@ function DealDrawer({ businessId, dealId, pipeline, onClose }: { businessId: str
           {d.project_status && <span className="text-xs text-[#555]">
             Project: {d.project_status.replace("_", " ")}</span>}
         </div>
+        <DealDescriptionField key={d.id + (d.description ?? "")} description={d.description}
+          saving={patch.isPending}
+          onSave={description => patch.mutate({ description })} />
         <div className="grid grid-cols-2 gap-3">
           <Field label="Stage"><select className="input" value={d.stage_id}
             onChange={e => { const s = pipeline?.stages.find(x => x.id === e.target.value);
@@ -328,13 +241,26 @@ function DealDrawer({ businessId, dealId, pipeline, onClose }: { businessId: str
             defaultValue={d.next_action_date ? d.next_action_date.slice(0, 16) : ""}
             onBlur={e => e.target.value && patch.mutate({
               next_action_date: new Date(e.target.value).toISOString() })} /></Field>
+          <Field label="Probability %"><input type="number" min={0} max={100} className="input"
+            defaultValue={d.probability} key={`prob-${d.probability}`}
+            onBlur={e => Number(e.target.value) !== d.probability && patch.mutate({
+              probability: Math.min(100, Math.max(0, Number(e.target.value) || 0)) })} /></Field>
+          <Field label="Expected close"><input type="date" className="input"
+            defaultValue={(d.expected_close_date || d.expected_close_at || "").slice(0, 10)}
+            key={`close-${d.expected_close_date || d.expected_close_at || ""}`}
+            onBlur={e => e.target.value && patch.mutate({
+              expected_close_date: new Date(e.target.value).toISOString() })} /></Field>
+          <Field label="Source"><input className="input" defaultValue={d.source || ""}
+            key={`src-${d.source || ""}`}
+            onBlur={e => e.target.value !== (d.source || "") &&
+              patch.mutate({ source: e.target.value })} /></Field>
         </div>
         <div>
           <div className="text-[13px] font-medium mb-1.5">Line items (price snapshots)</div>
-          <LineItemsEditor businessId={businessId} items={items ?? d.line_items}
+          <BusinessLineItemsEditor businessId={businessId} items={items ?? d.line_items}
             setItems={setItems} currency={d.currency} />
           {items && <button className="btn-primary text-sm mt-3" disabled={patch.isPending}
-            onClick={() => patch.mutate({ line_items: items.map(({ id, currency, ...rest }) => rest) })}>
+            onClick={() => patch.mutate({ line_items: lineItemsPayload(items) })}>
             Save line items</button>}
         </div>
         <div className="flex flex-wrap gap-2 items-center">
@@ -419,6 +345,9 @@ function DealCard({ deal, onOpen }: { deal: Deal; onOpen: () => void }) {
       {deal.status !== "open" && <span className={`px-2 py-0.5 rounded-full text-[11px] font-semibold ${statusBadge(deal.status)}`}>
         {deal.status}</span>}
     </div>
+    {deal.description?.trim() && <p title={deal.description}
+      className="text-xs text-[#555] leading-snug mt-1.5 line-clamp-2">
+      {deal.description}</p>}
     <div className="flex flex-wrap gap-1 mt-2">
       {deal.line_items.slice(0, 3).map((li, i) => <span key={i}
         className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-[#E3FAF5] text-[#007A38]">
@@ -669,7 +598,10 @@ export default function PipelinePage() {
               .map(h => <th key={h} className="px-4 py-3 font-semibold">{h}</th>)}</tr></thead>
           <tbody>{allDeals.map(d => <tr key={d.id} className="border-b border-[#F0F2F1] hover:bg-[#F7FAF8] cursor-pointer"
             onClick={() => setOpenDealId(d.id)}>
-            <td className="px-4 py-3 font-semibold">{d.title}</td>
+            <td className="px-4 py-3 font-semibold">{d.title}
+              {d.description?.trim() && <span title={d.description}
+                className="block text-xs font-normal text-[#777] line-clamp-1 max-w-[320px]">
+                {d.description}</span>}</td>
             <td className="px-4 py-3">{d.company_name || d.contact_name || "—"}</td>
             <td className="px-4 py-3">{d.stage_name}</td>
             <td className="px-4 py-3"><span className={`px-2 py-0.5 rounded-full text-xs font-semibold ${statusBadge(d.status)}`}>{d.status}</span></td>
@@ -737,6 +669,8 @@ export function ContactDeals({ businessId, contactId }: { businessId: string; co
           <button key={d.id} onClick={() => setOpenDealId(d.id)}
             className="w-full px-4 py-3 flex flex-wrap items-center gap-3 text-sm text-left hover:bg-[#F7FAF8]">
             <span className="flex-1 min-w-[180px]"><span className="font-semibold">{d.title}</span>
+              {d.description?.trim() && <span title={d.description}
+                className="block text-xs text-[#555] line-clamp-2">{d.description}</span>}
               <span className="block text-xs text-[#777]">{d.stage_name} · {d.days_in_stage}d in stage</span></span>
             <span className={`px-2.5 py-1 rounded-full text-xs font-semibold ${statusBadge(d.status)}`}>{d.status}</span>
             <span className="font-semibold tabular-nums">{money(d.mrr_minor, d.currency)} MRR</span>

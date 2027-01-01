@@ -2,10 +2,14 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import {
-  Archive, ArrowLeft, Bell, CalendarClock, Check, Inbox as InboxIcon, Mail,
-  Plus, Reply, Search, Send, Settings2, Sparkles, Star, Tag, Trash2, X,
+  AlertTriangle, Archive, ArrowLeft, Bell, CalendarClock, Check,
+  CheckCircle2, ExternalLink, Inbox as InboxIcon, Link2, Loader2, Mail,
+  Plus, Reply, Search, Send, Settings2, Sparkles, SquareKanban, Star, Tag,
+  Trash2, X,
 } from "lucide-react";
-import { api } from "../lib/api";
+import { api, type ApiError } from "../lib/api";
+import { DealForm as SharedDealForm, isoOrUndefined, lineItemsPayload,
+  normalizeDealOptions, type DealFormValues } from "../components/DealForm";
 import { useAuth } from "../lib/auth";
 import { EmailSettingsBanner } from "../components/EmailConnections";
 import { AvailableIdentity, useAvailableIdentities } from "../lib/email";
@@ -41,7 +45,7 @@ type Detail = Conversation & {
     company_role?: string; lead_score: number; lifecycle_stage: string;
     email_status: string; tags: { id: string; name: string; color: string }[];
     lists: { id: string; name: string }[] } | null;
-  deal?: { id: string; title: string; status: string; stage_id: string;
+  deal?: { id: string; title: string; description?: string; status: string; stage_id: string;
     stage_name?: string; pipeline_id: string; mrr_minor: number;
     one_time_minor: number; currency: string; next_action?: string;
     next_action_date?: string } | null;
@@ -122,11 +126,11 @@ const when = (iso?: string) => {
     : d.toLocaleDateString([], { day: "numeric", month: "short" });
 };
 
-function Modal({ title, onClose, children }: { title: string; onClose: () => void;
-  children: React.ReactNode }) {
+function Modal({ title, onClose, children, wide }: { title: string;
+  onClose: () => void; children: React.ReactNode; wide?: boolean }) {
   return <div className="fixed inset-0 z-30 bg-black/45 grid place-items-center p-4"
     role="dialog" aria-modal="true" aria-label={title}>
-    <div className="bg-white rounded-[20px] w-full max-w-2xl max-h-[90dvh] overflow-y-auto p-6">
+    <div className={`bg-white rounded-[20px] w-full ${wide ? "max-w-3xl" : "max-w-2xl"} max-h-[90dvh] overflow-y-auto p-6`}>
       <div className="flex items-center justify-between mb-4">
         <h2 className="text-lg font-semibold">{title}</h2>
         <button onClick={onClose} aria-label="Close" className="p-1 hover:bg-[#F0F2F1] rounded-full">
@@ -148,6 +152,7 @@ export default function InboxPage() {
   const [showMailboxes, setShowMailboxes] = useState(false);
   const [showCompose, setShowCompose] = useState(Boolean(params.get("compose_cb")));
   const [notice, setNotice] = useState("");
+  const [selectedMessageIds, setSelectedMessageIds] = useState<string[]>([]);
 
   const isAll = !businessId || businessId === "all";
   const listPath = useMemo(() => {
@@ -171,6 +176,7 @@ export default function InboxPage() {
       `/api/v1/businesses/${detailBusiness}/inbox/conversations/${selected!.id}`),
     enabled: Boolean(selected && detailBusiness),
   });
+  useEffect(() => { setSelectedMessageIds([]); }, [selected?.id]);
   useEffect(() => {
     if (selected && selected.unread_count > 0) {
       api.patch(`/api/v1/businesses/${selected.business_id}/inbox/conversations/${selected.id}`,
@@ -274,18 +280,24 @@ export default function InboxPage() {
             <button className="btn-ghost ml-3" onClick={() => detail.refetch()}>Retry</button></div>}
         {selected && detail.data &&
           <Thread detail={detail.data} onBack={() => setSelectedId(null)}
-            invalidate={invalidate} setNotice={setNotice} />}
+            invalidate={invalidate} setNotice={setNotice}
+            selectedMessageIds={selectedMessageIds}
+            setSelectedMessageIds={setSelectedMessageIds} />}
       </section>
 
       {/* Right panel */}
       {selected && detail.data &&
         <aside className="hidden xl:block space-y-4 h-fit sticky top-24" aria-label="Actions">
-          <ActionPanel detail={detail.data} invalidate={invalidate} setNotice={setNotice} />
+          <ActionPanel detail={detail.data} invalidate={invalidate} setNotice={setNotice}
+            selectedMessageIds={selectedMessageIds}
+            setSelectedMessageIds={setSelectedMessageIds} />
         </aside>}
     </div>
     {selected && detail.data &&
       <div className="xl:hidden mt-4">
-        <ActionPanel detail={detail.data} invalidate={invalidate} setNotice={setNotice} />
+        <ActionPanel detail={detail.data} invalidate={invalidate} setNotice={setNotice}
+          selectedMessageIds={selectedMessageIds}
+          setSelectedMessageIds={setSelectedMessageIds} />
       </div>}
 
     {showMailboxes && !isAll &&
@@ -303,9 +315,15 @@ export default function InboxPage() {
   </div>;
 }
 
-function Thread({ detail, onBack, invalidate, setNotice }: {
+function Thread({ detail, onBack, invalidate, setNotice,
+  selectedMessageIds, setSelectedMessageIds }: {
   detail: Detail; onBack: () => void; invalidate: () => void;
-  setNotice: (s: string) => void }) {
+  setNotice: (s: string) => void; selectedMessageIds: string[];
+  setSelectedMessageIds: (ids: string[]) => void }) {
+  const toggleMessage = (id: string) => setSelectedMessageIds(
+    selectedMessageIds.includes(id)
+      ? selectedMessageIds.filter(x => x !== id)
+      : [...selectedMessageIds, id]);
   const qc = useQueryClient();
   const [body, setBody] = useState("");
   const [mode, setMode] = useState<"reply" | "forward">("reply");
@@ -375,6 +393,11 @@ function Thread({ detail, onBack, invalidate, setNotice }: {
           {detail.sequence_id && <span className="px-2.5 py-1 rounded-full text-xs font-semibold bg-[#F0F2F1]">via sequence</span>}
           {detail.campaign_id && <span className="px-2.5 py-1 rounded-full text-xs font-semibold bg-[#F0F2F1]">via campaign</span>}
           {detail.labels.map(l => <span key={l} className="px-2.5 py-1 rounded-full text-xs font-semibold bg-[#DBEAFE] text-[#1D4ED8]">{l}</span>)}
+          {selectedMessageIds.length > 0 && <span
+            className="px-2.5 py-1 rounded-full text-xs font-semibold bg-[#E3FAF5] text-[#007A38]">
+            {selectedMessageIds.length} selected for AI summary
+            <button className="ml-1.5 underline" onClick={() => setSelectedMessageIds([])}>
+              Clear</button></span>}
         </div>
       </div>
       <div className="flex gap-1">
@@ -394,7 +417,8 @@ function Thread({ detail, onBack, invalidate, setNotice }: {
 
     <div className="mt-5 space-y-4">
       {detail.messages.map(msg =>
-        <article key={msg.id} className={`rounded-2xl border p-4 ${msg.direction === "internal"
+        <article key={msg.id} className={`rounded-2xl border p-4 ${selectedMessageIds.includes(msg.id)
+          ? "border-[#00B14F] ring-1 ring-[#00B14F] " : ""}${msg.direction === "internal"
           ? "bg-[#FEF3C7]/60 border-[#FDE68A]"
           : msg.direction === "outbound" ? "bg-[#F7FAF8] border-[#E5E7EB] ml-6"
           : "bg-white border-[#E5E7EB] mr-2"}`}>
@@ -411,6 +435,14 @@ function Thread({ detail, onBack, invalidate, setNotice }: {
                 {msg.status === "scheduled" && ` · scheduled ${when(msg.scheduled_at)}`}
                 {msg.is_auto_reply && " · auto-reply"}</div>
             </div>
+            {msg.direction !== "internal" && <label
+              className="flex items-center gap-1.5 text-xs font-semibold text-[#555] cursor-pointer"
+              title="Include this message in the AI summary for Add to pipeline">
+              <input type="checkbox" className="w-4 h-4 accent-[#00B14F]"
+                checked={selectedMessageIds.includes(msg.id)}
+                onChange={() => toggleMessage(msg.id)}
+                aria-label={`Select message from ${msg.from_name || msg.from_email} for AI summary`} />
+              Select</label>}
             {msg.classification && <Badge c={msg.classification} />}
           </div>
           {msg.body_html
@@ -506,8 +538,11 @@ function Thread({ detail, onBack, invalidate, setNotice }: {
   </div>;
 }
 
-function ActionPanel({ detail, invalidate, setNotice }: {
-  detail: Detail; invalidate: () => void; setNotice: (s: string) => void }) {
+function ActionPanel({ detail, invalidate, setNotice,
+  selectedMessageIds, setSelectedMessageIds }: {
+  detail: Detail; invalidate: () => void; setNotice: (s: string) => void;
+  selectedMessageIds: string[];
+  setSelectedMessageIds: (ids: string[]) => void }) {
   const [stageId, setStageId] = useState("");
   const [nextAction, setNextAction] = useState("Follow up on email reply");
   const [due, setDue] = useState("");
@@ -569,6 +604,9 @@ function ActionPanel({ detail, invalidate, setNotice }: {
   });
 
   return <div className="space-y-4">
+    <AddToPipeline detail={detail} invalidate={invalidate}
+      selectedMessageIds={selectedMessageIds}
+      setSelectedMessageIds={setSelectedMessageIds} />
     <section className="card p-4" aria-label="AI actions">
       <div className="flex items-center gap-2">
         <span className="w-8 h-8 rounded-xl bg-[#E3FAF5] grid place-items-center">
@@ -639,6 +677,8 @@ function ActionPanel({ detail, invalidate, setNotice }: {
         {detail.contact_email ? ` (${detail.contact_email})` : ""}.</p>}
       {detail.deal ? <div className="text-sm mt-3 border-t border-[#E5E7EB] pt-3 space-y-1">
         <div className="font-semibold">{detail.deal.title}</div>
+        {detail.deal.description?.trim() && <p title={detail.deal.description}
+          className="text-[#555] line-clamp-2">{detail.deal.description}</p>}
         <div className="text-[#555]">Stage: {detail.deal.stage_name} · {detail.deal.status}</div>
         <div className="text-[#555]">{money(detail.deal.mrr_minor, detail.deal.currency)}/mo MRR ·{" "}
           {money(detail.deal.one_time_minor, detail.deal.currency)} one-time</div>
@@ -683,9 +723,8 @@ function ActionPanel({ detail, invalidate, setNotice }: {
           {detail.exit_reasons.map(r =>
             <option key={r.id} value={r.id}>{r.name}</option>)}
         </select>
-      </> : <button className="btn-ghost text-sm w-full" disabled={act.isPending}
-          onClick={() => act.mutate({ action: "create_deal" })}>
-          <Plus size={15} className="inline mr-1" />Create deal from thread</button>}
+      </> : <p className="text-sm text-[#555]">No linked deal yet — use
+          <b> Add to pipeline</b> above to create one from this thread.</p>}
       <div className="space-y-2">
         <input className="input" value={nextAction} aria-label="Next action title"
           onChange={e => setNextAction(e.target.value)} />
@@ -737,6 +776,457 @@ function ActionPanel({ detail, invalidate, setNotice }: {
       <button className="btn-ghost text-sm w-full" disabled={act.isPending}
         onClick={() => act.mutate({ action: "suppress" })}>Suppress contact</button>
     </section>
+  </div>;
+}
+
+/* ---------- Add to pipeline (shared DealForm + AI summary) ---------- */
+type ExistingDealRef = { id: string; title: string; stage_name?: string };
+type DuplicateInfo = { message: string; existing: ExistingDealRef[] };
+
+const asRec = (v: unknown): Record<string, unknown> | null =>
+  v && typeof v === "object" && !Array.isArray(v)
+    ? v as Record<string, unknown> : null;
+
+/** 409 duplicate contract: detail {message, existing_deals:[...]}. */
+function parseDuplicate(error: unknown): DuplicateInfo | null {
+  const err = error as Partial<ApiError>;
+  if (!err || err.status !== 409) return null;
+  const root = asRec(err.data);
+  const detail = asRec(root?.detail) ?? root ?? {};
+  const rawList = detail.existing_deals ?? detail.duplicates
+    ?? root?.existing_deals;
+  const existing = (Array.isArray(rawList) ? rawList : []).flatMap(v => {
+    const r = asRec(v);
+    if (!r || typeof r.id !== "string") return [];
+    return [{ id: r.id,
+      title: typeof r.title === "string" ? r.title : "Existing deal",
+      stage_name: typeof r.stage_name === "string"
+        ? r.stage_name : undefined }];
+  });
+  return { existing,
+    message: typeof detail.message === "string" ? detail.message
+      : error instanceof Error ? error.message
+      : "A similar deal already exists for this contact." };
+}
+
+function createdDealId(data: unknown): string | null {
+  const root = asRec(data);
+  if (!root) return null;
+  if (typeof root.id === "string") return root.id;
+  if (typeof root.deal_id === "string") return root.deal_id;
+  const deal = asRec(root.deal);
+  return deal && typeof deal.id === "string" ? deal.id : null;
+}
+
+const cleanSubject = (subject: string) =>
+  subject.replace(/^(\s*(re|fwd?|aw|wg)\s*:\s*)+/i, "").trim();
+
+function AddToPipeline({ detail, invalidate, selectedMessageIds,
+  setSelectedMessageIds }: { detail: Detail; invalidate: () => void;
+  selectedMessageIds: string[];
+  setSelectedMessageIds: (ids: string[]) => void }) {
+  const qc = useQueryClient();
+  const navigate = useNavigate();
+  const { setBusinessId } = useAuth();
+  const [open, setOpen] = useState(false);
+  const [openCount, setOpenCount] = useState(0);
+  const [duplicate, setDuplicate] = useState<DuplicateInfo | null>(null);
+  const [dupError, setDupError] = useState("");
+  const [lastValues, setLastValues] = useState<DealFormValues | null>(null);
+  const [creatingAnyway, setCreatingAnyway] = useState(false);
+  const [toast, setToast] = useState<{ dealId: string | null; title: string;
+    pipelineId: string } | null>(null);
+
+  useEffect(() => {
+    if (!toast) return;
+    const t = setTimeout(() => setToast(null), 10000);
+    return () => clearTimeout(t);
+  }, [toast]);
+
+  const options = useQuery({
+    queryKey: ["deal-options", detail.business_id, detail.id],
+    enabled: open,
+    queryFn: async () => normalizeDealOptions(await api.get<unknown>(
+      `/api/v1/businesses/${detail.business_id}/inbox/conversations/${detail.id}/deal-options`)),
+  });
+
+  const openDeal = (dealId: string, pipelineId?: string) => {
+    setBusinessId(detail.business_id);
+    navigate(`/pipeline?deal_id=${dealId}` +
+      (pipelineId ? `&pipeline_id=${pipelineId}` : ""));
+  };
+
+  const create = async (values: DealFormValues, force: boolean) => {
+    const data = await api.post<unknown>(
+      `/api/v1/businesses/${detail.business_id}/inbox/conversations/${detail.id}/create-deal`,
+      { title: values.title, description: values.description.trim(),
+        contact_business_id: values.contact_business_id || undefined,
+        company_id: values.company_id || undefined,
+        pipeline_id: values.pipeline_id, stage_id: values.stage_id,
+        owner_user_id: values.owner_user_id || undefined,
+        probability: values.probability ?? undefined,
+        expected_close_at: isoOrUndefined(values.expected_close_date),
+        next_action: values.next_action || undefined,
+        next_action_date: isoOrUndefined(values.next_action_date),
+        source: values.source || "inbox",
+        line_items: lineItemsPayload(values.line_items),
+        force });
+    setOpen(false); setDuplicate(null); setDupError("");
+    setToast({ dealId: createdDealId(data), title: values.title,
+      pipelineId: values.pipeline_id });
+    invalidate();
+    qc.invalidateQueries({ queryKey: ["board"] });
+    qc.invalidateQueries({ queryKey: ["deals"] });
+    qc.invalidateQueries({ queryKey: ["deal-options"] });
+  };
+
+  const subjectTitle = cleanSubject(detail.subject);
+  const fallbackTitle = subjectTitle && subjectTitle.toLowerCase() !== "(no subject)"
+    ? subjectTitle
+    : `${detail.contact?.name || detail.contact_name || detail.company_name
+        || detail.contact_email || "New lead"} — new deal`;
+  const linked = detail.deal;
+
+  return <>
+    <section className="card p-4" aria-label="Pipeline">
+      <div className="flex items-center gap-2">
+        <span className="w-8 h-8 rounded-xl bg-[#E3FAF5] grid place-items-center">
+          <SquareKanban size={17} className="text-[#007A38]" /></span>
+        <h3 className="font-semibold flex-1">Pipeline</h3>
+        {linked && <span className="px-2.5 py-1 rounded-full text-xs font-semibold bg-[#E3FAF5] text-[#007A38]">
+          In pipeline</span>}
+      </div>
+      {linked ? <div className="mt-3">
+        <div className="rounded-2xl bg-[#E3FAF5] p-3 text-sm">
+          <div className="font-semibold flex items-center gap-1.5">
+            <Link2 size={15} className="text-[#007A38] shrink-0" />
+            <span className="truncate">{linked.title}</span></div>
+          <div className="text-[#555] mt-0.5">
+            {linked.stage_name ? `${linked.stage_name} · ` : ""}{linked.status}
+            {" · "}{money(linked.mrr_minor, linked.currency)}/mo MRR</div>
+          {linked.description?.trim() && <p title={linked.description}
+            className="text-[#555] mt-1 line-clamp-2">{linked.description}</p>}
+        </div>
+        <button className="btn-primary text-sm w-full mt-3 flex items-center justify-center gap-2"
+          onClick={() => openDeal(linked.id, linked.pipeline_id)}>
+          Open deal <ExternalLink size={15} /></button>
+        <button className="btn-ghost text-sm w-full mt-2"
+          onClick={() => { setOpenCount(c => c + 1); setOpen(true); }}>
+          Add another deal to pipeline</button>
+      </div> : <div className="mt-3">
+        <p className="text-sm text-[#555]">Turn this conversation into a
+          deal — pipeline, stage, owner and products are prefilled and
+          editable, with an optional AI summary as the description.</p>
+        <button className="btn-primary text-sm w-full mt-3 flex items-center justify-center gap-2 !py-3"
+          onClick={() => { setOpenCount(c => c + 1); setOpen(true); }}>
+          <SquareKanban size={16} /> Add to pipeline</button>
+      </div>}
+    </section>
+
+    {open && <Modal title="Add to pipeline" wide
+      onClose={() => { setOpen(false); setDuplicate(null); }}>
+      {options.isLoading && <div className="space-y-3"
+        aria-label="Loading deal options">
+        {[1, 2, 3, 4].map(i => <div key={i}
+          className="h-12 rounded-xl bg-[#F0F2F1] animate-pulse" />)}
+        <p className="text-sm text-[#777]">Loading pipelines, products and
+          owners…</p></div>}
+      {options.isError && <div className="text-sm">
+        <div className="card p-4 text-[#B91C1C] bg-[#FEF2F2] mb-3" role="alert">
+          Could not load deal options for this conversation.{" "}
+          {options.error instanceof Error ? options.error.message : ""}</div>
+        <div className="flex justify-end gap-2">
+          <button className="btn-ghost text-sm" onClick={() => setOpen(false)}>
+            Cancel</button>
+          <button className="btn-primary text-sm"
+            onClick={() => options.refetch()}>Retry</button>
+        </div></div>}
+      {options.data && <>
+        {(options.data.linkedDeal || options.data.existingDeals.length > 0)
+          && !linked && <div className="card p-3.5 mb-4 text-sm bg-[#FEF3C7] border-[#FDE68A]">
+          <span className="font-semibold flex items-center gap-1.5">
+            <AlertTriangle size={15} className="text-[#92400E]" />
+            This contact may already have a deal</span>
+          <ul className="mt-1.5 space-y-1">
+            {[options.data.linkedDeal, ...options.data.existingDeals]
+              .filter((d): d is ExistingDealRef => Boolean(d))
+              .map(d => <li key={d.id} className="flex items-center gap-2">
+                <span className="flex-1 truncate">{d.title}
+                  {d.stage_name ? ` · ${d.stage_name}` : ""}</span>
+                <button className="btn-ghost text-xs !px-3 !py-1"
+                  onClick={() => openDeal(d.id)}>Open existing</button>
+              </li>)}
+          </ul>
+          <p className="text-[#555] mt-1">You can still create a new deal
+            below.</p></div>}
+        <SharedDealForm key={`${detail.id}-${openCount}`}
+          businessId={detail.business_id} options={options.data}
+          defaultSource="inbox" submitLabel="Add to pipeline"
+          initial={{ title: options.data.defaults.title || fallbackTitle,
+            contact_business_id: detail.contact_business_id
+              ?? detail.contact?.id ?? options.data.contact?.id,
+            source: "inbox" }}
+          onCancel={() => setOpen(false)}
+          onSubmit={async values => {
+            setLastValues(values);
+            await create(values, false);
+          }}
+          onSubmitError={error => {
+            const dup = parseDuplicate(error);
+            if (dup) { setDuplicate(dup); setDupError(""); return true; }
+            return false;
+          }}
+          descriptionExtra={({ description, setDescription }) =>
+            <AiSummaryPanel businessId={detail.business_id}
+              conversationId={detail.id} messages={detail.messages}
+              selectedMessageIds={selectedMessageIds}
+              setSelectedMessageIds={setSelectedMessageIds}
+              description={description} setDescription={setDescription} />}
+        />
+      </>}
+    </Modal>}
+
+    {duplicate && <div className="fixed inset-0 z-40 bg-black/50 grid place-items-center p-4"
+      role="alertdialog" aria-modal="true" aria-label="Possible duplicate deal">
+      <div className="bg-white rounded-[20px] w-full max-w-lg max-h-[90dvh] overflow-y-auto p-6">
+        <h2 className="text-lg font-semibold flex items-center gap-2">
+          <AlertTriangle size={20} className="text-[#D97706]" />
+          Possible duplicate deal</h2>
+        <p className="text-sm text-[#555] mt-2">{duplicate.message}</p>
+        {duplicate.existing.length > 0 && <ul className="mt-3 space-y-2">
+          {duplicate.existing.map(d => <li key={d.id}
+            className="border border-[#E5E7EB] rounded-2xl p-3 flex items-center gap-2 text-sm">
+            <span className="flex-1 min-w-0">
+              <span className="font-semibold block truncate">{d.title}</span>
+              {d.stage_name && <span className="text-[#777]">{d.stage_name}</span>}
+            </span>
+            <button className="btn-ghost text-sm shrink-0"
+              onClick={() => openDeal(d.id)}>Open existing</button>
+          </li>)}
+        </ul>}
+        {dupError && <p className="text-sm text-[#B91C1C] mt-3" role="alert">
+          {dupError}</p>}
+        <p className="text-sm text-[#555] mt-3">Your form entries are kept
+          either way.</p>
+        <div className="flex flex-wrap justify-end gap-2 mt-4">
+          <button className="btn-ghost text-sm" disabled={creatingAnyway}
+            onClick={() => setDuplicate(null)}>Back to form</button>
+          <button className="btn-primary text-sm"
+            disabled={creatingAnyway || !lastValues}
+            onClick={async () => {
+              if (!lastValues) return;
+              setCreatingAnyway(true); setDupError("");
+              try { await create(lastValues, true); }
+              catch (e) {
+                const dup = parseDuplicate(e);
+                if (dup) setDuplicate(dup);
+                setDupError(e instanceof Error ? e.message
+                  : "Could not create the deal");
+              } finally { setCreatingAnyway(false); }
+            }}>
+            {creatingAnyway ? "Creating…" : "Create anyway"}</button>
+        </div>
+      </div>
+    </div>}
+
+    {toast && <div role="status"
+      className="fixed bottom-4 right-4 z-50 w-[min(360px,calc(100vw-2rem))] card p-4 shadow-[0_12px_32px_rgba(15,23,42,.12)]">
+      <div className="flex items-start gap-2.5">
+        <CheckCircle2 size={20} className="text-[#00B14F] shrink-0 mt-0.5" />
+        <div className="flex-1 min-w-0">
+          <div className="font-semibold text-sm">Deal added to pipeline</div>
+          <div className="text-sm text-[#555] truncate">{toast.title}</div>
+          {toast.dealId && <button className="btn-primary text-sm mt-2.5"
+            onClick={() => { const id = toast.dealId; setToast(null);
+              if (id) openDeal(id, toast.pipelineId); }}>
+            Open deal</button>}
+        </div>
+        <button aria-label="Dismiss" className="p-1 hover:bg-[#F0F2F1] rounded-full"
+          onClick={() => setToast(null)}><X size={16} /></button>
+      </div>
+    </div>}
+  </>;
+}
+
+/** Structured AI summary (object) -> readable editable description text. */
+function formatSummary(value: unknown): string {
+  if (typeof value === "string") return value.trim();
+  const root = asRec(value);
+  if (!root) return "";
+  if (typeof root.text === "string") return root.text.trim();
+  const lines: string[] = [];
+  for (const [key, v] of Object.entries(root)) {
+    const label = key.replaceAll("_", " ")
+      .replace(/^\w/, c => c.toUpperCase());
+    if (typeof v === "string" && v.trim())
+      lines.push(key === "summary" || key === "overview"
+        ? v.trim() : `${label}: ${v.trim()}`);
+    else if (Array.isArray(v) && v.length) {
+      lines.push(`${label}:`);
+      for (const item of v)
+        lines.push(`- ${typeof item === "string" ? item
+          : JSON.stringify(item)}`);
+    } else if (typeof v === "number" || typeof v === "boolean")
+      lines.push(`${label}: ${String(v)}`);
+  }
+  return lines.join("\n").trim();
+}
+
+function AiSummaryPanel({ businessId, conversationId, messages,
+  selectedMessageIds, setSelectedMessageIds, description,
+  setDescription }: { businessId: string; conversationId: string;
+  messages: Message[]; selectedMessageIds: string[];
+  setSelectedMessageIds: (ids: string[]) => void; description: string;
+  setDescription: (v: string) => void }) {
+  const selectable = messages.filter(m => m.direction !== "internal");
+  const [mode, setMode] = useState<"full" | "selected">(
+    selectedMessageIds.length ? "selected" : "full");
+  const [state, setState] = useState<"idle" | "loading" | "done"
+    | "not_configured" | "error">("idle");
+  const [error, setError] = useState("");
+  const [excerpt, setExcerpt] = useState("");
+  const [info, setInfo] = useState("");
+  const [pending, setPending] = useState<string | null>(null);
+
+  const applyText = (text: string) => {
+    if (!text.trim()) return;
+    if (description.trim() && description.trim() !== text.trim())
+      setPending(text);
+    else setDescription(text);
+  };
+
+  const generate = async () => {
+    setState("loading"); setError(""); setPending(null);
+    try {
+      const data = asRec(await api.post<unknown>(
+        `/api/v1/businesses/${businessId}/inbox/conversations/${conversationId}/ai-summary`,
+        { mode, message_ids: mode === "selected" ? selectedMessageIds : [] }))
+        ?? {};
+      const text = formatSummary(data.summary);
+      const fallback = typeof data.fallback_excerpt === "string"
+        ? data.fallback_excerpt
+        : typeof data.excerpt === "string" ? data.excerpt : "";
+      setExcerpt(fallback);
+      const count = typeof data.message_count === "number"
+        ? data.message_count : null;
+      setInfo([count != null ? `${count} message${count === 1 ? "" : "s"} summarized` : "",
+        data.truncated === true ? "thread was truncated for AI" : ""]
+        .filter(Boolean).join(" · "));
+      if (data.configured === false || !text) {
+        setState("not_configured");
+        return;
+      }
+      applyText(text);
+      setState("done");
+    } catch (e) {
+      setState("error");
+      setError(e instanceof Error ? e.message : "AI summary failed");
+    }
+  };
+
+  const toggle = (id: string) => setSelectedMessageIds(
+    selectedMessageIds.includes(id)
+      ? selectedMessageIds.filter(x => x !== id)
+      : [...selectedMessageIds, id]);
+
+  return <div className="mt-2 rounded-2xl border border-[#BDEED3] bg-[#F7FAF8] p-3.5">
+    <div className="flex flex-wrap items-center gap-2">
+      <Sparkles size={16} className="text-[#007A38]" />
+      <span className="font-semibold text-sm flex-1">AI summary</span>
+      <div className="flex bg-white border border-[#E5E7EB] rounded-full p-1"
+        role="group" aria-label="Summary scope">
+        {([["full", "Full thread"], ["selected",
+          `Select messages${selectedMessageIds.length
+            ? ` (${selectedMessageIds.length})` : ""}`]] as const)
+          .map(([id, label]) => <button key={id} type="button"
+            aria-pressed={mode === id} onClick={() => setMode(id)}
+            className={`px-3 py-1 rounded-full text-[13px] font-semibold ${mode === id
+              ? "bg-[#00B14F] text-white" : "text-[#555]"}`}>{label}</button>)}
+      </div>
+      <button type="button" className="btn-primary text-sm !py-1.5"
+        disabled={state === "loading"
+          || (mode === "selected" && !selectedMessageIds.length)}
+        onClick={generate}>
+        {state === "loading"
+          ? <span className="flex items-center gap-1.5">
+              <Loader2 size={14} className="animate-spin" /> Summarizing…</span>
+          : "Generate summary"}</button>
+    </div>
+    <p className="text-xs text-[#777] mt-1.5">
+      Fills the description above — you can edit it before creating the deal.
+      {mode === "selected" && " Tick messages here or in the thread."}</p>
+
+    {mode === "selected" && <div className="mt-2.5">
+      <div className="flex items-center gap-2 text-sm mb-1.5">
+        <span className="font-semibold">{selectedMessageIds.length} of{" "}
+          {selectable.length} selected</span>
+        <span className="flex-1" />
+        <button type="button" className="btn-ghost text-xs !px-3 !py-1"
+          onClick={() => setSelectedMessageIds(selectable.map(m => m.id))}>
+          Select all</button>
+        <button type="button" className="btn-ghost text-xs !px-3 !py-1"
+          onClick={() => setSelectedMessageIds([])}>Select none</button>
+      </div>
+      <div className="max-h-48 overflow-y-auto space-y-1.5 pr-1">
+        {selectable.map(m => <label key={m.id}
+          className={`flex items-start gap-2.5 rounded-xl border p-2.5 cursor-pointer text-sm ${selectedMessageIds.includes(m.id)
+            ? "border-[#00B14F] bg-[#E3FAF5]" : "border-[#E5E7EB] bg-white"}`}>
+          <input type="checkbox" className="w-4 h-4 mt-0.5 accent-[#00B14F]"
+            checked={selectedMessageIds.includes(m.id)}
+            onChange={() => toggle(m.id)}
+            aria-label={`Include message from ${m.from_name || m.from_email}`} />
+          <span className="flex-1 min-w-0">
+            <span className="font-semibold block truncate">
+              {m.from_name || m.from_email}
+              <span className="font-normal text-[#777]"> · {m.direction}
+                {" · "}{when(m.received_at || m.sent_at || m.created_at)}</span>
+            </span>
+            <span className="block text-[#555] line-clamp-2">
+              {m.snippet || m.body_text.slice(0, 160)}</span>
+          </span>
+        </label>)}
+        {!selectable.length && <p className="text-sm text-[#777]">
+          No messages in this thread yet.</p>}
+      </div>
+    </div>}
+
+    {state === "loading" && <p className="text-sm text-[#555] mt-2.5">
+      Reading the {mode === "full" ? "full thread" : "selected messages"}…
+      your form entries are untouched.</p>}
+    {state === "error" && <div role="alert"
+      className="text-sm text-[#B91C1C] bg-[#FEF2F2] rounded-xl px-3 py-2 mt-2.5">
+      AI summary failed: {error}. Your form entries are kept — try again or
+      write the description yourself.</div>}
+    {state === "not_configured" && <div
+      className="text-sm bg-[#FEF3C7] rounded-xl px-3 py-2.5 mt-2.5">
+      <span className="font-semibold text-[#92400E]">
+        AI is not configured</span>
+      <span className="text-[#555]"> — no summary was generated. An
+        Owner/Admin can enable it in Settings → AI (OpenRouter key in the
+        backend .env).{excerpt
+          ? " You can insert a plain excerpt of the thread instead." : ""}</span>
+      {excerpt && <button type="button" className="btn-ghost text-sm mt-2 block"
+        onClick={() => applyText(excerpt)}>Insert excerpt</button>}
+    </div>}
+    {state === "done" && !pending && <p className="text-sm text-[#007A38] mt-2.5">
+      Summary added to the description{info ? ` (${info})` : ""} — edit it
+      freely before creating the deal.</p>}
+    {pending && <div className="text-sm bg-white border border-[#E5E7EB] rounded-xl px-3 py-2.5 mt-2.5">
+      <span className="font-semibold">Description already has text.</span>
+      <span className="text-[#555]"> Replace it with the generated text, or
+        append below it?</span>
+      <div className="flex flex-wrap gap-2 mt-2">
+        <button type="button" className="btn-primary text-sm !py-1.5"
+          onClick={() => { setDescription(pending); setPending(null); }}>
+          Replace</button>
+        <button type="button" className="btn-ghost text-sm !py-1.5"
+          onClick={() => {
+            setDescription(description.replace(/\s+$/, "") + "\n\n" + pending);
+            setPending(null); }}>Append</button>
+        <button type="button" className="btn-ghost text-sm !py-1.5"
+          onClick={() => setPending(null)}>Keep mine</button>
+      </div>
+    </div>}
   </div>;
 }
 

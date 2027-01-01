@@ -423,3 +423,13 @@ state until hidden; never persisted in frontend storage.
   in both modes. Empty states: no pipeline (create prompt), no stages,
   zero leads (greyed bands + Add leads), entered-zero hint to switch to
   snapshot, single-stage note. No chart library for the funnel (CSS/SVG).
+
+## Inbox add-to-pipeline + deal description (2027-01-01)
+
+- Shared DealForm (Pipeline, contact, Inbox) with description, auto-
+  selected single/default pipeline/stage/product/company/owner, all
+  editable. Inbox "Add to pipeline" prefilled from thread, duplicate
+  warning with open-existing/create-anyway, success toast Open deal.
+- AI thread summary in the form: full thread or selected messages,
+  fills editable description; not-configured state inserts excerpt.
+  Deal cards/drawer show/edit description.
