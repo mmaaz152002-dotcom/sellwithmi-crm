@@ -8,7 +8,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from .config import get_settings, validate_settings
 from .routers import (admin_logs, ai, analytics, auth, automations, businesses,
                       contacts, deals, email, email_connections, email_design, finance,
-                      inbox, projects, productivity, public_api)
+                      inbox, mcp, projects, productivity, public_api)
 from .system_log_service import log_system_event, log_warning
 
 settings = get_settings()
@@ -24,7 +24,8 @@ for _p in _problems:
 app = FastAPI(title=settings.app_name, version="1.0.0", docs_url=None if settings.environment=="production" else "/docs", redoc_url=None)
 app.add_middleware(CORSMiddleware, allow_origins=settings.cors_list, allow_credentials=True,
                    allow_methods=["GET","POST","PATCH","PUT","DELETE","OPTIONS"],
-                   allow_headers=["Authorization","Content-Type","X-Requested-With","X-API-Key","Idempotency-Key"])
+                   allow_headers=["Authorization","Content-Type","X-Requested-With","X-API-Key","Idempotency-Key","Mcp-Session-Id","Mcp-Protocol-Version"],
+                   expose_headers=["Mcp-Session-Id","X-Request-ID"])
 
 # Phase 14: in-memory rate limits (per process; Redis in multi-instance prod).
 _hits: dict[str, deque] = defaultdict(deque)
@@ -101,7 +102,7 @@ PUBLIC_MUTATIONS = {"/api/v1/auth/login","/api/v1/auth/register","/api/v1/auth/p
                     "/api/v1/auth/password-reset/confirm","/api/v1/auth/invite/accept","/api/v1/auth/refresh","/api/v1/auth/2fa/verify"}
 @app.middleware("http")
 async def csrf_guard(request: Request, call_next):
-    if request.method in {"POST","PATCH","PUT","DELETE"} and request.url.path not in PUBLIC_MUTATIONS and not request.url.path.startswith("/api/v1/public/") and not request.url.path.startswith("/api/public/"):
+    if request.method in {"POST","PATCH","PUT","DELETE"} and request.url.path not in PUBLIC_MUTATIONS and not request.url.path.startswith("/api/v1/public/") and not request.url.path.startswith("/api/public/") and request.url.path != "/mcp":
         if request.cookies.get("access_token") and request.headers.get("x-requested-with") != "XMLHttpRequest":
             return JSONResponse({"error": {"code": "csrf", "message": "Missing X-Requested-With header"}}, status_code=403)
     return await call_next(request)
@@ -171,3 +172,4 @@ app.include_router(projects.router)
 app.include_router(ai.router)
 app.include_router(productivity.router)
 app.include_router(public_api.router)
+app.include_router(mcp.router)

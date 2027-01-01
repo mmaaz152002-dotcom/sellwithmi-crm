@@ -8,6 +8,7 @@ import {
   visibleSettingsTabs,
 } from "../lib/navigation";
 import LlmSettings from "../components/LlmSettings";
+import McpSettings from "../components/McpSettings";
 import { ApiSettingsSection } from "../components/ApiSettings";
 import NotificationSettings from "../components/NotificationSettings";
 import SecuritySettings from "../components/SecuritySettings";
@@ -32,7 +33,8 @@ export default function Settings() {
   const tabParam = params.get("tab");
   const tab = tabParam === "email" ? "email"
     : tabParam === "logs" ? "logs"
-    : tabParam === "llm" ? "llm" : "general";
+    : tabParam === "llm" ? "llm"
+    : tabParam === "mcp" ? "mcp" : "general";
   const setTab = (t: string) => setParams(t === "general" ? {} : { tab: t });
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
@@ -47,6 +49,7 @@ export default function Settings() {
   const showEmailTab = canSeeSettingsTab("email", businessId, memberships);
   const showLogsTab = canSeeSettingsTab("logs", businessId, memberships);
   const showLlmTab = canSeeSettingsTab("llm", businessId, memberships);
+  const showMcpTab = canSeeSettingsTab("mcp", businessId, memberships);
   const membership = currentMembership(businessId, memberships);
   const can = (permission: string) =>
     Boolean(membership && hasPermission(membership.role, permission));
@@ -94,6 +97,8 @@ export default function Settings() {
           ? "Admin error and warning logs across all businesses (Owner/Admin only)."
         : tab === "llm"
           ? "OpenRouter models per AI task — global defaults with per-business overrides."
+        : tab === "mcp"
+          ? "MCP + chatbot tools: master/group/tool toggles, approval tiers and usage."
           : isAll
             ? "Your profile, security and notifications — plus every business you can access."
             : `Your profile and security, plus ${active?.name ?? "this business"} team and integrations.`}</p></div>
@@ -118,6 +123,10 @@ export default function Settings() {
             ? <LlmSettings businessId={activeId} businesses={businesses}
                 isAll={isAll} canManage={isAdmin || can("ai.manage")} />
             : hiddenTab("LLM"))
+      : tab === "mcp"
+        ? (showMcpTab
+            ? <McpSettings businesses={businesses} />
+            : hiddenTab("MCP"))
       : <>
     {msg && <p className="text-sm bg-[#E3FAF5] rounded-xl px-4 py-3">{msg}</p>}
     <div className="grid lg:grid-cols-2 gap-4">

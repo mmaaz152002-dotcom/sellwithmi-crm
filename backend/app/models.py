@@ -1739,6 +1739,97 @@ class ImportJob(Base):
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
+
+# ---- MCP P0 + in-CRM chatbot (migration 0022) ----
+class McpSettings(Base):
+    """Singleton (singleton_key='global') master/channel switches.
+    Master defaults OFF (safe rollout, docs/MCP.md section 7.2); the
+    external/chatbot channel switches default on so enabling the master
+    switch is the single deliberate act. No secrets stored here."""
+    __tablename__ = "mcp_settings"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    singleton_key: Mapped[str] = mapped_column(String(20), unique=True, default="global")
+    enabled: Mapped[bool] = mapped_column(Boolean, default=False)  # master
+    external_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    chatbot_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
+
+class McpBusinessSettings(Base):
+    """Per-business channel overrides; null = inherit global channel switch."""
+    __tablename__ = "mcp_business_settings"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), unique=True, index=True)
+    external_enabled: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    chatbot_enabled: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
+
+class McpToolSetting(Base):
+    """Toggle/tier row for one tool OR one group, global (business_id null)
+    or per-business override. enabled/approval_tier null = inherit.
+    scope_key enforces uniqueness despite nullable columns."""
+    __tablename__ = "mcp_tool_settings"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    scope_key: Mapped[str] = mapped_column(String(160), unique=True, index=True)
+    tool_name: Mapped[str | None] = mapped_column(String(120), index=True, nullable=True)
+    group_name: Mapped[str | None] = mapped_column(String(60), index=True, nullable=True)
+    business_id: Mapped[str | None] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), index=True, nullable=True)
+    enabled: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    approval_tier: Mapped[str | None] = mapped_column(String(20), nullable=True)  # auto|confirm|admin-only
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
+
+class McpCallLog(Base):
+    """One row per tool call from either surface (external MCP or chatbot),
+    including disabled/rate-limited rejections. Args are redacted summary
+    JSON only - never raw bodies/secrets."""
+    __tablename__ = "mcp_call_logs"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    source: Mapped[str] = mapped_column(String(20), index=True)  # mcp_external|chatbot
+    tool_name: Mapped[str] = mapped_column(String(120), index=True)
+    group_name: Mapped[str | None] = mapped_column(String(60), index=True, nullable=True)
+    business_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
+    user_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
+    api_key_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
+    success: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+    error_code: Mapped[str | None] = mapped_column(String(60), index=True, nullable=True)
+    approval_tier: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    latency_ms: Mapped[int] = mapped_column(Integer, default=0)
+    args_summary: Mapped[str] = mapped_column(Text, default="{}")  # redacted JSON
+    request_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, index=True)
+
+class ChatConversation(Base):
+    """In-CRM chatbot conversation, owned by one user in one business."""
+    __tablename__ = "chat_conversations"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    business_id: Mapped[str] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), index=True)
+    title: Mapped[str] = mapped_column(String(200), default="")
+    status: Mapped[str] = mapped_column(String(30), default="active")  # active|pending_confirmation
+    pending_confirmation: Mapped[str | None] = mapped_column(Text, nullable=True)  # JSON
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
+
+class ChatMessage(Base):
+    __tablename__ = "chat_messages"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    conversation_id: Mapped[str] = mapped_column(ForeignKey("chat_conversations.id", ondelete="CASCADE"), index=True)
+    business_id: Mapped[str] = mapped_column(String(36), index=True)
+    user_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
+    role: Mapped[str] = mapped_column(String(20), index=True)  # user|assistant|tool|system
+    content: Mapped[str] = mapped_column(Text, default="")
+    tool_calls: Mapped[str] = mapped_column(Text, default="[]")  # JSON list
+    tool_call_id: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    model: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    prompt_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    completion_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    total_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    cost_microusd: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, index=True)
+
+
 # ---- Composite indexes for hot business-scoped filters (migration 0018) ----
 # Declared here so create_all (tests/load test) matches migrated Postgres.
 # Keep in sync with alembic 0018; Postgres-only pg_trgm GIN indexes live
@@ -1785,3 +1876,22 @@ COMPOSITE_INDEXES = [
     _ix("ix_campaign_recipients_business_status_sched", CampaignRecipient.__table__, "business_id", "status", "scheduled_for"),
     _ix("ix_email_events_campaign_type_created", EmailEvent.__table__, "campaign_id", "event_type", "created_at"),
 ]
+
+class McpIdempotencyRecord(Base):
+    """Stored response for MCP/chatbot write-tool idempotency keys
+    (docs/MCP.md section 2.5, migration 0023). Scoped to credential +
+    tool + business; same key + different payload = 409 conflict.
+    Response body is the tool result JSON (same policy as the public
+    API idempotency table)."""
+    __tablename__ = "mcp_idempotency_records"
+    __table_args__ = (UniqueConstraint(
+        "credential_key", "tool_name", "idempotency_key",
+        name="uq_mcp_idempotency"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
+    credential_key: Mapped[str] = mapped_column(String(120), index=True)
+    tool_name: Mapped[str] = mapped_column(String(120), index=True)
+    idempotency_key: Mapped[str] = mapped_column(String(200), index=True)
+    request_hash: Mapped[str] = mapped_column(String(64))
+    response_body: Mapped[str] = mapped_column(Text, default="{}")  # JSON
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, index=True)

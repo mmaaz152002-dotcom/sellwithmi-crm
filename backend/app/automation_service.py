@@ -537,6 +537,13 @@ def _validate_step_refs(db, business_id, steps, step_path, errors):
         def bad(field, message):
             errors.append(_err(f"{base}.{field}", field, message, here))
 
+        if kind in ("send_custom_email", "send_email") and \
+                cfg.get("sending_account_id") and not _exists(
+                    db, SendingAccount, business_id,
+                    cfg["sending_account_id"]):
+            bad("sending_account_id",
+                "Chosen sender is not available in this business — "
+                "pick another sender or use the business default")
         if kind in ("add_tag", "remove_tag"):
             if not (cfg.get("tag_id") or cfg.get("tag_name")):
                 bad("tag_name", "Choose a tag")
@@ -560,6 +567,14 @@ def _validate_step_refs(db, business_id, steps, step_path, errors):
         elif kind == "update_score":
             if cfg.get("score") is None and not cfg.get("delta"):
                 bad("delta", "Set a score change (delta) or an absolute score")
+            elif cfg.get("score") is not None and not (
+                    isinstance(cfg["score"], (int, float))
+                    and 0 <= cfg["score"] <= 100):
+                bad("score", "Score must be between 0 and 100")
+            elif cfg.get("delta") is not None and not (
+                    isinstance(cfg["delta"], (int, float))
+                    and -100 <= cfg["delta"] <= 100):
+                bad("delta", "Score change must be between -100 and 100")
         elif kind == "assign_owner":
             user_id = cfg.get("user_id") or cfg.get("owner_user_id")
             if not user_id:
@@ -577,6 +592,11 @@ def _validate_step_refs(db, business_id, steps, step_path, errors):
                     business_id=business_id, key=cfg["key"]).first():
                 bad("key", "Custom field not found in this business")
         elif kind == "create_deal":
+            if cfg.get("owner_user_id") and not _exists(
+                    db, Membership, business_id,
+                    user_id=cfg["owner_user_id"]):
+                bad("owner_user_id",
+                    "Deal owner is not a member of this business")
             pipeline = None
             if cfg.get("pipeline_id") or cfg.get("pipeline_name"):
                 q = db.query(Pipeline).filter_by(business_id=business_id)
@@ -646,6 +666,13 @@ def _validate_step_refs(db, business_id, steps, step_path, errors):
             if cfg.get("user_id") and not _exists(
                     db, Membership, business_id, user_id=cfg["user_id"]):
                 bad("user_id", "Assignee is not a member of this business")
+            if cfg.get("priority") and cfg["priority"] not in (
+                    "low", "normal", "high", "urgent"):
+                bad("priority", "Unknown task priority")
+            due = cfg.get("due_in_days")
+            if due is not None and not (
+                    isinstance(due, (int, float)) and 0 <= due <= 365):
+                bad("due_in_days", "Due in days must be between 0 and 365")
         elif kind == "send_custom_email":
             if not cfg.get("subject"):
                 bad("subject", "Write a subject for the custom email")
@@ -682,6 +709,11 @@ def _validate_step_refs(db, business_id, steps, step_path, errors):
             if cfg.get("user_id") and not _exists(
                     db, Membership, business_id, user_id=cfg["user_id"]):
                 bad("user_id", "Notification target is not a member of this business")
+            elif not cfg.get("user_id") and cfg.get("target") not in (
+                    None, "", "owner", "managers", "user"):
+                bad("target", "Unknown notification target")
+            elif cfg.get("target") == "user" and not cfg.get("user_id"):
+                bad("user_id", "Choose who to notify")
         elif kind == "wait":
             mode = cfg.get("mode") or "delay"
             if mode == "delay":
@@ -735,6 +767,14 @@ def _validate_step_refs(db, business_id, steps, step_path, errors):
         elif kind == "webhook":
             if not cfg.get("url"):
                 bad("url", "Enter the webhook URL")
+        elif kind == "ai":
+            action = cfg.get("action") or cfg.get("ai_action") or "summarize"
+            if action not in ("summarize", "classify", "draft"):
+                bad("action", "Unknown AI action")
+            elif action == "draft" and not (
+                    cfg.get("template_text") or cfg.get("goal")):
+                bad("template_text",
+                    "Give the AI a template text or a goal to draft from")
         elif kind == "branch":
             if _conditions_empty(cfg.get("conditions")):
                 bad("conditions", "Add at least one condition to this split")
@@ -1451,15 +1491,25 @@ def _execute_action(db, automation, run, step, context, actor_id, depth):
             send = EmailSend(business_id=business_id, sending_account_id=account.id,
                              email_identity_id=account.email_identity_id,
                              contact_business_id=cb.id, to_email=cb.contact.email,
-                             subject=(template.subject if template else cfg.get("subject") or ""),
+                             subject=(cfg.get("subject_override")
+                                      or (template.subject if template
+                                          else cfg.get("subject") or "")),
                              status="queued", dedupe_key=dedupe)
             db.add(send); db.flush()
             db.add(EmailJob(business_id=business_id, job_type="automation_email",
                             payload=json.dumps({"send_id": send.id,
                                                 "template_id": template.id if template else None,
-                                                "subject": cfg.get("subject"),
-                                                "body_html": cfg.get("body_html"),
-                                                "body_text": cfg.get("body_text"),
+                                                # A chosen template is
+                                                # authoritative: stale custom
+                                                # subject/body left in config
+                                                # must never override it.
+                                                # Only an explicit
+                                                # subject_override may.
+                                                "subject": (cfg.get("subject_override")
+                                                            if template
+                                                            else cfg.get("subject")),
+                                                "body_html": None if template else cfg.get("body_html"),
+                                                "body_text": None if template else cfg.get("body_text"),
                                                 "user_id": automation.created_by_user_id}),
                             dedupe_key=dedupe, status="pending", run_at=now()))
         return {"queued_send_id": send.id, "to": cb.contact.email}

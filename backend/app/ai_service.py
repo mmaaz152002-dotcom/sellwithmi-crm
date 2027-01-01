@@ -501,6 +501,103 @@ def call_ai_with_meta(db, business_id, user_id, task, user_prompt,
     raise AiError("AI returned invalid structured output")
 
 
+def has_transport() -> bool:
+    """True when a fake transport is injected (tests) - lets callers treat
+    AI as configured without a real key."""
+    return _TRANSPORT is not None
+
+
+def call_chat_tools(db, business_id, user_id, messages, tools,
+                    task="copilot"):
+    """Tool-calling chat completion (chatbot). Same limits/budget/usage
+    logging as structured calls; payload carries `tools` and the response
+    may carry `tool_calls`. Fallback model tried once on transport
+    failure. Returns {content, tool_calls:[{id,name,arguments:dict}],
+    model, usage:{prompt_tokens,completion_tokens,total_tokens},
+    cost_microusd, latency_ms, fallback_used}. Caller commits."""
+    _check_limits(db, business_id, user_id)
+    config = resolve_task_config(db, business_id, task)
+    if not config["enabled"]:
+        raise AiNotConfigured(f"AI task '{task}' is disabled in LLM settings")
+    cfg = get_settings()
+    transport = _TRANSPORT or _default_transport
+    headers = _auth_headers()
+    models = [config["model"]]
+    fallback = config.get("fallback_model")
+    if fallback and fallback != config["model"]:
+        models.append(fallback)
+    last_error = None
+    for index, model in enumerate(models):
+        payload = {"model": model, "messages": messages,
+                   "temperature": config["temperature"]}
+        if tools:
+            payload["tools"] = tools
+            payload["tool_choice"] = "auto"
+        if config.get("max_tokens"):
+            payload["max_tokens"] = config["max_tokens"]
+        started = time.monotonic()
+        response, transport_error = None, None
+        for retry in range(cfg.ai_max_retries + 1):
+            try:
+                response = transport(payload, headers, cfg.ai_timeout_seconds)
+                transport_error = None
+                break
+            except Exception as exc:  # never log key/prompt
+                transport_error = exc
+                if retry < cfg.ai_max_retries:
+                    time.sleep(min(0.5 * (2 ** retry), 2.0))
+        latency = int((time.monotonic() - started) * 1000)
+        if transport_error is not None:
+            _log(db, business_id, user_id, task, model, {}, "error",
+                 latency, type(transport_error).__name__)
+            last_error = transport_error
+            continue
+        usage = response.get("usage") if isinstance(response, dict) else {}
+        try:
+            message = response["choices"][0]["message"]
+        except (KeyError, IndexError, TypeError) as exc:
+            _log(db, business_id, user_id, task, model, usage,
+                 "invalid_output", latency, type(exc).__name__)
+            raise AiError("AI returned an invalid chat response")
+        cost = _log(db, business_id, user_id, task, model, usage, "ok",
+                    latency)
+        tool_calls = []
+        for call in message.get("tool_calls") or []:
+            fn = (call or {}).get("function") or {}
+            raw_args = fn.get("arguments")
+            if isinstance(raw_args, str):
+                try:
+                    arguments = json.loads(raw_args) if raw_args else {}
+                except ValueError:
+                    arguments = {}
+            elif isinstance(raw_args, dict):
+                arguments = raw_args
+            else:
+                arguments = {}
+            if not isinstance(arguments, dict):
+                arguments = {}
+            tool_calls.append({
+                "id": str(call.get("id") or f"call_{len(tool_calls)}"),
+                "name": str(fn.get("name") or ""),
+                "arguments": arguments})
+        usage = usage or {}
+        return {"content": message.get("content") or "",
+                "tool_calls": tool_calls, "model": model,
+                "usage": {
+                    "prompt_tokens": int(usage.get("prompt_tokens") or 0),
+                    "completion_tokens": int(
+                        usage.get("completion_tokens") or 0),
+                    "total_tokens": int(usage.get("total_tokens") or 0)},
+                "cost_microusd": cost, "latency_ms": latency,
+                "fallback_used": index > 0}
+    log_system_event(db, level="error", source="ai",
+                     message=f"AI chat request failed (task={task}): "
+                             f"{last_error}",
+                     exc=last_error, business_id=business_id,
+                     user_id=user_id, context={"task": task})
+    raise AiError("AI provider request failed")
+
+
 def call_ai(db, business_id, user_id, task, user_prompt, schema: type[BaseModel]):
     """Structured call with retry/backoff + one repair retry. Returns schema."""
     result, _meta = call_ai_with_meta(db, business_id, user_id, task,
@@ -709,7 +806,8 @@ def _contact_context(db, cb: ContactBusiness | None) -> dict:
                    "next_action": d.next_action} for d in deals]}
 
 
-def suggested_reply(db, conv: Conversation, user_id, tone="friendly") -> dict:
+def suggested_reply(db, conv: Conversation, user_id, tone="friendly",
+                    instruction="") -> dict:
     settings = get_ai_settings(db, conv.business_id)
     if not settings.suggested_replies:
         raise AiNotConfigured("Suggested replies disabled for this business")
@@ -723,6 +821,8 @@ def suggested_reply(db, conv: Conversation, user_id, tone="friendly") -> dict:
         f"Draft a reply email in a {tone} tone for business "
         f"{business.name if business else ''}. Human will edit/send; do not "
         "claim actions were taken. Return JSON subject, body_text, tone.\n"
+        + (f"Sender instruction (from the human, follow it): "
+           f"{instruction[:2000]}\n" if instruction else "")
         + untrusted("contact_context", _contact_context(db, cb)) + "\n"
         + untrusted("thread", thread))
     result = call_ai(db, conv.business_id, user_id, "reply", prompt,

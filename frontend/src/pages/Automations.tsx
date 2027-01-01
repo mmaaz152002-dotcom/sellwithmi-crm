@@ -4,12 +4,13 @@ import { Copy, Pause, Play, Plus, Trash2, X, Zap } from "lucide-react";
 import { api, type Paginated } from "../lib/api";
 import { useAuth } from "../lib/auth";
 import AutomationCanvas from "../components/AutomationCanvas";
+import type { Conditions } from "../lib/automationGraph";
 
-type Step = { type: string; config: Record<string, any> };
+type Step = { type: string; config: Record<string, unknown> };
 type Automation = { id: string; name: string; description?: string; status: string;
-  trigger_type: string; trigger_config: Record<string, any>;
-  triggers?: { trigger_type: string; trigger_config: Record<string, any> }[];
-  conditions: { match?: string; conditions?: any[] }; steps: Step[];
+  trigger_type: string; trigger_config: Record<string, unknown>;
+  triggers?: { trigger_type: string; trigger_config: Record<string, unknown> }[];
+  conditions: Conditions; steps: Step[];
   reentry_policy: string; cooldown_days: number; is_template: boolean;
   template_key?: string; source?: string; webhook_path: string;
   stats: { runs: number; completed: number; failed: number; waiting: number;
@@ -17,7 +18,7 @@ type Automation = { id: string; name: string; description?: string; status: stri
 type Run = { id: string; automation_id: string; automation_name?: string; status: string;
   trigger_type: string; dry_run: boolean; error?: string; started_at?: string;
   steps?: { step_index: number; step_type: string; status: string; attempts: number;
-    detail?: any; error?: string }[] };
+    detail?: Record<string, unknown>; error?: string }[] };
 type Template = { key: string; name: string; description: string; trigger_type: string };
 
 const badge = (s: string) => ["active", "completed", "goal_met"].includes(s)
@@ -81,17 +82,27 @@ export default function AutomationsPage() {
 function ProcessButtons({ businessId }: { businessId: string }) {
   const qc = useQueryClient(); const [msg, setMsg] = useState("");
   const run = useMutation({
-    mutationFn: (path: string) => api.post<any>(`/api/v1/businesses/${businessId}/automations/${path}`),
-    onSuccess: (r) => { setMsg(JSON.stringify(r)); qc.invalidateQueries({ queryKey: ["automations"] }); },
+    mutationFn: (path: string) => api.post<{ processed?: unknown[]; runs?: unknown[] }>(
+      `/api/v1/businesses/${businessId}/automations/${path}`),
+    onSuccess: (r, path) => {
+      const n = (r.processed ?? r.runs ?? []).length;
+      setMsg(path === "process-due"
+        ? n ? `Resumed ${n} waiting enrollment${n === 1 ? "" : "s"}.`
+            : "No waits were due."
+        : n ? `Scans started ${n} run${n === 1 ? "" : "s"}.`
+            : "Scans ran — nothing matched.");
+      qc.invalidateQueries({ queryKey: ["automations"] }); },
     onError: (e) => setMsg(e instanceof Error ? e.message : "Failed") });
   return <div className="text-right">
-    <div className="flex gap-2">
+    <div className="flex gap-2 flex-wrap">
       <button className="btn-ghost" disabled={run.isPending}
+        title="Resume enrollments whose wait finished (the worker also does this automatically)"
         onClick={() => run.mutate("process-due")}>Process due waits</button>
       <button className="btn-ghost" disabled={run.isPending}
+        title="Check trial-ending, renewal, overdue-invoice and no-reply triggers now"
         onClick={() => run.mutate("run-scans")}>Run scheduled scans</button>
     </div>
-    {msg && <p className="text-xs text-[#555] mt-1 max-w-md break-all">{msg}</p>}
+    {msg && <p className="text-xs text-[#555] mt-1 max-w-md" role="status">{msg}</p>}
   </div>;
 }
 
@@ -114,10 +125,12 @@ function AutomationList({ businessId, onEdit }: { businessId: string;
       ? `Cannot publish yet: ${e.message} — open the builder to fix it.` : "Failed") });
   const clone = useMutation({
     mutationFn: (a: Automation) => api.post(`/api/v1/businesses/${businessId}/automations/${a.id}/clone`),
-    onSuccess: invalidate });
+    onSuccess: () => { setToggleErr(""); invalidate(); },
+    onError: (e) => setToggleErr(e instanceof Error ? e.message : "Clone failed") });
   const remove = useMutation({
     mutationFn: (a: Automation) => api.del(`/api/v1/businesses/${businessId}/automations/${a.id}`),
-    onSuccess: invalidate });
+    onSuccess: () => { setToggleErr(""); invalidate(); },
+    onError: (e) => setToggleErr(e instanceof Error ? e.message : "Delete failed") });
   if (list.isLoading) return <p className="mt-6 text-sm">Loading automations…</p>;
   if (list.error) return <p className="mt-6 text-sm text-[#B91C1C]">{String(list.error)}</p>;
   return <div className="mt-5">
@@ -170,7 +183,13 @@ function Templates({ businessId, onCloned }: { businessId: string;
       api.post<Automation>(`/api/v1/businesses/${businessId}/automations/templates/${key}/clone`),
     onSuccess: (a) => { qc.invalidateQueries({ queryKey: ["automations"] }); onCloned(a); } });
   if (meta.isLoading) return <p className="mt-6 text-sm">Loading templates…</p>;
+  if (meta.error) return <p className="mt-6 text-sm text-[#B91C1C]">
+    Could not load templates. Reload the page to retry.</p>;
+  if (!meta.data?.templates.length) return <div className="card p-8 text-center mt-5">
+    <p className="font-semibold">No templates available</p></div>;
   return <div className="grid gap-4 mt-5 md:grid-cols-2">
+    {clone.isError && <p className="text-sm text-[#B91C1C] md:col-span-2">
+      {clone.error instanceof Error ? clone.error.message : "Clone failed"}</p>}
     {meta.data?.templates.map(t => <div key={t.key} className="card p-5">
       <p className="font-semibold">{t.name}</p>
       <p className="text-sm text-[#555] mt-1">{t.description}</p>
@@ -186,6 +205,8 @@ function Runs({ businessId }: { businessId: string }) {
   const runs = useAuto<Run[]>(businessId, "runs", "automation-runs?limit=100");
   const [open, setOpen] = useState<string | null>(null);
   if (runs.isLoading) return <p className="mt-6 text-sm">Loading runs…</p>;
+  if (runs.error) return <p className="mt-6 text-sm text-[#B91C1C]">
+    Could not load run history. Reload the page to retry.</p>;
   if (!runs.data?.length) return <div className="card p-8 text-center mt-5">
     <p className="font-semibold">No runs yet</p>
     <p className="text-sm text-[#555]">Activate an automation or use Test / enroll.</p></div>;
@@ -215,8 +236,12 @@ function Runs({ businessId }: { businessId: string }) {
 
 function TestEnroll({ businessId, automation, onClose }: { businessId: string;
   automation: Automation; onClose: () => void }) {
-  const contacts = useQuery({ queryKey: ["contacts", businessId],
-    queryFn: async () => (await api.get<Paginated<any>>(`/api/v1/businesses/${businessId}/contacts?page_size=100`)).items });
+  const [search, setSearch] = useState("");
+  const contacts = useQuery({ queryKey: ["contacts", businessId, search],
+    queryFn: async () => (await api.get<Paginated<{ id: string;
+      name?: string; email?: string }>>(
+      `/api/v1/businesses/${businessId}/contacts?page_size=100`
+      + (search ? `&search=${encodeURIComponent(search)}` : ""))).items });
   const [contactId, setContactId] = useState("");
   const [result, setResult] = useState<Run | null>(null);
   const [err, setErr] = useState("");
@@ -227,18 +252,30 @@ function TestEnroll({ businessId, automation, onClose }: { businessId: string;
     onSuccess: (r) => { setResult(r); setErr(""); },
     onError: (e) => setErr(e instanceof Error ? e.message : "Failed") });
   return <Modal title={`Test / enroll — ${automation.name}`} onClose={onClose}>
+    <Field label="Search contacts">
+      <input className="input" value={search} placeholder="Name or email…"
+        onChange={e => setSearch(e.target.value)} /></Field>
     <Field label="Contact">
       <select className="input" value={contactId} onChange={e => setContactId(e.target.value)}>
         <option value="">No contact (context-free)</option>
-        {contacts.data?.map((c: any) =>
-          <option key={c.id} value={c.id}>{c.name || c.email || c.id}</option>)}
+        {contacts.data?.map(c =>
+          <option key={c.id} value={c.id}>
+            {c.name || c.email || c.id}{c.name && c.email ? ` (${c.email})` : ""}</option>)}
       </select></Field>
+    {contacts.isError && <p className="text-sm text-[#B91C1C] mt-2">
+      Could not load contacts.</p>}
+    {!contacts.isLoading && !contacts.data?.length &&
+      <p className="text-sm text-[#555] mt-2">No contacts match — dry-run
+        still works without one, but contact steps will report
+        “no contact in context”.</p>}
     <p className="text-xs text-[#555] mt-2">Dry-run logs would-do steps only — no tags,
       emails, deal moves, or notifications are created.</p>
     <div className="flex gap-2 mt-4">
       <button className="btn-primary" disabled={run.isPending} onClick={() => run.mutate(true)}>
         Dry-run test</button>
-      <button className="btn-ghost" disabled={run.isPending} onClick={() => run.mutate(false)}>
+      <button className="btn-ghost" disabled={run.isPending || !contactId}
+        title={contactId ? "" : "Pick a contact to enroll for real"}
+        onClick={() => run.mutate(false)}>
         Enroll for real</button>
     </div>
     {err && <p className="text-sm text-[#B91C1C] mt-3">{err}</p>}

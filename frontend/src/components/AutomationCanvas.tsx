@@ -17,16 +17,24 @@ import "@xyflow/react/dist/style.css";
 import {
   AlertCircle, ArrowDown, ArrowLeft, ArrowUp, Bell, Briefcase, Check,
   CheckSquare, CircleDot, Clock, Copy, Filter, Flag, GitBranch, ListPlus,
-  Mail, OctagonX, Pause, Play, Plus, Redo2, Repeat, SlidersHorizontal,
+  GripVertical, Mail, Maximize2, Minimize2, OctagonX, Pause, Play, Plus,
+  Redo2, Repeat, SlidersHorizontal,
   Sparkles, Tag, Trash2, TrendingUp, Trophy, Undo2, UserCheck, Webhook, X,
   Zap,
 } from "lucide-react";
 import { api } from "../lib/api";
+import { useAuth } from "../lib/auth";
+import { useAvailableIdentities } from "../lib/email";
+import {
+  PANEL_MAX, PANEL_MIN, clampPanelWidth, defaultPanelWidth,
+  isEmailEditorStep, panelStorageKey, parsePanelWidths, resolvePanelWidth,
+  type PanelWidths,
+} from "../lib/automationPanel";
 import { EmailBlockEditor } from "./EmailBlockEditor";
 import {
   ACTION_GROUPS, ACTION_TYPES, STEP_META, clone, defaultStep, deleteStep,
   duplicateStep,
-  insertStep, moveStep, pathKey, stepAt, stepsToGraph, updateStep,
+  insertStep, listAt, moveStep, pathKey, stepAt, stepsToGraph, updateStep,
   type Conditions, type GraphNode, type InsertTarget, type Step, type StepPath,
 } from "../lib/automationGraph";
 
@@ -133,9 +141,16 @@ function InsertEdge(props: EdgeProps<Edge<InsertEdgeData, "insert">>) {
 const nodeTypes = { automation: AutomationNode };
 const edgeTypes = { insert: InsertEdge };
 
-const Field = ({ label, children }: { label: string; children: React.ReactNode }) =>
-  <label className="block text-sm"><span className="font-semibold text-[#555]">{label}</span>
-    <div className="mt-1">{children}</div></label>;
+const Field = ({ label, hint, children }: { label: string; hint?: string;
+  children: React.ReactNode }) =>
+  <label className="block text-sm min-w-0"><span className="font-semibold text-[#555]">{label}</span>
+    <div className="mt-1">{children}</div>
+    {hint && <span className="block text-xs text-[#777] mt-1">{hint}</span>}</label>;
+const Hint = ({ children }: { children: React.ReactNode }) =>
+  <p className="text-xs text-[#777]">{children}</p>;
+const EmptyNote = ({ children }: { children: React.ReactNode }) =>
+  <p className="text-sm text-[#555] bg-[#F7FAF8] border border-dashed border-[#C9D2CC]
+    rounded-2xl px-3 py-2.5">{children}</p>;
 
 export default function AutomationCanvas(props: { businessId: string;
   automation: AutomationDoc | null; onClose: () => void }) {
@@ -146,6 +161,8 @@ function CanvasInner({ businessId, automation, onClose }: { businessId: string;
   automation: AutomationDoc | null; onClose: () => void }) {
   const qc = useQueryClient();
   const flow = useReactFlow();
+  const { me } = useAuth();
+  const userId = me?.user.id || null;
   const [id, setId] = useState<string | null>(automation?.id || null);
   const [status, setStatus] = useState(automation?.status || "draft");
   const [doc, setDoc] = useState<Doc>(() => ({
@@ -162,6 +179,29 @@ function CanvasInner({ businessId, automation, onClose }: { businessId: string;
     cooldown_days: automation?.cooldown_days ?? 30,
   }));
   const [selection, setSelection] = useState<Selection | null>(null);
+  /* Node-config panel: drag-resizable, normal + wide (email editor)
+   * widths remembered per user; email steps open wide by default and
+   * can expand to full screen. Phones get a bottom sheet (CSS below). */
+  const [panelWidths, setPanelWidths] = useState<PanelWidths>(
+    () => parsePanelWidths(null));
+  const [panelExpanded, setPanelExpanded] = useState(false);
+  const [viewportW, setViewportW] = useState(
+    () => typeof window === "undefined" ? 1440 : window.innerWidth);
+  useEffect(() => {
+    const onResize = () => setViewportW(window.innerWidth);
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+  useEffect(() => { // load this user's remembered widths once known
+    if (!userId) return;
+    try { setPanelWidths(parsePanelWidths(
+      localStorage.getItem(panelStorageKey(userId)))); } catch { /* ignore */ }
+  }, [userId]);
+  useEffect(() => {
+    if (!userId) return;
+    try { localStorage.setItem(panelStorageKey(userId),
+      JSON.stringify(panelWidths)); } catch { /* ignore */ }
+  }, [panelWidths, userId]);
   const [insertTarget, setInsertTarget] = useState<InsertTarget | null>(null);
   const [errors, setErrors] = useState<ValidationError[]>([]);
   const [saveState, setSaveState] = useState<"saved" | "unsaved" | "saving" | "error">("saved");
@@ -307,6 +347,11 @@ function CanvasInner({ businessId, automation, onClose }: { businessId: string;
         c.form_name ? `form “${String(c.form_name)}”` : "",
         c.stage_name ? `stage “${String(c.stage_name)}”` : "",
         c.event_name ? String(c.event_name) : "",
+        c.list_name ? `list “${String(c.list_name)}”` : "",
+        c.product_name ? String(c.product_name) : "",
+        c.campaign_name ? `campaign “${String(c.campaign_name)}”` : "",
+        c.sequence_name ? `sequence “${String(c.sequence_name)}”` : "",
+        c.lifecycle_stage ? `→ ${String(c.lifecycle_stage)}` : "",
         c.days_before ? `${String(c.days_before)} days before` : "",
         c.days ? `after ${String(c.days)} days` : ""].filter(Boolean).join(" · ");
     };
@@ -362,6 +407,7 @@ function CanvasInner({ businessId, automation, onClose }: { businessId: string;
     const onKey = (e: KeyboardEvent) => {
       const t = e.target as HTMLElement;
       if (t.closest("input,textarea,select,[contenteditable]")) return;
+      if (e.key === "Escape" && panelExpanded) { setPanelExpanded(false); return; }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
         e.preventDefault(); if (e.shiftKey) redo(); else undo();
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "y") {
@@ -375,16 +421,44 @@ function CanvasInner({ businessId, automation, onClose }: { businessId: string;
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [undo, redo, selection, patchDoc]);
+  }, [undo, redo, selection, patchDoc, panelExpanded]);
 
   const selectedStep = selection?.kind === "step" ? stepAt(doc.steps, selection.path) : null;
+  const siblingCount = selection?.kind === "step"
+    ? (listAt(doc.steps, selection.path.slice(0, -1))?.length || 0) : 0;
+  const selectedIndex = selection?.kind === "step"
+    ? Number(selection.path.at(-1)) : 0;
+  const emailPanel = selection?.kind === "step"
+    && isEmailEditorStep(selectedStep?.type,
+      selectedStep?.config as Record<string, unknown>);
+  const panelWidth = resolvePanelWidth(panelWidths, emailPanel, viewportW);
+  const setPanelWidth = (width: number) => setPanelWidths((w) => ({
+    ...w, [emailPanel ? "email" : "normal"]:
+      clampPanelWidth(width, viewportW) }));
+  const resetPanelWidth = () => setPanelWidth(defaultPanelWidth(emailPanel));
+  const startPanelDrag = (e: React.PointerEvent) => {
+    e.preventDefault();
+    const startX = e.clientX, startW = panelWidth;
+    const move = (ev: PointerEvent) =>
+      setPanelWidth(startW + (startX - ev.clientX));
+    const up = () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+      document.body.style.cursor = ""; document.body.style.userSelect = "";
+    };
+    document.body.style.cursor = "col-resize";
+    document.body.style.userSelect = "none";
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+  };
+  useEffect(() => { if (!emailPanel) setPanelExpanded(false); }, [emailPanel]);
 
   return <div className="fixed inset-0 z-40 bg-[#F7F7F7] flex flex-col" role="dialog"
       aria-label="Automation builder">
     <header className="flex flex-wrap items-center gap-2 px-4 py-3 bg-white border-b border-[#E5E7EB]">
       <button className="btn-ghost !px-3" onClick={() => void close()} aria-label="Back to automations">
         <ArrowLeft size={16} /></button>
-      <input className="input !w-64 font-semibold" value={doc.name} aria-label="Automation name"
+      <input className="input !w-64 max-sm:!w-40 font-semibold" value={doc.name} aria-label="Automation name"
         onChange={(e) => patchDoc({ name: e.target.value }, "name")} />
       <span className={`px-2.5 py-1 rounded-full text-xs font-semibold capitalize
         ${status === "active" ? "bg-[#E3FAF5] text-[#007A38]" : "bg-[#FEF3C7] text-[#92400E]"}`}>
@@ -445,15 +519,48 @@ function CanvasInner({ businessId, automation, onClose }: { businessId: string;
             setInsertTarget(null);
           }} />}
       </div>
-      {selection && <aside className="w-[360px] max-w-[92vw] bg-white border-l border-[#E5E7EB]
-          overflow-y-auto p-4 shrink-0" aria-label="Node settings">
-        <div className="flex items-center justify-between mb-3">
-          <h2 className="font-semibold">
+      {selection && <aside aria-label="Node settings"
+          style={panelExpanded ? undefined : { width: panelWidth }}
+          className={panelExpanded
+            ? "fixed inset-0 z-50 bg-white overflow-y-auto p-4 sm:p-6"
+            : `relative bg-white border-l border-[#E5E7EB] overflow-y-auto p-4 shrink-0
+               max-sm:!w-full max-sm:fixed max-sm:inset-x-0 max-sm:bottom-0
+               max-sm:max-h-[82dvh] max-sm:z-30 max-sm:border-t max-sm:border-l-0
+               max-sm:rounded-t-[20px] max-sm:shadow-2xl`}>
+        {!panelExpanded && <div role="separator" aria-orientation="vertical"
+          aria-label="Resize settings panel (drag, arrow keys, double-click to reset)"
+          aria-valuemin={PANEL_MIN} aria-valuemax={PANEL_MAX}
+          aria-valuenow={panelWidth} tabIndex={0}
+          title="Drag to resize · double-click to reset"
+          onPointerDown={startPanelDrag} onDoubleClick={resetPanelWidth}
+          onKeyDown={(e) => {
+            if (e.key === "ArrowLeft") { e.preventDefault(); setPanelWidth(panelWidth + 24); }
+            else if (e.key === "ArrowRight") { e.preventDefault(); setPanelWidth(panelWidth - 24); }
+            else if (e.key === "Home") { e.preventDefault(); resetPanelWidth(); }
+          }}
+          className="max-sm:hidden absolute left-0 top-0 bottom-0 w-2.5 -ml-1 z-10
+            cursor-col-resize touch-none group grid place-items-center
+            focus-visible:outline-2 focus-visible:outline-[#00B14F]">
+          <span className="w-1 h-14 rounded-full bg-[#C9D2CC] group-hover:bg-[#00B14F]
+            grid place-items-center text-transparent group-hover:text-white">
+            <GripVertical size={12} /></span>
+        </div>}
+        <div className={panelExpanded ? "max-w-[1280px] mx-auto" : ""}>
+        <div className="flex items-center justify-between gap-2 mb-3">
+          <h2 className="font-semibold min-w-0 truncate">
             {selection.kind === "step"
               ? STEP_META[selectedStep?.type || ""]?.title || selectedStep?.type || "Step"
               : selection.kind === "trigger" ? "Trigger" : "Conditions"}</h2>
-          <button aria-label="Close settings" onClick={() => setSelection(null)}
-            className="p-1 hover:bg-[#F0F2F1] rounded-full"><X size={18} /></button>
+          <span className="flex items-center gap-1 shrink-0">
+            {emailPanel && <button
+              aria-label={panelExpanded ? "Exit full screen" : "Expand email editor to full screen"}
+              title={panelExpanded ? "Exit full screen (Esc)" : "Full screen"}
+              onClick={() => setPanelExpanded(!panelExpanded)}
+              className="p-1.5 hover:bg-[#F0F2F1] rounded-full">
+              {panelExpanded ? <Minimize2 size={17} /> : <Maximize2 size={17} />}</button>}
+            <button aria-label="Close settings" onClick={() => setSelection(null)}
+              className="p-1.5 hover:bg-[#F0F2F1] rounded-full"><X size={18} /></button>
+          </span>
         </div>
         {selection.kind === "step" && selectedStep ? <>
           {errorsByPath.get(pathKey(selection.path))?.map((m) =>
@@ -464,17 +571,21 @@ function CanvasInner({ businessId, automation, onClose }: { businessId: string;
               { steps: updateStep(docRef.current.steps, selection.path, step) },
               `step:${pathKey(selection.path)}`)} />
           <div className="flex flex-wrap gap-2 mt-5 pt-4 border-t border-[#E5E7EB]">
-            <button className="btn-ghost" onClick={() => {
-              const idx = Number(selection.path.at(-1));
-              patchDoc({ steps: moveStep(docRef.current.steps, selection.path, idx - 1) });
-              if (idx > 0) setSelection({ kind: "step",
-                path: [...selection.path.slice(0, -1), idx - 1] });
-            }}><ArrowUp size={14} /> Move up</button>
-            <button className="btn-ghost" onClick={() => {
-              const idx = Number(selection.path.at(-1));
-              patchDoc({ steps: moveStep(docRef.current.steps, selection.path, idx + 1) });
-              setSelection({ kind: "step", path: [...selection.path.slice(0, -1), idx + 1] });
-            }}><ArrowDown size={14} /> Move down</button>
+            <button className="btn-ghost" disabled={selectedIndex <= 0}
+              onClick={() => {
+                patchDoc({ steps: moveStep(docRef.current.steps,
+                  selection.path, selectedIndex - 1) });
+                setSelection({ kind: "step",
+                  path: [...selection.path.slice(0, -1), selectedIndex - 1] });
+              }}><ArrowUp size={14} /> Move up</button>
+            <button className="btn-ghost"
+              disabled={selectedIndex >= siblingCount - 1}
+              onClick={() => {
+                patchDoc({ steps: moveStep(docRef.current.steps,
+                  selection.path, selectedIndex + 1) });
+                setSelection({ kind: "step",
+                  path: [...selection.path.slice(0, -1), selectedIndex + 1] });
+              }}><ArrowDown size={14} /> Move down</button>
             <button className="btn-ghost" onClick={() =>
               patchDoc({ steps: duplicateStep(docRef.current.steps, selection.path) })}>
               <Copy size={14} /> Duplicate</button>
@@ -486,9 +597,12 @@ function CanvasInner({ businessId, automation, onClose }: { businessId: string;
           <p className="text-xs text-[#777] mt-3">Drag the card up/down to reorder it
             within its column.</p>
         </> : <TriggerForm businessId={businessId} doc={doc} automationId={id}
+            focus={selection.kind === "conditions" ? "conditions" : "trigger"}
+            errors={errors.filter((e) => !e.step_path).map((e) => e.message)}
             webhookPath={automation?.webhook_path}
             onChange={(patch, key) => patchDoc(patch, key)}
             onSecret={setSecret} />}
+        </div>
       </aside>}
     </div>
   </div>;
@@ -496,22 +610,39 @@ function CanvasInner({ businessId, automation, onClose }: { businessId: string;
 
 const PALETTE = ACTION_GROUPS;
 function InsertPalette({ onPick, onClose }: { onPick: (t: string) => void; onClose: () => void }) {
-  return <div className="absolute left-4 top-4 z-10 w-72 max-h-[calc(100%-2rem)] overflow-y-auto
+  const [query, setQuery] = useState("");
+  const q = query.trim().toLowerCase();
+  const groups = PALETTE.map(([group, types]) => [group, types.filter((t) =>
+    ACTION_TYPES.includes(t) && (!q || STEP_META[t].title.toLowerCase().includes(q)
+      || STEP_META[t].desc.toLowerCase().includes(q)
+      || group.toLowerCase().includes(q)))] as [string, string[]])
+    .filter(([, types]) => types.length);
+  return <div className="absolute left-4 top-4 z-10 w-80 max-w-[calc(100vw-2rem)]
+      max-h-[calc(100%-2rem)] overflow-y-auto
       bg-white rounded-2xl border border-[#E5E7EB] shadow-xl p-3" role="menu" aria-label="Add step">
     <div className="flex items-center justify-between mb-1">
       <p className="font-semibold text-sm">Add step here</p>
       <button aria-label="Close" onClick={onClose}><X size={16} /></button></div>
-    {PALETTE.map(([group, types]) => <div key={group}>
+    <input className="input !h-9" value={query} placeholder="Search actions…"
+      aria-label="Search actions" autoFocus
+      onChange={(e) => setQuery(e.target.value)} />
+    {!groups.length && <p className="text-sm text-[#555] mt-3">
+      No action matches “{query}”.</p>}
+    {groups.map(([group, types]) => <div key={group}>
       <p className="text-[11px] font-bold uppercase tracking-wide text-[#777] mt-3 mb-1">{group}</p>
-      {types.filter((t) => ACTION_TYPES.includes(t)).map((t) => {
+      {types.map((t) => {
         const Icon = ICONS[t] || Zap;
-        return <button key={t} role="menuitem" onClick={() => onPick(t)}
+        return <button key={`${group}-${t}`} role="menuitem" onClick={() => onPick(t)}
           className="w-full flex items-center gap-2.5 px-2 py-2 rounded-xl hover:bg-[#F0F7F2] text-left text-sm">
           <span className="w-8 h-8 rounded-lg grid place-items-center shrink-0"
             style={{ background: STEP_META[t].bg, color: STEP_META[t].color }}>
             <Icon size={16} /></span>
-          {group === "Deal" && t === "create_next_action"
-            ? "Deal next action" : STEP_META[t].title}</button>;
+          <span className="min-w-0">
+            <span className="block font-medium truncate">
+              {group === "Deal" && t === "create_next_action"
+                ? "Deal next action" : STEP_META[t].title}</span>
+            <span className="block text-xs text-[#777] truncate">{STEP_META[t].desc}</span>
+          </span></button>;
       })}
     </div>)}
   </div>;
@@ -538,8 +669,13 @@ function usePickers(businessId: string) {
   const members = useQuery({ queryKey: ["members", businessId], ...opts,
     queryFn: () => api.members(businessId) });
   const customFields = useQuery({ queryKey: ["custom-fields", businessId], ...opts,
-    queryFn: () => api.get<{ id: string; key: string; label: string; field_type: string }[]>(
-      `${base}/custom-fields`) });
+    queryFn: () => api.get<{ id: string; key: string; label: string;
+      field_type: string; options?: string[] }[]>(`${base}/custom-fields`) });
+  const companies = useQuery({ queryKey: ["companies", businessId], ...opts,
+    queryFn: async () => (await api.get<{ items: Named[] }>(
+      `${base}/companies?page_size=100`)).items });
+  const campaigns = useQuery({ queryKey: ["campaigns", businessId], ...opts,
+    queryFn: () => api.get<Named[]>(`${base}/email/campaigns`) });
   const forms = useQuery({ queryKey: ["forms", businessId], ...opts,
     queryFn: () => api.get<Named[]>(`${base}/forms`) });
   const products = useQuery({ queryKey: ["products", businessId], ...opts,
@@ -550,7 +686,8 @@ function usePickers(businessId: string) {
   const meta = useQuery({ queryKey: ["automations", "meta", businessId], ...opts,
     queryFn: () => api.get<{ triggers: string[]; actions: string[] }>(`${base}/automations/meta`) });
   return { tags, lists, templates, pipelines, sequences, members,
-           customFields, forms, products, exitReasons, meta };
+           customFields, forms, products, exitReasons, meta, companies,
+           campaigns };
 }
 type Pickers = ReturnType<typeof usePickers>;
 
@@ -567,8 +704,11 @@ function NamePicker({ businessId, kind, items, failed, idValue, nameValue, onPic
     onSuccess: (row) => { onPick(row.id, row.name); setDraft("");
       qc.invalidateQueries({ queryKey: [kind, businessId] }); } });
   const label = kind === "tags" ? "tag" : "list";
-  if (failed || !items) return <input className="input" value={String(nameValue || "")}
-    placeholder={`${label} name`} onChange={(e) => onPick("", e.target.value)} />;
+  if (!items && !failed) return <p className="text-sm text-[#777]">Loading {label}s…</p>;
+  if (failed || !items) return <div className="space-y-1">
+    <input className="input" value={String(nameValue || "")}
+      placeholder={`${label} name`} onChange={(e) => onPick("", e.target.value)} />
+    <Hint>Could not load {label}s — type the exact name instead.</Hint></div>;
   const current = items.find((i) => i.id === idValue)
     || items.find((i) => i.name === nameValue);
   return <div className="space-y-2">
@@ -586,69 +726,127 @@ function NamePicker({ businessId, kind, items, failed, idValue, nameValue, onPic
       <button className="btn-ghost shrink-0" disabled={!draft.trim() || create.isPending}
         onClick={() => create.mutate(draft.trim())}><Plus size={14} /> Create</button>
     </div>
+    {!items.length && <Hint>No {label}s yet — create the first one below.</Hint>}
     {create.isError && <p className="text-xs text-[#B91C1C]">
       {create.error instanceof Error ? create.error.message : "Create failed"}</p>}
   </div>;
 }
 
-function PipelineStagePicker({ pipelines, cfg, set, requirePipeline }: {
+/** Pipeline + stage picker. mode "move"/"won": the engine resolves the
+ * stage by NAME inside the deal's own pipeline at runtime, so only the
+ * stage name is stored (an id from another pipeline would fail there);
+ * lost stages are hidden for move (engine blocks them without an exit
+ * reason) and only won stages show for won. */
+function PipelineStagePicker({ pipelines, cfg, set, requirePipeline,
+    mode = "any" }: {
   pipelines?: Pipeline[]; cfg: Record<string, unknown>;
-  set: (patch: Record<string, unknown>) => void; requirePipeline?: boolean }) {
-  if (!pipelines?.length) return <div className="space-y-3">
-    <Field label="Pipeline name"><input className="input" value={String(cfg.pipeline_name || "")}
-      onChange={(e) => set({ pipeline_name: e.target.value, pipeline_id: undefined })} /></Field>
+  set: (patch: Record<string, unknown>) => void; requirePipeline?: boolean;
+  mode?: "any" | "move" | "won" }) {
+  const [browseId, setBrowseId] = useState("");
+  if (!pipelines) return <p className="text-sm text-[#777]">Loading pipelines…</p>;
+  if (!pipelines.length) return <div className="space-y-3">
+    <EmptyNote>No pipelines in this business yet — create one in Pipeline,
+      then come back. You can still type names; publishing checks them.</EmptyNote>
+    {mode === "any" && <Field label="Pipeline name">
+      <input className="input" value={String(cfg.pipeline_name || "")}
+        onChange={(e) => set({ pipeline_name: e.target.value, pipeline_id: undefined })} /></Field>}
     <Field label="Stage name"><input className="input" value={String(cfg.stage_name || "")}
       onChange={(e) => set({ stage_name: e.target.value, stage_id: undefined })} /></Field>
   </div>;
-  const pipeline = pipelines.find((p) => p.id === cfg.pipeline_id)
-    || pipelines.find((p) => p.name === cfg.pipeline_name)
-    || pipelines.find((p) => p.stages.some((st) => st.id === cfg.stage_id || st.name === cfg.stage_name));
+  const byName = mode !== "any";
+  const pipeline = pipelines.find((pl) => pl.id === browseId)
+    || pipelines.find((pl) => pl.id === cfg.pipeline_id)
+    || pipelines.find((pl) => pl.name === cfg.pipeline_name)
+    || pipelines.find((pl) => pl.stages.some(
+        (st) => st.id === cfg.stage_id || st.name === cfg.stage_name))
+    || (byName ? pipelines[0] : undefined);
+  const stages = (pipeline?.stages || []).filter((st) =>
+    mode === "move" ? !st.is_lost : mode === "won" ? st.is_won : true);
+  const stageValue = byName
+    ? (stages.find((st) => st.name === cfg.stage_name)?.id || "")
+    : String(cfg.stage_id || "");
   return <div className="space-y-3">
-    <Field label={requirePipeline ? "Pipeline" : "Pipeline (to pick a stage)"}>
+    <Field label={byName ? "Browse pipeline" : requirePipeline
+        ? "Pipeline" : "Pipeline (to pick a stage)"}
+      hint={mode === "move"
+        ? "Matched by stage name in the deal's own pipeline when it runs."
+        : mode === "won"
+          ? "Leave empty to use the Won stage of the deal's own pipeline."
+          : undefined}>
       <select className="input" value={pipeline?.id || ""}
-        onChange={(e) => { const p = pipelines.find((x) => x.id === e.target.value);
-          set({ pipeline_id: p?.id, pipeline_name: p?.name,
-                stage_id: undefined, stage_name: undefined }); }}>
-        <option value="">{requirePipeline ? "Default pipeline" : "Choose a pipeline…"}</option>
-        {pipelines.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+        onChange={(e) => {
+          setBrowseId(e.target.value);
+          if (!byName) { const pl = pipelines.find((x) => x.id === e.target.value);
+            set({ pipeline_id: pl?.id, pipeline_name: pl?.name,
+                  stage_id: undefined, stage_name: undefined }); }
+        }}>
+        {!byName && <option value="">{requirePipeline
+          ? "Default pipeline" : "Choose a pipeline…"}</option>}
+        {pipelines.map((pl) => <option key={pl.id} value={pl.id}>{pl.name}</option>)}
       </select></Field>
     <Field label="Stage">
-      <select className="input" value={String(cfg.stage_id || "")}
-        disabled={!pipeline}
-        onChange={(e) => { const st = pipeline?.stages.find((x) => x.id === e.target.value);
-          set({ stage_id: st?.id, stage_name: st?.name }); }}>
-        <option value="">{cfg.stage_name && !cfg.stage_id
-          ? `${String(cfg.stage_name)}` : "Choose a stage…"}</option>
-        {pipeline?.stages.map((st) =>
+      <select className="input" value={stageValue} disabled={!pipeline}
+        onChange={(e) => { const st = stages.find((x) => x.id === e.target.value);
+          if (byName) set({ stage_name: st?.name, stage_id: undefined,
+                            pipeline_id: undefined, pipeline_name: undefined });
+          else set({ stage_id: st?.id, stage_name: st?.name }); }}>
+        <option value="">{cfg.stage_name && !stageValue
+          ? `${String(cfg.stage_name)} (not in this pipeline)`
+          : mode === "won" ? "Won stage (automatic)"
+          : requirePipeline ? "First stage (automatic)" : "Choose a stage…"}</option>
+        {stages.map((st) =>
           <option key={st.id} value={st.id}>{st.name}{st.is_won ? " (won)" : st.is_lost ? " (lost)" : ""}</option>)}
       </select></Field>
+    {mode === "won" && pipeline && !stages.length &&
+      <EmptyNote>“{pipeline.name}” has no Won stage — the automatic Won
+        stage of the deal's pipeline will be used instead.</EmptyNote>}
   </div>;
 }
 
-const CONDITION_FIELDS: [string, string][] = [
-  ["tag", "Has tag"], ["list", "In list"],
-  ["lifecycle_stage", "Lifecycle stage"], ["lead_score", "Lead score"],
-  ["deal_stage", "Deal stage"], ["deal_value_minor", "Deal value (minor units)"],
-  ["deal_status", "Deal status"],
-  ["subscription_status", "Subscription status"],
-  ["email_activity", "Email activity"],
-  ["email_opened_count", "Email opens"], ["email_clicked_count", "Email clicks"],
-  ["email_reply_count", "Email replies"],
-  ["reply_classification", "Reply classification"],
-  ["product_owned", "Product owned"],
-  ["email_status", "Email status"], ["consent_status", "Consent status"],
-  ["source", "Source"], ["country", "Country"], ["language", "Language"],
+/* Every field backend automation_service.CONDITION_FIELDS evaluates,
+ * grouped for the picker. Id-valued fields (owner/company/pipeline) are
+ * picked by name but stored as ids, exactly as the engine compares. */
+const CONDITION_FIELD_GROUPS: [string, [string, string][]][] = [
+  ["Contact", [
+    ["tag", "Has tag"], ["list", "In list"],
+    ["lifecycle_stage", "Lifecycle stage"], ["lead_score", "Lead score"],
+    ["email_status", "Email status"], ["consent_status", "Consent status"],
+    ["source", "Source"], ["owner_user_id", "Owner"],
+    ["company_id", "Company"], ["country", "Country"], ["city", "City"],
+    ["language", "Language"], ["email", "Email address"],
+  ]],
+  ["Deal", [
+    ["deal_stage", "Deal stage"], ["pipeline_id", "Deal pipeline"],
+    ["deal_status", "Deal status"], ["probability", "Deal probability %"],
+    ["deal_value_minor", "Deal value (minor units, e.g. cents)"],
+    ["mrr_minor", "Deal MRR (minor units)"],
+    ["one_time_minor", "Deal one-time value (minor units)"],
+    ["currency", "Deal currency"],
+  ]],
+  ["Email & subscription", [
+    ["subscription_status", "Subscription status"],
+    ["product_owned", "Product owned"],
+    ["email_activity", "Email activity"],
+    ["email_sent_count", "Emails sent"], ["email_opened_count", "Email opens"],
+    ["email_clicked_count", "Email clicks"],
+    ["email_reply_count", "Email replies"],
+    ["reply_classification", "Reply classification"],
+  ]],
 ];
+const CONDITION_FIELDS = CONDITION_FIELD_GROUPS.flatMap(([, f]) => f);
 const OPS: [string, string][] = [["eq", "is"], ["ne", "is not"], ["gt", "greater than"],
   ["gte", "at least"], ["lt", "less than"], ["lte", "at most"],
   ["contains", "contains"], ["in", "is one of"], ["exists", "exists"],
   ["not_exists", "does not exist"]];
 const SUBSCRIPTION_STATUSES = ["trial", "active", "past_due", "paused",
   "cancelled", "expired"];
-const EMAIL_ACTIVITY = ["sent", "opened", "clicked", "replied", "bounced"];
+const EMAIL_ACTIVITY = ["sent", "opened", "clicked", "replied", "bounced",
+  "failed", "queued"];
+const EMAIL_STATUSES = ["subscribed", "unsubscribed", "suppressed", "pending"];
+const CONSENT_STATUSES = ["granted", "withdrawn", "denied", "pending", "unknown"];
 const NUMERIC_FIELDS = new Set(["lead_score", "deal_value_minor", "mrr_minor",
-  "email_sent_count", "email_opened_count", "email_clicked_count",
-  "email_reply_count", "probability"]);
+  "one_time_minor", "email_sent_count", "email_opened_count",
+  "email_clicked_count", "email_reply_count", "probability"]);
 
 /** Condition builder with AND/OR groups (Phase B). Value pickers for
  * tag/list/stage/product/classification/subscription/email-activity when
@@ -669,27 +867,59 @@ function ConditionRows({ value, onChange, pickers, depth = 0 }: {
     }
     return raw;
   };
-  const valueOptions = (field: string): string[] | null => {
+  const named = (items?: Named[]) =>
+    items?.map((t) => ({ value: t.name, label: t.name })) ?? null;
+  const plain = (values: string[]) =>
+    values.map((v) => ({ value: v, label: v.replaceAll("_", " ") }));
+  const valueOptions = (field: string):
+      { value: string; label: string }[] | null => {
     switch (field) {
-      case "tag": case "tags":
-        return pickers.tags.data?.map((t) => t.name) ?? null;
-      case "list": case "lists":
-        return pickers.lists.data?.map((t) => t.name) ?? null;
-      case "lifecycle_stage": case "lifecycle": return LIFECYCLES;
+      case "tag": case "tags": return named(pickers.tags.data);
+      case "list": case "lists": return named(pickers.lists.data);
+      case "lifecycle_stage": case "lifecycle": return plain(LIFECYCLES);
       case "deal_stage": case "stage_name":
         return pickers.pipelines.data
           ? [...new Set(pickers.pipelines.data.flatMap(
-              (pl) => pl.stages.map((st) => st.name)))] : null;
-      case "product_owned": case "product":
-        return pickers.products.data?.map((t) => t.name) ?? null;
+              (pl) => pl.stages.map((st) => st.name)))]
+              .map((name) => ({ value: name, label: name })) : null;
+      case "pipeline_id":
+        return pickers.pipelines.data?.map(
+          (pl) => ({ value: pl.id, label: pl.name })) ?? null;
+      case "owner_user_id":
+        return pickers.members.data?.map(
+          (m) => ({ value: m.user_id, label: `${m.name} (${m.role})` })) ?? null;
+      case "company_id":
+        return pickers.companies.data?.map(
+          (c) => ({ value: c.id, label: c.name })) ?? null;
+      case "product_owned": case "product": return named(pickers.products.data);
       case "reply_classification": case "classification":
-        return CLASSIFICATIONS;
-      case "subscription_status": return SUBSCRIPTION_STATUSES;
-      case "email_activity": return EMAIL_ACTIVITY;
-      case "deal_status": return ["open", "won", "lost", "disqualified",
-        "archived"];
-      default: return null;
+        return plain(CLASSIFICATIONS);
+      case "subscription_status": return plain(SUBSCRIPTION_STATUSES);
+      case "email_activity": return plain(EMAIL_ACTIVITY);
+      case "email_status": return plain(EMAIL_STATUSES);
+      case "consent_status": return plain(CONSENT_STATUSES);
+      case "currency": return plain(["EUR", "HUF", "USD"]);
+      case "deal_status": return plain(["open", "won", "lost",
+        "disqualified", "archived"]);
+      default: {
+        if (field.startsWith("custom.")) {
+          const def = customFields?.find((f) => `custom.${f.key}` === field);
+          if (def?.field_type === "checkbox")
+            return [{ value: "true", label: "Yes" },
+                    { value: "false", label: "No" }];
+          if (def?.options?.length) return plain(def.options);
+        }
+        return null;
+      }
     }
+  };
+  const coerceOption = (field: string, raw: string): unknown => {
+    const def = field.startsWith("custom.")
+      ? customFields?.find((f) => `custom.${f.key}` === field) : undefined;
+    if (def?.field_type === "checkbox") return raw === "true";
+    if (def?.field_type === "number" || def?.field_type === "currency")
+      return raw === "" ? "" : Number(raw);
+    return raw;
   };
   return <div className={`space-y-2 ${depth ? "border-l-2 border-[#E3FAF5] pl-3" : ""}`}>
     <div className="flex flex-wrap items-center gap-2">
@@ -710,41 +940,86 @@ function ConditionRows({ value, onChange, pickers, depth = 0 }: {
       const options = valueOptions(row.field);
       const setRow = (patch: Partial<typeof row>) =>
         setRows(rows.map((r, j) => j === i ? { ...r, ...patch } : r));
+      const listField = ["tag", "tags", "list", "lists", "product_owned",
+        "product", "subscription_status", "email_activity"].includes(row.field);
+      const allowedOps = NUMERIC_FIELDS.has(row.field)
+        ? ["eq", "ne", "gt", "gte", "lt", "lte", "in", "exists", "not_exists"]
+        : listField
+          ? ["eq", "ne", "contains", "in", "exists", "not_exists"]
+          : ["eq", "ne", "contains", "in", "exists", "not_exists"];
+      const selectedValues = (Array.isArray(row.value) ? row.value : [])
+        .map((v) => String(v));
+      const needsValue = !["exists", "not_exists"].includes(row.op)
+        && (row.value === "" || row.value == null
+          || (Array.isArray(row.value) && !row.value.length));
       return <div key={i} className="border border-[#E5E7EB] rounded-xl p-2 space-y-2">
       <div className="flex gap-2">
-        <select className="input" value={row.field} aria-label="Condition field"
-          onChange={(e) => setRow({ field: e.target.value, value: "" })}>
-          {CONDITION_FIELDS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
-          {customFields?.map((f) =>
-            <option key={f.key} value={`custom.${f.key}`}>{f.label}</option>)}
+        <select className="input min-w-0" value={row.field} aria-label="Condition field"
+          onChange={(e) => setRow({ field: e.target.value, value: "",
+            op: NUMERIC_FIELDS.has(e.target.value) ? "gte" : "eq" })}>
+          {CONDITION_FIELD_GROUPS.map(([group, fields]) =>
+            <optgroup key={group} label={group}>
+              {fields.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+            </optgroup>)}
+          {customFields?.length ? <optgroup label="Custom fields">
+            {customFields.map((f) =>
+              <option key={f.key} value={`custom.${f.key}`}>{f.label}</option>)}
+          </optgroup> : null}
           {!CONDITION_FIELDS.some(([v]) => v === row.field)
             && !customFields?.some((f) => `custom.${f.key}` === row.field)
-            && <option value={row.field}>{row.field}</option>}
+            && <option value={row.field}>{row.field} (unknown field)</option>}
         </select>
-        <button aria-label="Remove condition"
+        <button aria-label="Remove condition" className="shrink-0 p-1"
           onClick={() => setRows(rows.filter((_, j) => j !== i))}><Trash2 size={16} /></button>
       </div>
-      <div className="flex gap-2">
-        <select className="input !w-36" value={row.op} aria-label="Condition operator"
-          onChange={(e) => setRow({ op: e.target.value })}>
-          {OPS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+      <div className="flex flex-wrap gap-2">
+        <select className="input !w-36 shrink-0" value={row.op} aria-label="Condition operator"
+          onChange={(e) => setRow({ op: e.target.value,
+            value: e.target.value === "in" && !Array.isArray(row.value)
+              ? (row.value === "" || row.value == null ? [] : [row.value])
+              : e.target.value !== "in" && Array.isArray(row.value)
+                ? (row.value[0] ?? "") : row.value })}>
+          {OPS.filter(([v]) => allowedOps.includes(v) || v === row.op)
+            .map(([v, l]) => <option key={v} value={v}>
+              {listField && v === "eq" ? "includes"
+                : listField && v === "ne" ? "does not include" : l}</option>)}
         </select>
-        {!["exists", "not_exists"].includes(row.op) && (options && row.op !== "in"
-          ? <select className="input" aria-label="Condition value"
-              value={String(row.value ?? "")}
-              onChange={(e) => setRow({ value: e.target.value })}>
-              <option value="">Choose…</option>
-              {options.map((o) => <option key={o} value={o}>{o}</option>)}
-              {row.value != null && String(row.value) !== ""
-                && !options.includes(String(row.value))
-                && <option value={String(row.value)}>{String(row.value)} (not found)</option>}
-            </select>
-          : <input className="input" aria-label="Condition value"
-              value={Array.isArray(row.value) ? row.value.join(", ") : String(row.value ?? "")}
-              placeholder={row.op === "in" ? "comma, separated, values" : "value"}
-              onChange={(e) => setRow({
-                value: coerce(row.field, row.op, e.target.value) })} />)}
+        {!["exists", "not_exists"].includes(row.op) && options && row.op !== "in" &&
+          <select className="input flex-1 min-w-[140px]" aria-label="Condition value"
+            value={String(row.value ?? "")}
+            onChange={(e) => setRow({ value: coerceOption(row.field, e.target.value) })}>
+            <option value="">Choose…</option>
+            {options.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
+            {row.value != null && String(row.value) !== ""
+              && !options.some((o) => o.value === String(row.value))
+              && <option value={String(row.value)}>{String(row.value)} (not found)</option>}
+          </select>}
+        {!["exists", "not_exists"].includes(row.op) && !options &&
+          <input className="input flex-1 min-w-[140px]" aria-label="Condition value"
+            type={NUMERIC_FIELDS.has(row.field) ? "number" : "text"}
+            value={Array.isArray(row.value) ? row.value.join(", ") : String(row.value ?? "")}
+            placeholder={row.op === "in" ? "comma, separated, values" : "value"}
+            onChange={(e) => setRow({
+              value: coerce(row.field, row.op, e.target.value) })} />}
       </div>
+      {row.op === "in" && options && <div className="flex flex-wrap gap-1.5"
+          role="group" aria-label="Condition values">
+        {options.length ? options.map((o) => {
+          const on = selectedValues.includes(o.value);
+          return <button key={o.value} type="button" aria-pressed={on}
+            onClick={() => setRow({ value: on
+              ? selectedValues.filter((v) => v !== o.value)
+                  .map((v) => coerceOption(row.field, v))
+              : [...selectedValues, o.value]
+                  .map((v) => coerceOption(row.field, v)) })}
+            className={`px-2.5 py-1 rounded-full text-xs font-semibold border
+              ${on ? "bg-[#00B14F] text-white border-[#00B14F]"
+                   : "bg-white border-[#E5E7EB] hover:bg-[#F7FAF8]"}`}>
+            {o.label}</button>;
+        }) : <Hint>Nothing to choose yet in this business.</Hint>}
+      </div>}
+      {needsValue && <p className="text-xs text-[#92400E]">
+        Choose a value — an empty condition never matches as intended.</p>}
     </div>;
     })}
     {groups.map((group, gi) => <div key={gi}
@@ -761,11 +1036,163 @@ function ConditionRows({ value, onChange, pickers, depth = 0 }: {
           groups: groups.map((g, j) => j === gi ? next : g) })} />
     </div>)}
     {!rows.length && !groups.length &&
-      <p className="text-xs text-[#777]">No conditions — always matches.</p>}
+      <p className="text-xs text-[#777]">No conditions — always matches.
+        Add one above, or a group for nested AND/OR logic.</p>}
+  </div>;
+}
+
+/** Send-email step: explicit Template vs Custom mode. A chosen template
+ * is authoritative at send time (stale custom body never overrides it);
+ * only the optional subject override may replace the template subject. */
+function SendEmailForm({ businessId, cfg, set, shared, template,
+    templatesLoading, templatesFailed }: {
+  businessId: string; cfg: Record<string, unknown>;
+  set: (patch: Record<string, unknown>) => void;
+  shared: EmailTemplate[]; template?: EmailTemplate;
+  templatesLoading: boolean; templatesFailed: boolean }) {
+  const [mode, setMode] = useState<"template" | "custom">(
+    cfg.template_id || cfg.template_name ? "template" : "custom");
+  const previewText = template
+    ? (template.body_text || (template.body_html || "")
+        .replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim()) : "";
+  return <div className="space-y-3">
+    <div className="flex gap-1" role="group" aria-label="Email source">
+      {([["template", "Use a template"], ["custom", "Write custom email"]] as const)
+        .map(([value, label]) =>
+          <button key={value} type="button" aria-pressed={mode === value}
+            onClick={() => { setMode(value);
+              if (value === "custom") set({ template_id: undefined,
+                template_name: undefined, subject_override: undefined }); }}
+            className={`px-3 py-1.5 rounded-full text-sm font-semibold border
+              ${mode === value ? "bg-[#2E2E2E] text-white border-[#2E2E2E]"
+                               : "bg-white border-[#E5E7EB] hover:bg-[#F7FAF8]"}`}>
+            {label}</button>)}
+    </div>
+    <SenderPicker businessId={businessId} cfg={cfg} set={set} />
+    {mode === "template" ? <>
+      <Field label="Email template (shared)"
+        hint="Only shared templates can run in automations — private templates stay personal.">
+        {templatesLoading
+          ? <p className="text-sm text-[#777]">Loading templates…</p>
+          : templatesFailed
+          ? <input className="input" value={String(cfg.template_name || "")}
+              placeholder="Template name"
+              onChange={(e) => set({ template_name: e.target.value, template_id: undefined })} />
+          : shared.length
+          ? <select className="input" value={template?.id || ""}
+              onChange={(e) => { const t = shared.find((x) => x.id === e.target.value);
+                set({ template_id: t?.id, template_name: t?.name }); }}>
+              <option value="">{cfg.template_name && !template
+                ? `${String(cfg.template_name)} (not found)` : "Choose a template…"}</option>
+              {shared.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
+            </select>
+          : <EmptyNote>No shared templates yet — create one in Email →
+              Templates (visibility: shared), or write a custom email
+              above.</EmptyNote>}
+      </Field>
+      {template && <div className="bg-[#F7FAF8] border border-[#E5E7EB] rounded-2xl p-3">
+        <p className="text-xs font-bold uppercase tracking-wide text-[#777]">Preview</p>
+        <p className="font-semibold text-sm mt-1">{template.subject || "(no subject)"}</p>
+        {template.body_html
+          ? <iframe title="Template preview" sandbox="" srcDoc={template.body_html}
+              className="w-full h-64 bg-white rounded-xl border border-[#E5E7EB] mt-2" />
+          : <p className="text-sm text-[#555] mt-1 whitespace-pre-wrap line-clamp-6">
+              {previewText}</p>}
+      </div>}
+      <Field label="Subject override (optional)"
+        hint="Leave empty to use the template subject. Variables work here too.">
+        <input className="input" value={String(cfg.subject_override ?? "")}
+          placeholder={template?.subject || "Template subject"}
+          onChange={(e) => set({ subject_override: e.target.value || undefined })} />
+      </Field>
+    </> : <>
+      <EmailBlockEditor businessId={businessId}
+        initialDesignJson={typeof cfg.design_json === "string" ? cfg.design_json : null}
+        initialHtml={String(cfg.body_html ?? "")}
+        subject={String(cfg.subject ?? "")}
+        onSubjectChange={(subject) => set({ subject })}
+        onChange={(value) => set({ design_json: value.designJson,
+          body_html: value.bodyHtml, body_text: value.bodyText,
+          preheader: value.preheader || undefined })}
+        purpose="campaign" />
+      <Hint>Preview includes desktop/mobile/dark and send-test. Drag the
+        panel edge wider or expand to full screen if needed.</Hint>
+    </>}
   </div>;
 }
 
 /* ------------------------------------------------------------- step form */
+/** Sender picker for email steps: campaign identities assigned to this
+ * business (system identity is never offered — engine blocks it).
+ * Empty = business default at send time (cfg.sending_account_id). */
+function SenderPicker({ businessId, cfg, set }: { businessId: string;
+  cfg: Record<string, unknown>;
+  set: (patch: Record<string, unknown>) => void }) {
+  const available = useAvailableIdentities(businessId, "campaign");
+  const senders = (available.data?.items ?? [])
+    .filter((i) => i.sending_account_id);
+  const current = senders.find((i) => i.sending_account_id === cfg.sending_account_id);
+  return <Field label="Send from"
+    hint="Default uses the business campaign sender at send time. Suppression, unsubscribe and daily caps are rechecked when the email actually sends.">
+    {available.isLoading
+      ? <p className="text-sm text-[#777]">Loading senders…</p>
+      : senders.length
+        ? <select className="input" value={String(cfg.sending_account_id || "")}
+            onChange={(e) => { const sender = senders.find(
+                (i) => i.sending_account_id === e.target.value);
+              set({ sending_account_id: sender?.sending_account_id,
+                    sender_name: sender
+                      ? `${sender.from_name || sender.name} <${sender.from_email}>`
+                      : undefined }); }}>
+            <option value="">{cfg.sending_account_id && !current
+              ? "Previously chosen sender (no longer assigned) — pick again"
+              : "Business default sender"}</option>
+            {senders.map((i) =>
+              <option key={i.identity_id} value={i.sending_account_id || ""}>
+                {i.from_name || i.name} &lt;{i.from_email}&gt;
+                {i.is_default ? " (default)" : ""}</option>)}
+          </select>
+        : <EmptyNote>No campaign sender is assigned to this business yet —
+            set one up in Settings → Email, or this step will fail when it
+            runs.</EmptyNote>}
+  </Field>;
+}
+
+/** Days/hours/minutes duration stored as cfg[daysKey] + fractional
+ * cfg[hoursKey] (the engine's format; minutes ride in the fraction). */
+function DurationFields({ cfg, set, daysKey, hoursKey }: {
+  cfg: Record<string, unknown>;
+  set: (patch: Record<string, unknown>) => void;
+  daysKey: string; hoursKey: string }) {
+  const totalHours = Number(cfg[hoursKey] || 0);
+  const days = Number(cfg[daysKey] || 0);
+  const hours = Math.floor(totalHours);
+  const minutes = Math.round((totalHours - hours) * 60);
+  const update = (d: number, h: number, m: number) => set({
+    [daysKey]: d || undefined,
+    [hoursKey]: h + m / 60 || undefined });
+  const cell = (label: string, value: number, max: number,
+      onChange: (v: number) => void) =>
+    <Field label={label}><input className="input" type="number" min={0}
+      max={max} value={value || ""}
+      onChange={(e) => onChange(Math.max(0,
+        Math.min(max, Number(e.target.value) || 0)))} /></Field>;
+  return <div className="grid grid-cols-3 gap-2">
+    {cell("Days", days, 365, (v) => update(v, hours, minutes))}
+    {cell("Hours", hours, 23, (v) => update(days, v, minutes))}
+    {cell("Minutes", minutes, 59, (v) => update(days, hours, v))}
+  </div>;
+}
+
+/** ISO UTC <-> datetime-local value in the viewer's timezone. */
+const toLocalInput = (iso: unknown): string => {
+  if (!iso) return "";
+  const d = new Date(String(iso));
+  if (Number.isNaN(d.getTime())) return "";
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
+    + `T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+};
 function StepForm({ businessId, step, onChange }: { businessId: string;
   step: Step; onChange: (s: Step) => void }) {
   const pickers = usePickers(businessId);
@@ -777,34 +1204,47 @@ function StepForm({ businessId, step, onChange }: { businessId: string;
     }
     onChange({ ...step, config: next });
   };
-  const text = (key: string, label: string, placeholder = "") =>
-    <Field label={label}><input className="input" value={String(cfg[key] ?? "")}
+  const text = (key: string, label: string, placeholder = "", hint?: string) =>
+    <Field label={label} hint={hint}><input className="input" value={String(cfg[key] ?? "")}
       placeholder={placeholder} onChange={(e) => set({ [key]: e.target.value })} /></Field>;
-  const num = (key: string, label: string) =>
-    <Field label={label}><input className="input" type="number" value={String(cfg[key] ?? "")}
-      onChange={(e) => set({ [key]: e.target.value === "" ? undefined : Number(e.target.value) })} /></Field>;
-  const memberSelect = (label: string, allowBlank: string) =>
-    <Field label={label}>
-      {pickers.members.data?.length
-        ? <select className="input" value={String(cfg.user_id || "")}
+  const num = (key: string, label: string, min?: number, max?: number) =>
+    <Field label={label}><input className="input" type="number" min={min} max={max}
+      value={String(cfg[key] ?? "")}
+      onChange={(e) => set({ [key]: e.target.value === "" ? undefined
+        : Math.min(max ?? Infinity, Math.max(min ?? -Infinity,
+            Number(e.target.value))) })} /></Field>;
+  const memberSelect = (label: string, allowBlank: string,
+      key = "user_id", hint?: string) =>
+    <Field label={label} hint={hint}>
+      {pickers.members.isLoading
+        ? <p className="text-sm text-[#777]">Loading team members…</p>
+        : pickers.members.data?.length
+        ? <select className="input" value={String(cfg[key] || "")}
             onChange={(e) => { const m = pickers.members.data?.find((x) => x.user_id === e.target.value);
-              set({ user_id: e.target.value || undefined, owner_name: m?.name }); }}>
-            <option value="">{allowBlank}</option>
+              set({ [key]: e.target.value || undefined, owner_name: m?.name }); }}>
+            <option value="">{cfg[key] && !pickers.members.data
+                .some((m) => m.user_id === cfg[key])
+              ? "Previously chosen user (no longer a member)" : allowBlank}</option>
             {pickers.members.data.map((m) =>
               <option key={m.user_id} value={m.user_id}>{m.name} ({m.role})</option>)}
           </select>
-        : <input className="input" value={String(cfg.user_id || "")} placeholder="User ID"
-            onChange={(e) => set({ user_id: e.target.value || undefined })} />}
+        : <EmptyNote>No team members found for this business.</EmptyNote>}
     </Field>;
 
   switch (step.type) {
     case "add_tag": case "remove_tag":
-      return <Field label="Tag"><NamePicker businessId={businessId} kind="tags"
+      return <Field label="Tag" hint={step.type === "add_tag"
+          ? "A new name is created automatically when this runs."
+          : "Only an existing tag can be removed."}>
+        <NamePicker businessId={businessId} kind="tags"
         items={pickers.tags.data} failed={pickers.tags.isError}
         idValue={cfg.tag_id} nameValue={cfg.tag_name}
         onPick={(id, name) => set({ tag_id: id || undefined, tag_name: name || undefined })} /></Field>;
     case "add_list": case "remove_list":
-      return <Field label="List"><NamePicker businessId={businessId} kind="lists"
+      return <Field label="List" hint={step.type === "add_list"
+          ? "A new name is created automatically when this runs."
+          : "Only an existing list can be removed from."}>
+        <NamePicker businessId={businessId} kind="lists"
         items={pickers.lists.data} failed={pickers.lists.isError}
         idValue={cfg.list_id} nameValue={cfg.list_name}
         onPick={(id, name) => set({ list_id: id || undefined, list_name: name || undefined })} /></Field>;
@@ -813,7 +1253,7 @@ function StepForm({ businessId, step, onChange }: { businessId: string;
         value={String(cfg.lifecycle_stage || "")}
         onChange={(e) => set({ lifecycle_stage: e.target.value })}>
         <option value="">Choose…</option>
-        {LIFECYCLES.map((l) => <option key={l} value={l}>{l}</option>)}
+        {LIFECYCLES.map((l) => <option key={l} value={l}>{l.toUpperCase() === l ? l : l}</option>)}
       </select></Field>;
     case "update_score": {
       const mode = cfg.score != null ? "set" : "delta";
@@ -823,49 +1263,88 @@ function StepForm({ businessId, step, onChange }: { businessId: string;
             ? set({ score: 50, delta: undefined }) : set({ delta: 10, score: undefined })}>
           <option value="delta">Add / subtract points</option>
           <option value="set">Set absolute score</option></select></Field>
-        {mode === "set" ? num("score", "Score (0–100)") : num("delta", "Points (can be negative)")}
+        {mode === "set" ? num("score", "Score (0–100)", 0, 100)
+          : num("delta", "Points (can be negative)", -100, 100)}
+        <Hint>The score is always kept between 0 and 100.</Hint>
       </div>;
     }
     case "assign_owner":
-      return memberSelect("Owner", "Choose an owner…");
+      return memberSelect("Owner", "Choose an owner…", "user_id",
+        "Sets the owner on the contact and on their deal in context.");
     case "update_custom_field": {
       const fields = pickers.customFields.data || [];
       const field = fields.find((f) => f.key === cfg.key);
+      if (pickers.customFields.isLoading)
+        return <p className="text-sm text-[#777]">Loading custom fields…</p>;
+      if (!fields.length) return <EmptyNote>No custom fields in this
+        business yet — add one under Contacts → Custom fields, then pick
+        it here.</EmptyNote>;
+      const multi = field?.field_type === "multi_select";
+      const selected = Array.isArray(cfg.value) ? cfg.value.map(String) : [];
       return <div className="space-y-3">
         <Field label="Custom field">
-          {fields.length
-            ? <select className="input" value={String(cfg.key || "")}
-                onChange={(e) => { const f = fields.find((x) => x.key === e.target.value);
-                  set({ key: f?.key, custom_field_id: f?.id }); }}>
-                <option value="">Choose…</option>
-                {fields.map((f) => <option key={f.id} value={f.key}>{f.label}</option>)}
-              </select>
-            : <input className="input" value={String(cfg.key || "")} placeholder="Field key"
-                onChange={(e) => set({ key: e.target.value })} />}
+          <select className="input" value={String(cfg.key || "")}
+            onChange={(e) => { const f = fields.find((x) => x.key === e.target.value);
+              set({ key: f?.key, custom_field_id: f?.id, value: undefined }); }}>
+            <option value="">{cfg.key && !field
+              ? `${String(cfg.key)} (not found)` : "Choose…"}</option>
+            {fields.map((f) => <option key={f.id} value={f.key}>
+              {f.label} ({f.field_type.replaceAll("_", " ")})</option>)}
+          </select>
         </Field>
-        <Field label="Value">
-          {field?.field_type === "checkbox"
+        {field && <Field label="Value">
+          {field.field_type === "checkbox"
             ? <select className="input" value={String(cfg.value ?? "false")}
                 onChange={(e) => set({ value: e.target.value === "true" })}>
                 <option value="true">Yes</option><option value="false">No</option></select>
+            : field.field_type === "dropdown" && field.options?.length
+            ? <select className="input" value={String(cfg.value ?? "")}
+                onChange={(e) => set({ value: e.target.value })}>
+                <option value="">Choose…</option>
+                {field.options.map((o) => <option key={o} value={o}>{o}</option>)}
+              </select>
+            : multi && field.options?.length
+            ? <span className="flex flex-wrap gap-1.5">
+                {field.options.map((o) => { const on = selected.includes(o);
+                  return <button key={o} type="button" aria-pressed={on}
+                    onClick={() => set({ value: on
+                      ? selected.filter((v) => v !== o) : [...selected, o] })}
+                    className={`px-2.5 py-1 rounded-full text-xs font-semibold border
+                      ${on ? "bg-[#00B14F] text-white border-[#00B14F]"
+                           : "bg-white border-[#E5E7EB]"}`}>{o}</button>; })}
+              </span>
             : <input className="input" value={String(cfg.value ?? "")}
-                type={field?.field_type === "number" ? "number" : "text"}
-                onChange={(e) => set({ value: field?.field_type === "number"
-                  ? Number(e.target.value) : e.target.value })} />}
-        </Field>
+                type={field.field_type === "number" || field.field_type === "currency"
+                  ? "number" : field.field_type === "date" ? "date"
+                  : field.field_type === "url" ? "url" : "text"}
+                placeholder={field.field_type === "url" ? "https://…" : ""}
+                onChange={(e) => set({ value:
+                  field.field_type === "number" || field.field_type === "currency"
+                    ? (e.target.value === "" ? undefined : Number(e.target.value))
+                    : e.target.value })} />}
+        </Field>}
       </div>;
     }
     case "create_deal":
-      return <div className="space-y-3">{text("title", "Deal title", "Deal for {{first_name}}")}
+      return <div className="space-y-3">
+        {text("title", "Deal title", "Deal for {{first_name}}",
+          "Leave empty for “Deal for <first name>”.")}
         <PipelineStagePicker pipelines={pickers.pipelines.data} cfg={cfg} set={set} requirePipeline />
+        {memberSelect("Deal owner", "Contact owner", "owner_user_id")}
       </div>;
     case "move_deal":
-      return <PipelineStagePicker pipelines={pickers.pipelines.data} cfg={cfg} set={set} />;
+      return <div className="space-y-3">
+        <PipelineStagePicker pipelines={pickers.pipelines.data} cfg={cfg} set={set} mode="move" />
+        <Hint>Uses the contact's deal in context (or their latest open
+          deal). To mark a deal lost, use “Mark deal lost” so an exit
+          reason is recorded.</Hint>
+      </div>;
     case "mark_deal_won":
       return <div className="space-y-3">
         <p className="text-sm text-[#555]">Moves the deal to its pipeline's
-          Won stage (or the stage chosen below).</p>
-        <PipelineStagePicker pipelines={pickers.pipelines.data} cfg={cfg} set={set} />
+          Won stage. Subscription/project setup stays a separate finance
+          step — nothing is charged here.</p>
+        <PipelineStagePicker pipelines={pickers.pipelines.data} cfg={cfg} set={set} mode="won" />
         {text("won_reason", "Won reason (optional)")}
       </div>;
     case "mark_deal_lost": {
@@ -896,22 +1375,28 @@ function StepForm({ businessId, step, onChange }: { businessId: string;
                   <option key={c} value={c}>{c.replaceAll("_", " ")}</option>)}
               </select>}
         </Field>
+        {reasons.length > 0 && <Field label="Category (from reason)">
+          <input className="input" disabled
+            value={String(cfg.exit_category || current?.category || "—")} /></Field>}
         {text("exit_note", "Note (optional)")}
+        {text("competitor", "Competitor (optional)")}
       </div>;
     }
     case "create_next_action":
       return <div className="space-y-3">
         {text("title", "Task title", "Follow up")}
-        {num("due_in_days", "Due in days")}
+        {num("due_in_days", "Due in days (0 = today)", 0, 365)}
         <Field label="Priority"><select className="input"
           value={String(cfg.priority || "normal")}
           onChange={(e) => set({ priority: e.target.value })}>
           {["low", "normal", "high", "urgent"].map((p) => <option key={p} value={p}>{p}</option>)}
         </select></Field>
-        {memberSelect("Assignee", "Deal/contact owner")}
+        {memberSelect("Assignee", "Deal/contact owner", "user_id",
+          "Creates a real task linked to the contact/deal and notifies the assignee.")}
       </div>;
     case "send_custom_email":
       return <div className="space-y-3">
+        <SenderPicker businessId={businessId} cfg={cfg} set={set} />
         <EmailBlockEditor businessId={businessId}
           initialDesignJson={typeof cfg.design_json === "string" ? cfg.design_json : null}
           initialHtml={String(cfg.body_html ?? "")}
@@ -921,68 +1406,51 @@ function StepForm({ businessId, step, onChange }: { businessId: string;
             body_html: value.bodyHtml, body_text: value.bodyText,
             preheader: value.preheader || undefined })}
           purpose="campaign" />
-        <p className="text-xs text-[#777]">Variables like {"{{first_name}}"}
-          are filled per contact. Suppression and sending caps are
-          rechecked at send time.</p>
+        <Hint>Use Preview for desktop/mobile/dark and to send yourself a
+          test. Variables like {"{{first_name}}"} are filled per contact.
+          Drag the panel edge wider, or expand to full screen (top right),
+          if the editor feels cramped.</Hint>
       </div>;
     case "send_email": {
       const shared = (pickers.templates.data || []).filter((t) => t.visibility !== "private");
       const template = shared.find((t) => t.id === cfg.template_id)
         || shared.find((t) => t.name === cfg.template_name);
-      const preview = template
-        ? (template.body_text || (template.body_html || "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim())
-        : "";
-      return <div className="space-y-3">
-        <Field label="Email template (shared)">
-          {shared.length || !pickers.templates.isError
-            ? <select className="input" value={template?.id || ""}
-                onChange={(e) => { const t = shared.find((x) => x.id === e.target.value);
-                  set({ template_id: t?.id, template_name: t?.name }); }}>
-                <option value="">{cfg.template_name && !template
-                  ? `${String(cfg.template_name)} (not found)` : "Custom email (no template)"}</option>
-                {shared.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
-              </select>
-            : <input className="input" value={String(cfg.template_name || "")}
-                placeholder="Template name"
-                onChange={(e) => set({ template_name: e.target.value, template_id: undefined })} />}
-        </Field>
-        {template && <div className="bg-[#F7FAF8] border border-[#E5E7EB] rounded-2xl p-3">
-          <p className="text-xs font-bold uppercase tracking-wide text-[#777]">Preview</p>
-          <p className="font-semibold text-sm mt-1">{template.subject || "(no subject)"}</p>
-          <p className="text-sm text-[#555] mt-1 whitespace-pre-wrap line-clamp-6">{preview}</p>
-        </div>}
-        {!template && <>
-          <EmailBlockEditor businessId={businessId}
-            initialDesignJson={typeof cfg.design_json === "string" ? cfg.design_json : null}
-            initialHtml={String(cfg.body_html ?? "")}
-            subject={String(cfg.subject ?? "")}
-            onSubjectChange={(subject) => set({ subject })}
-            onChange={(value) => set({ design_json: value.designJson,
-              body_html: value.bodyHtml, body_text: value.bodyText,
-              preheader: value.preheader || undefined })}
-            purpose="campaign" />
-          <p className="text-xs text-[#777]">Custom email — or pick a shared template above.</p>
-        </>}
-      </div>;
+      return <SendEmailForm businessId={businessId} cfg={cfg} set={set}
+        shared={shared} template={template}
+        templatesLoading={pickers.templates.isLoading}
+        templatesFailed={pickers.templates.isError} />;
     }
     case "enroll_sequence": case "stop_sequence": {
       const seqs = pickers.sequences.data || [];
       const current = seqs.find((x) => x.id === cfg.sequence_id)
         || seqs.find((x) => x.name === cfg.sequence_name);
-      return <Field label="Sequence">
-        {seqs.length || !pickers.sequences.isError
-          ? <select className="input" value={current?.id || ""}
-              onChange={(e) => { const x = seqs.find((y) => y.id === e.target.value);
-                set({ sequence_id: x?.id, sequence_name: x?.name }); }}>
-              <option value="">{step.type === "stop_sequence"
-                ? "All sequences" : cfg.sequence_name
-                  ? `${String(cfg.sequence_name)} (not found)` : "Choose a sequence…"}</option>
-              {seqs.map((x) => <option key={x.id} value={x.id}>{x.name} ({x.status})</option>)}
-            </select>
-          : <input className="input" value={String(cfg.sequence_name || "")}
-              placeholder="Sequence name"
-              onChange={(e) => set({ sequence_name: e.target.value, sequence_id: undefined })} />}
-      </Field>;
+      return <div className="space-y-3">
+        <Field label="Sequence" hint={step.type === "stop_sequence"
+            ? "Leave empty to stop every active sequence for this contact."
+            : "The contact starts at step 1; already-enrolled contacts restart."}>
+          {pickers.sequences.isLoading
+            ? <p className="text-sm text-[#777]">Loading sequences…</p>
+            : seqs.length || !pickers.sequences.isError
+            ? seqs.length
+              ? <select className="input" value={current?.id || ""}
+                  onChange={(e) => { const x = seqs.find((y) => y.id === e.target.value);
+                    set({ sequence_id: x?.id, sequence_name: x?.name }); }}>
+                  <option value="">{step.type === "stop_sequence"
+                    ? "All sequences" : cfg.sequence_name
+                      ? `${String(cfg.sequence_name)} (not found)` : "Choose a sequence…"}</option>
+                  {seqs.map((x) => <option key={x.id} value={x.id}>{x.name} ({x.status})</option>)}
+                </select>
+              : <EmptyNote>No sequences yet — create one in Email → Cold
+                  sequences first.</EmptyNote>
+            : <input className="input" value={String(cfg.sequence_name || "")}
+                placeholder="Sequence name"
+                onChange={(e) => set({ sequence_name: e.target.value, sequence_id: undefined })} />}
+        </Field>
+        {step.type === "enroll_sequence" && current && current.status !== "active" &&
+          <p className="text-sm text-[#92400E] bg-[#FEF3C7] rounded-xl px-3 py-2">
+            “{current.name}” is {current.status} — enrollment will fail
+            until the sequence is activated.</p>}
+      </div>;
     }
     case "notify":
       return <div className="space-y-3">
@@ -997,7 +1465,8 @@ function StepForm({ businessId, step, onChange }: { businessId: string;
         </select></Field>
         {cfg.target === "user" || Boolean(cfg.user_id)
           ? memberSelect("User", "Choose a user…") : null}
-        {text("title", "Title")}
+        {text("title", "Title", "Positive reply received",
+          "Empty uses the automation name. In-app notification + push if enabled.")}
         <Field label="Body"><textarea className="input !h-20 py-2"
           value={String(cfg.body ?? "")}
           onChange={(e) => set({ body: e.target.value })} /></Field>
@@ -1020,20 +1489,27 @@ function StepForm({ businessId, step, onChange }: { businessId: string;
         </select></Field>
         {mode === "delay" && <>
           <div className="flex flex-wrap gap-2">
-            {([["1 hour", 0, 1], ["1 day", 1, 0], ["3 days", 3, 0], ["7 days", 7, 0]] as const)
+            {([["15 min", 0, 0.25], ["1 hour", 0, 1], ["1 day", 1, 0],
+              ["3 days", 3, 0], ["7 days", 7, 0]] as const)
               .map(([label, d, h]) => <button key={label} className="btn-ghost !px-3"
                 onClick={() => set({ days: d || undefined, hours: h || undefined })}>{label}</button>)}
           </div>
-          <div className="grid grid-cols-2 gap-3">{num("days", "Days")}{num("hours", "Hours")}</div>
-          <p className="text-xs text-[#777]">The contact waits here, then continues below.</p>
+          <DurationFields cfg={cfg} set={set} daysKey="days" hoursKey="hours" />
+          {!(Number(cfg.days || 0) || Number(cfg.hours || 0)) &&
+            <p className="text-xs text-[#92400E]">Set a duration longer than zero.</p>}
+          <Hint>The contact waits here, then continues below.</Hint>
         </>}
         {mode === "until" && <>
           <Field label="Continue at"><input className="input" type="datetime-local"
-            value={String(cfg.until || "").slice(0, 16)}
+            value={toLocalInput(cfg.until || cfg.until_at)}
             onChange={(e) => set({ until: e.target.value
-              ? new Date(e.target.value).toISOString() : undefined })} /></Field>
-          <p className="text-xs text-[#777]">Shown in your timezone, stored
-            as UTC. Contacts already past this time continue immediately.</p>
+              ? new Date(e.target.value).toISOString() : undefined,
+              until_at: undefined })} /></Field>
+          {cfg.until && new Date(String(cfg.until)).getTime() <= Date.now()
+            ? <p className="text-xs text-[#B91C1C]">This time is in the past —
+                publishing is blocked until you pick a future date/time.</p>
+            : <Hint>Shown in your timezone ({Intl.DateTimeFormat()
+                .resolvedOptions().timeZone}), stored as UTC.</Hint>}
         </>}
         {mode === "event" && <>
           <Field label="Event"><select className="input"
@@ -1059,10 +1535,12 @@ function StepForm({ businessId, step, onChange }: { businessId: string;
               {CLASSIFICATIONS.map((c) =>
                 <option key={c} value={c}>{c.replaceAll("_", " ")}</option>)}
             </select></Field>}
-          <div className="grid grid-cols-2 gap-3">
-            {num("timeout_days", "Timeout days")}
-            {num("timeout_hours", "Timeout hours")}
-          </div>
+          <Field label="Timeout after">
+            <DurationFields cfg={cfg} set={set}
+              daysKey="timeout_days" hoursKey="timeout_hours" /></Field>
+          {!(Number(cfg.timeout_days || 0) || Number(cfg.timeout_hours || 0)) &&
+            <p className="text-xs text-[#92400E]">Set a timeout so contacts
+              do not wait forever.</p>}
           <p className="text-xs text-[#777]">If the event happens, contacts
             take the <strong className="text-[#007A38]">Event</strong> column;
             after the timeout they take the
@@ -1081,6 +1559,11 @@ function StepForm({ businessId, step, onChange }: { businessId: string;
           value={(cfg.conditions as Conditions) || { match: "all", conditions: [] }}
           pickers={pickers}
           onChange={(conditions) => set({ conditions })} />
+        {!((cfg.conditions as Conditions)?.conditions?.length
+            || (cfg.conditions as Conditions)?.groups?.length) &&
+          <p className="text-xs text-[#92400E]">Add at least one goal
+            condition — an empty goal would exit everyone immediately, so
+            publishing is blocked.</p>}
       </div>;
     case "end":
       return <p className="text-sm text-[#555]">Stops the automation here
@@ -1095,31 +1578,66 @@ function StepForm({ businessId, step, onChange }: { businessId: string;
           pickers={pickers}
           onChange={(conditions) => set({ conditions })} />
       </div>;
-    case "webhook":
+    case "webhook": {
+      const urlOk = /^https?:\/\/[^\s/]+/i.test(String(cfg.url || ""));
       return <div className="space-y-3">
         {text("url", "Webhook URL", "https://example.com/hook")}
-        <Field label="Signing secret"><input className="input" type="password"
-          value={String(cfg.secret ?? "")} autoComplete="off"
-          onChange={(e) => set({ secret: e.target.value })} /></Field>
-        <p className="text-xs text-[#777]">Signed POST (X-CRM-Signature). Private/local
-          hosts are blocked by the SSRF guard.</p>
+        {Boolean(cfg.url) && !urlOk &&
+          <p className="text-xs text-[#B91C1C]">Enter a full http(s) URL.</p>}
+        <Field label="Signing secret"
+          hint="Sent as HMAC-SHA256 in the X-CRM-Signature header (sha256=…). Share it with the receiving system so it can verify calls.">
+          <span className="flex gap-2">
+            <input className="input" type="password" autoComplete="off"
+              value={String(cfg.secret ?? "")}
+              onChange={(e) => set({ secret: e.target.value })} />
+            <button type="button" className="btn-ghost shrink-0"
+              onClick={() => set({ secret: Array.from(
+                crypto.getRandomValues(new Uint8Array(24)),
+                (b) => b.toString(16).padStart(2, "0")).join("") })}>
+              Generate</button>
+          </span></Field>
+        <div className="bg-[#F7FAF8] border border-[#E5E7EB] rounded-2xl p-3">
+          <p className="text-xs font-bold uppercase tracking-wide text-[#777]">
+            Payload sent (POST JSON)</p>
+          <pre className="text-xs mt-1 whitespace-pre-wrap break-all">{`{
+  "automation_id": "…", "automation": "…",
+  "business_id": "…", "run_id": "…",
+  "trigger_type": "…",
+  "contact_business_id": "…", "deal_id": "…",
+  "payload": { …trigger data… }
+}`}</pre>
+        </div>
+        <Hint>Private/local hosts are blocked by the SSRF guard. A failed
+          call fails this step and is visible in Run history / Admin Logs.</Hint>
       </div>;
-    case "ai":
+    }
+    case "ai": {
+      const action = String(cfg.action || cfg.ai_action || "summarize");
       return <div className="space-y-3">
-        <Field label="AI action"><select className="input"
-          value={String(cfg.action || cfg.ai_action || "summarize")}
-          onChange={(e) => set({ action: e.target.value })}>
+        <Field label="AI action"><select className="input" value={action}
+          onChange={(e) => set({ action: e.target.value, ai_action: undefined })}>
           <option value="summarize">Summarize contact</option>
           <option value="classify">Classify reply</option>
           <option value="draft">Draft email (never auto-sends)</option>
         </select></Field>
-        {String(cfg.action || "") === "draft" && <>
+        <Hint>{action === "classify"
+          ? "Needs a conversation in context (e.g. a reply trigger); the classification is logged on the run."
+          : action === "draft"
+            ? "Writes a personalized draft into the run log only — add an explicit send step if a human-approved email should go out."
+            : "Writes a contact summary + suggested next action into the run log."}
+          {" "}Uses the automation model from Settings → LLM; if AI is not
+          configured this step fails visibly instead of inventing output.</Hint>
+        {action === "draft" && <>
           {text("goal", "Goal", "cold outreach")}
-          <Field label="Template text"><textarea className="input !h-24 py-2"
-            value={String(cfg.template_text ?? "")}
-            onChange={(e) => set({ template_text: e.target.value })} /></Field>
+          <Field label="Template text"
+            hint="The AI personalizes this text for the contact.">
+            <textarea className="input !h-24 py-2"
+              value={String(cfg.template_text ?? "")}
+              placeholder={"Hi {{first_name}}, …"}
+              onChange={(e) => set({ template_text: e.target.value })} /></Field>
         </>}
       </div>;
+    }
     default:
       return <p className="text-sm text-[#555]">This step type (“{step.type}”) has no
         form fields yet; its existing configuration is preserved as-is.</p>;
@@ -1127,12 +1645,40 @@ function StepForm({ businessId, step, onChange }: { businessId: string;
 }
 
 /* ---------------------------------------------------------- trigger form */
+const TRIGGER_META: Record<string, [string, string]> = {
+  contact_created: ["Contact created", "A new contact is added to this business."],
+  form_submitted: ["Form submitted", "A lead form submission creates/updates a contact."],
+  tag_added: ["Tag added", "The chosen tag (or any tag) is added to a contact."],
+  list_added: ["Added to list", "A contact joins the chosen list (or any list)."],
+  lifecycle_changed: ["Lifecycle changed", "A contact's lifecycle stage changes."],
+  deal_created: ["Deal created", "A new deal is created, optionally in one pipeline/stage."],
+  deal_stage_changed: ["Deal stage changed", "A deal moves, optionally into one stage."],
+  deal_won: ["Deal won", "A deal is marked won."],
+  deal_lost: ["Deal lost", "A deal is marked lost with an exit reason."],
+  reply_received: ["Reply received", "An inbound email reply arrives in the inbox."],
+  email_opened: ["Email opened", "A tracked email is opened."],
+  email_clicked: ["Email clicked", "A tracked link is clicked."],
+  email_bounced: ["Email bounced", "A send bounces (hard/soft via provider webhook)."],
+  email_unsubscribed: ["Email unsubscribed", "A contact unsubscribes."],
+  payment_succeeded: ["Payment succeeded", "A payment is recorded as succeeded."],
+  payment_failed: ["Payment failed", "A payment is recorded as failed."],
+  trial_ending: ["Trial ending", "Scheduled scan: trial ends within the chosen days."],
+  renewal_due: ["Renewal due", "Scheduled scan: next billing within the chosen days."],
+  invoice_overdue: ["Invoice overdue", "Scheduled scan: an unpaid invoice passes its due date (once per invoice)."],
+  no_reply: ["No reply", "Scheduled scan: a sent email got no reply within the chosen days."],
+  manual: ["Manual only", "Never fires automatically — enroll contacts from the list, a contact profile, or bulk actions."],
+  webhook: ["Webhook", "An external system POSTs to this automation's webhook URL with its secret."],
+  custom_event: ["Custom event", "Your app/API sends an event with this exact name (public API events endpoint)."],
+};
+const triggerLabel = (t: string) => TRIGGER_META[t]?.[0] || t.replaceAll("_", " ");
 /** Any-of multi-trigger start (Phase B): each trigger has its own config
  * pickers; the first is the primary (legacy trigger_type/config mirror). */
-function TriggerForm({ businessId, doc, automationId, webhookPath, onChange, onSecret }: {
+function TriggerForm({ businessId, doc, automationId, webhookPath, onChange,
+    onSecret, focus = "trigger", errors = [] }: {
   businessId: string; doc: Doc; automationId: string | null;
   webhookPath?: string; onChange: (patch: Partial<Doc>, key?: string) => void;
-  onSecret: (s: string) => void }) {
+  onSecret: (s: string) => void;
+  focus?: "trigger" | "conditions"; errors?: string[] }) {
   const pickers = usePickers(businessId);
   const triggers = doc.triggers.length ? doc.triggers
     : [{ trigger_type: doc.trigger_type, trigger_config: doc.trigger_config }];
@@ -1156,8 +1702,19 @@ function TriggerForm({ businessId, doc, automationId, webhookPath, onChange, onS
       `/api/v1/businesses/${businessId}/automations/${automationId}/webhook-secret`),
     onSuccess: (r) => onSecret(r.webhook_secret) });
   const hasWebhook = triggers.some((t) => t.trigger_type === "webhook");
+  const entryConditions = <div>
+      <p className="text-sm font-semibold text-[#555] mb-1">Entry conditions</p>
+      <p className="text-xs text-[#777] mb-2">Checked when a trigger fires —
+        contacts who do not match are not enrolled.</p>
+      <ConditionRows value={doc.conditions} pickers={pickers}
+        onChange={(conditions) => onChange({ conditions }, "conditions")} />
+    </div>;
   return <div className="space-y-4">
-    <Field label="Description"><input className="input" value={doc.description}
+    {errors.map((m) =>
+      <p key={m} className="text-sm text-[#B91C1C] bg-[#FEE2E2] rounded-xl px-3 py-2">{m}</p>)}
+    {focus === "conditions" && entryConditions}
+    <Field label="Description"><textarea className="input !h-16 py-2"
+      value={doc.description} placeholder="What is this automation for?"
       onChange={(e) => onChange({ description: e.target.value }, "description")} /></Field>
     <div>
       <p className="text-sm font-semibold text-[#555]">Triggers (any of)</p>
@@ -1180,10 +1737,11 @@ function TriggerForm({ businessId, doc, automationId, webhookPath, onChange, onS
           onChange={(e) => setItem(i, { trigger_type: e.target.value,
                                         trigger_config: {} })}>
           {(pickers.meta.data?.triggers || [type]).map((t) =>
-            <option key={t} value={t}>{t.replaceAll("_", " ")}</option>)}
+            <option key={t} value={t}>{triggerLabel(t)}</option>)}
           {pickers.meta.data && !pickers.meta.data.triggers.includes(type)
-            && <option value={type}>{type.replaceAll("_", " ")}</option>}
+            && <option value={type}>{triggerLabel(type)}</option>}
         </select></Field>
+        {TRIGGER_META[type] && <Hint>{TRIGGER_META[type][1]}</Hint>}
         {type === "reply_received" &&
           <Field label="Only when classification is"><select className="input"
             value={String(cfg.classification || "")}
@@ -1227,19 +1785,55 @@ function TriggerForm({ businessId, doc, automationId, webhookPath, onChange, onS
           <PipelineStagePicker pipelines={pickers.pipelines.data} cfg={cfg}
             set={(patch) => setCfg(i, patch)} />}
         {type === "custom_event" &&
-          <Field label="Event name"><input className="input"
+          <Field label="Event name" hint="Required — must match the event_name your system sends, e.g. trial_started.">
+            <input className="input"
             value={String(cfg.event_name || "")} placeholder="booking_created"
             onChange={(e) => setCfg(i, { event_name: e.target.value })} /></Field>}
         {["trial_ending", "renewal_due"].includes(type) &&
-          <Field label="Days before"><input className="input" type="number"
+          <Field label="Days before"><input className="input" type="number" min={0} max={365}
             value={String(cfg.days_before ?? "")}
             onChange={(e) => setCfg(i, { days_before: e.target.value === ""
               ? undefined : Number(e.target.value) })} /></Field>}
         {type === "no_reply" &&
           <Field label="Days without reply"><input className="input"
-            type="number" value={String(cfg.days ?? "")}
+            type="number" min={1} max={365} value={String(cfg.days ?? "")}
             onChange={(e) => setCfg(i, { days: e.target.value === ""
               ? undefined : Number(e.target.value) })} /></Field>}
+        {["payment_succeeded", "payment_failed", "trial_ending",
+          "renewal_due"].includes(type) &&
+          <Field label="Only this product">
+            <select className="input" value={String(cfg.product_id || "")}
+              onChange={(e) => { const prod = pickers.products.data
+                  ?.find((x) => x.id === e.target.value);
+                setCfg(i, { product_id: prod?.id, product_name: prod?.name }); }}>
+              <option value="">Any product</option>
+              {pickers.products.data?.map((prod) =>
+                <option key={prod.id} value={prod.id}>{prod.name}</option>)}
+            </select></Field>}
+        {["email_opened", "email_clicked", "no_reply"].includes(type) && <>
+          <Field label="Only this campaign">
+            <select className="input" value={String(cfg.campaign_id || "")}
+              onChange={(e) => { const c = pickers.campaigns.data
+                  ?.find((x) => x.id === e.target.value);
+                setCfg(i, { campaign_id: c?.id, campaign_name: c?.name }); }}>
+              <option value="">Any campaign</option>
+              {pickers.campaigns.data?.map((c) =>
+                <option key={c.id} value={c.id}>{c.name}</option>)}
+            </select></Field>
+          <Field label="Only this sequence">
+            <select className="input" value={String(cfg.sequence_id || "")}
+              onChange={(e) => { const x = pickers.sequences.data
+                  ?.find((y) => y.id === e.target.value);
+                setCfg(i, { sequence_id: x?.id, sequence_name: x?.name }); }}>
+              <option value="">Any sequence</option>
+              {pickers.sequences.data?.map((x) =>
+                <option key={x.id} value={x.id}>{x.name}</option>)}
+            </select></Field>
+        </>}
+        {type === "invoice_overdue" &&
+          <Hint>Runs on the scheduled scan; each overdue invoice enrolls
+            once. Add a Wait + condition if you want reminders at
+            intervals.</Hint>}
         {type === "lifecycle_changed" &&
           <Field label="Only when lifecycle becomes"><select className="input"
             value={String(cfg.lifecycle_stage || "")}
@@ -1259,16 +1853,22 @@ function TriggerForm({ businessId, doc, automationId, webhookPath, onChange, onS
         || (automationId ? `/api/v1/public/automations/${automationId}/webhook`
           : "— save the draft first to get the URL —")}
         {" "}with header X-Automation-Secret.</p>
-      {automationId && <button className="btn-ghost mt-2"
-        disabled={regen.isPending}
-        onClick={() => regen.mutate()}>Regenerate secret</button>}
+      <span className="flex flex-wrap gap-2 mt-2">
+        <button className="btn-ghost" onClick={() => void navigator.clipboard
+          ?.writeText(`${window.location.origin}${webhookPath
+            || `/api/v1/public/automations/${automationId}/webhook`}`)}>
+          Copy URL</button>
+        {automationId && <button className="btn-ghost"
+          disabled={regen.isPending}
+          onClick={() => regen.mutate()}>Regenerate secret</button>}
+      </span>
+      {regen.isError && <p className="text-xs text-[#B91C1C] mt-1">
+        Could not regenerate the secret.</p>}
     </div>}
-    <div>
-      <p className="text-sm font-semibold text-[#555] mb-2">Entry conditions</p>
-      <ConditionRows value={doc.conditions} pickers={pickers}
-        onChange={(conditions) => onChange({ conditions }, "conditions")} />
-    </div>
-    <Field label="Re-entry policy"><select className="input"
+    {focus !== "conditions" && entryConditions}
+    <Field label="Re-entry policy"
+      hint="What happens if the trigger fires again for the same contact/deal.">
+      <select className="input"
       value={doc.reentry_policy}
       onChange={(e) => onChange({ reentry_policy: e.target.value })}>
       <option value="always">Always</option>
@@ -1276,7 +1876,7 @@ function TriggerForm({ businessId, doc, automationId, webhookPath, onChange, onS
       <option value="cooldown">Cooldown</option>
     </select></Field>
     {doc.reentry_policy === "cooldown" &&
-      <Field label="Cooldown days"><input className="input" type="number"
+      <Field label="Cooldown days"><input className="input" type="number" min={0} max={3650}
         value={doc.cooldown_days}
         onChange={(e) => onChange(
           { cooldown_days: Number(e.target.value) }, "cooldown")} /></Field>}

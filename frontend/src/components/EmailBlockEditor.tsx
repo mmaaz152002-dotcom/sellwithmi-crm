@@ -236,7 +236,7 @@ export function EmailBlockEditor({ businessId, initialDesignJson, initialHtml,
   const warnings = compiled?.warnings ?? [];
   const subjectWarn = subject !== undefined ? subjectWarnings(subject) : [];
 
-  return <div className="border border-[#E5E7EB] rounded-2xl bg-white overflow-hidden"
+  return <div className="@container border border-[#E5E7EB] rounded-2xl bg-white overflow-hidden"
     aria-label={lite ? "Email editor (lite)" : "Email block editor"}>
     {/* Toolbar */}
     <div className="flex flex-wrap items-center gap-1.5 px-3 py-2 bg-[#F7F7F7] border-b border-[#E5E7EB]">
@@ -300,7 +300,7 @@ export function EmailBlockEditor({ businessId, initialDesignJson, initialHtml,
           <p className="text-xs text-[#777] mt-1">Switch Raw HTML off to return to blocks —
             raw content is kept separately and does not overwrite your blocks.</p>
         </div>
-      : <div className="grid lg:grid-cols-[1fr_300px]">
+      : <div className="grid @min-[760px]:grid-cols-[minmax(0,1fr)_300px]">
           <div className="p-3 space-y-2 min-w-0"
             style={{ background: design.settings.background }}>
             <div className="mx-auto space-y-2" style={{
@@ -353,7 +353,7 @@ export function EmailBlockEditor({ businessId, initialDesignJson, initialHtml,
                   <Plus size={12} className="inline" /> {p.label}</button>)}
             </div>
           </div>
-          <aside className="border-t lg:border-t-0 lg:border-l border-[#E5E7EB] p-3 space-y-4 max-h-[720px] overflow-y-auto"
+          <aside className="border-t @min-[760px]:border-t-0 @min-[760px]:border-l border-[#E5E7EB] p-3 space-y-4 @min-[760px]:max-h-[720px] @min-[760px]:overflow-y-auto min-w-0"
             aria-label="Block settings">
             <SettingsPanel design={design} setDesign={setDesign} lite={lite} />
             {selectedItem && selectedItem.type === "section" &&

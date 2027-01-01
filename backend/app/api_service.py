@@ -24,6 +24,17 @@ from .models import ApiKey, WebhookDelivery, WebhookSubscription
 API_SCOPES = {"contacts:read", "contacts:write", "companies:read",
               "companies:write", "deals:read", "deals:write",
               "events:write", "finance:read"}
+# MCP scopes (docs/MCP.md section 2.3): "mcp" grants every MCP tool the
+# key-owner could use in the bound business; "crm:<permission>" grants
+# only tools requiring that permission. Bundles expand at creation and
+# are never stored.
+from .permissions import PERMISSIONS as _ROLE_PERMISSIONS, has_permission as _has_perm
+MCP_PERMISSIONS = sorted({perm for perms in _ROLE_PERMISSIONS.values()
+                          for perm in perms if perm != "*"}
+                         | {"users.view"})
+MCP_SCOPES = {"mcp"} | {f"crm:{perm}" for perm in MCP_PERMISSIONS}
+MCP_SCOPE_BUNDLES = ("read-only", "sales", "full")
+API_SCOPES = API_SCOPES | MCP_SCOPES
 WEBHOOK_EVENTS = {"contact.created", "contact.updated", "contact.deleted",
                   "deal.stage_changed", "deal.won", "deal.lost",
                   "payment.succeeded", "payment.failed", "reply.received",
@@ -88,12 +99,39 @@ def serialize_api_key(key: ApiKey) -> dict:
 
 def validate_scopes(scopes):
     scopes = list(dict.fromkeys(scopes or []))
-    bad = [s for s in scopes if s not in API_SCOPES]
+    bad = [s for s in scopes
+           if s not in API_SCOPES and s not in MCP_SCOPE_BUNDLES]
     if bad:
-        raise HTTPException(422, f"Unknown scopes: {bad}. Allowed: {sorted(API_SCOPES)}")
+        raise HTTPException(422, f"Unknown scopes: {bad}. Allowed: {sorted(API_SCOPES)} plus bundles {list(MCP_SCOPE_BUNDLES)}")
     if not scopes:
         raise HTTPException(422, "At least one scope is required")
     return scopes
+
+
+def expand_scopes(scopes, role: str | None = None):
+    """Expand MCP convenience bundles to crm:<permission> scopes, capped
+    by the key-owner's role in the bound business. Non-bundle scopes pass
+    through unchanged; bundles are never stored."""
+    out = []
+    for scope in validate_scopes(scopes):
+        if scope == "read-only":
+            out += [f"crm:{p}" for p in MCP_PERMISSIONS
+                    if p.endswith(".view")
+                    and (role is None or _has_perm(role, p))]
+        elif scope == "sales":
+            prefixes = ("business.", "contacts.", "deals.", "products.",
+                        "email.", "inbox.", "automations.", "projects.",
+                        "booking.", "ai.view", "ai.use")
+            out += [f"crm:{p}" for p in MCP_PERMISSIONS
+                    if p.startswith(prefixes)
+                    and not p.startswith("finance.")
+                    and (role is None or _has_perm(role, p))]
+        elif scope == "full":
+            out += [f"crm:{p}" for p in MCP_PERMISSIONS
+                    if role is None or _has_perm(role, p)]
+        else:
+            out.append(scope)
+    return list(dict.fromkeys(out))
 
 
 def validate_ip_allowlist(entries):

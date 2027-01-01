@@ -20,7 +20,7 @@ from ..api_service import (API_SCOPES, WEBHOOK_EVENTS, attempt_delivery,
                            generate_api_key, generate_webhook_secret,
                            queue_webhook_event, serialize_api_key,
                            serialize_delivery, serialize_webhook,
-                           validate_ip_allowlist, validate_scopes,
+                           expand_scopes, validate_ip_allowlist, validate_scopes,
                            validate_webhook_events, validate_webhook_url)
 from ..audit import audit
 from ..automation_service import emit_event
@@ -50,7 +50,7 @@ def now():
 # ------------------------------------------------------------------ schemas
 class ApiKeyIn(BaseModel):
     name: str = Field(min_length=1, max_length=160)
-    scopes: list[str] = Field(min_length=1, max_length=20)
+    scopes: list[str] = Field(min_length=1, max_length=80)
     ip_allowlist: list[str] = Field(default_factory=list, max_length=50)
     rate_limit_per_minute: int = Field(default=300, ge=1, le=100000)
     expires_at: datetime | None = None
@@ -481,14 +481,14 @@ def create_api_key(business_id: str, body: ApiKeyIn,
                    db: Session = Depends(get_db)):
     full, prefix, key_hash = generate_api_key()
     key = ApiKey(business_id=business_id, name=body.name, prefix=prefix,
-                 key_hash=key_hash, scopes=json.dumps(validate_scopes(body.scopes)),
+                 key_hash=key_hash, scopes=json.dumps(expand_scopes(body.scopes, m.role)),
                  ip_allowlist=json.dumps(validate_ip_allowlist(body.ip_allowlist)),
                  rate_limit_per_minute=body.rate_limit_per_minute,
                  expires_at=aware(body.expires_at), created_by_user_id=m.user_id)
     db.add(key); db.flush()
     audit(db, business_id=business_id, actor_id=m.user_id, action="api_key.create",
           entity_type="api_key", entity_id=key.id,
-          details={"name": key.name, "prefix": prefix, "scopes": body.scopes})
+          details={"name": key.name, "prefix": prefix, "scopes": json.loads(key.scopes)})
     db.commit(); db.refresh(key)
     return {**serialize_api_key(key), "api_key": full,
             "warning": "Copy this key now - it will not be shown again."}
