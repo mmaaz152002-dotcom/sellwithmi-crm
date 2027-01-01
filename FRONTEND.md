@@ -338,18 +338,59 @@ state until hidden; never persisted in frontend storage.
   currency selector + 6/12/24-month timeline; no graphs when finance
   figures are redacted (no finance.view).
 
-## Email connections UI (2027-01-01)
+## Email settings UX (2027-01-01, redesign)
 
-- Settings has General / Email-SMTP tabs (`/settings?tab=email`).
-  Owner/Admin manages connections (Simple SMTP, SES SMTP, SES API),
-  identities, assignment matrix (business x user x campaign/inbox/
-  transactional/default), system identity, test connection/send, and
-  DNS SPF/DKIM/DMARC checks. Secrets are write-only, never prefilled.
-- Regular users only see identities assigned to them (read-only).
-  Campaign/sequence sender pickers list campaign-assigned identities;
-  inbox compose/reply pickers list inbox-assigned identities; sending
-  account and mailbox credential forms are removed in favour of
-  Settings -> Email / SMTP.
+- Settings tabs: General / Email (`/settings?tab=email`) / Logs.
+  The Email tab is organised by goal, never by the
+  connection/identity/assignment model: overview first with three
+  purpose cards (System email = password recovery/invites, Campaign
+  senders per business, Personal inboxes per user+business) showing
+  count, configured/missing status, business coverage, health
+  warnings and an Add button, plus a setup checklist for whatever is
+  missing (system, campaign sender per business, inbox, unfinished
+  setups, warnings) with one-click actions into the wizard.
+- One "Add email account" wizard (`components/EmailAccountWizard.tsx`,
+  shared bits in `components/emailShared.tsx`) for add AND edit:
+  1 What is it for? (system/campaigns+ business/inbox+ business, plus
+  extra-role checkboxes incl. one-to-one; system+campaigns is blocked
+  with a plain explanation) -> 2 Provider preset (Google Workspace/
+  Gmail smtp.gmail.com:587 TLS + imap.gmail.com:993 SSL with app-
+  password note, Microsoft 365 smtp.office365.com:587 +
+  outlook.office365.com:993, Amazon SES SMTP, Amazon SES API keys,
+  Custom; server fields auto-filled, Advanced collapsed; SES regions
+  shown with friendly names, SMTP host auto-filled, SES SMTP
+  credentials vs AWS access keys explained in one line each, sandbox/
+  verified-domain reminder, SES-cannot-receive warning for inboxes)
+  -> 3 Sender name/email/reply-to + credentials (write-only, show/hide,
+  blank-on-edit keeps, validation; IMAP same-password default) ->
+  4 Who can use it? (business multi-select chips, campaign everyone-
+  eligible vs selected people, inbox business+person, default toggles;
+  existing access the simple model cannot express is listed and kept
+  verbatim unless unticked; legacy shared inbox becomes per-person)
+  -> 5 Test & finish (saved summary, test connection, send test,
+  SPF/DKIM/DMARC check with copyable found records + labelled
+  suggested SPF/DMARC and provider DKIM guidance; DKIM keys are never
+  invented). Save runs connection -> identity -> assignments on the
+  existing APIs only; on failure it says what was/was not saved and
+  retry reuses the created connection/identity (PATCH, no duplicates).
+  Connections with no identity appear under "Needs finishing".
+  Payload note: always send concrete host/port/imap_port (explicit
+  nulls crash backend create; defaults apply only at insert).
+- Existing accounts are grouped by purpose (an account appears under
+  each job it does), searchable, with sender/provider/business+person
+  chips/health/last-tested/warnings and Edit (same wizard prefilled),
+  Test, Send test, Domain check, Disable/Enable, Delete (identity,
+  plus its connection when it was the only identity). Technical
+  details (hosts, ports, TLS, region, limits, secret saved/not-set)
+  live only under a per-row Details disclosure. Empty state has one
+  CTA with examples (sales@khutbif-ai.hu campaign sender vs personal
+  inbox). Loading/error/success states throughout; secrets never
+  displayed.
+- Regular users keep the read-only view of senders/inboxes assigned
+  to them (plain-language labels). Campaign/sequence sender pickers
+  list campaign-assigned identities; inbox compose/reply pickers list
+  inbox-assigned identities; Email/Inbox banners point to
+  Settings -> Email.
 
 ## Contacts inline create (2027-01-01)
 

@@ -64,7 +64,7 @@ type Named = { id: string; name: string; email?: string; from_email?: string;
   stages?: { id: string; name: string; is_won: boolean; is_lost: boolean }[] };
 
 /* Reply/compose senders come only from identities assigned for inbox use
-   to this user in the business (Settings -> Email / SMTP). */
+   to this user in the business (Settings -> Email). */
 type InboxSender = { id: string; identity_id: string; name: string;
   from_email: string; is_default: boolean };
 const toInboxSenders = (items: AvailableIdentity[] | undefined): InboxSender[] =>
@@ -492,7 +492,7 @@ function Thread({ detail, onBack, invalidate, setNotice,
       {!noteMode && !available.isLoading && senderOptions.length === 0 &&
         <p className="text-sm text-[#92400E] bg-[#FEF3C7] rounded-xl px-3 py-2 mb-2">
           No inbox identity is assigned to you for this business. An
-          Owner/Admin can assign one in Settings → Email / SMTP.</p>}
+          Owner/Admin can assign one in Settings → Email.</p>}
       {mode === "forward" && !noteMode &&
         <input className="input mb-2" type="email" placeholder="Forward to email"
           value={forwardTo} onChange={e => setForwardTo(e.target.value)} />}
@@ -1259,11 +1259,11 @@ function Mailboxes({ businessId, isAdmin, onClose, setNotice, invalidate }: {
   return <Modal title="Mailboxes (IMAP)" onClose={onClose}>
     <div className="space-y-3">
       <EmailSettingsBanner text={isAdmin
-        ? "Mailbox setup moved: add the connection (with IMAP fields), " +
-          "create an identity and assign it for Inbox use to a specific " +
-          "user in Settings. Existing mailboxes below can still be synced."
-        : "Mailboxes are set up by an Owner/Admin in Settings. You only " +
-          "see the inbox identities assigned to you — no credentials."} />
+        ? "Personal inboxes are set up in Settings → Email: add the " +
+          "mailbox there and assign it to one person per business. " +
+          "Existing mailboxes below can still be synced."
+        : "Inboxes are set up by an Owner/Admin in Settings → Email. " +
+          "You only see the inbox assigned to you — never any passwords."} />
       {isAdmin ? <>
         {boxes.isLoading && <p className="text-sm text-[#555]">Loading mailboxes…</p>}
         {boxes.isError && <p className="text-sm text-[#B91C1C]">
@@ -1387,7 +1387,7 @@ function Compose({ defaultBusiness, memberships, presetContact, onClose, invalid
         {!available.isLoading && senderOptions.length === 0 &&
           <span className="block text-xs text-[#B91C1C] mt-1">
             No inbox identity assigned to you for this business — an
-            Owner/Admin can assign one in Settings → Email / SMTP.</span>}
+            Owner/Admin can assign one in Settings → Email.</span>}
       </Field>
       <Field label="Subject"><input className="input" required value={subject}
         onChange={e => setSubject(e.target.value)} /></Field>

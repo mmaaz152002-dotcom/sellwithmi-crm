@@ -1,7 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { api } from "./api";
 
-/* Email connections contract (Settings -> Email / SMTP).
+/* Email connections contract (Settings -> Email).
    Secrets are write-only: the API only ever returns has_* booleans. */
 
 export type EmailProvider = "smtp" | "ses_smtp" | "ses_api";

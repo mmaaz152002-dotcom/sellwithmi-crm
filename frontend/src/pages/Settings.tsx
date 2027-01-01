@@ -33,12 +33,12 @@ export default function Settings(){
   const invite=useMutation({mutationFn:()=>api.invite(activeId!,email,role),onSuccess:()=>{setEmail("");qc.invalidateQueries({queryKey:["members",activeId]});setMsg("Invite sent (Mailpit locally) or existing user added.");},onError:(e:any)=>setMsg(e.message)});
   return <div className="space-y-4">
     <div><h1 className="text-[26px] font-semibold">Settings</h1><p className="text-sm text-[#555]">{tab==="email"
-      ? "Email connections, identities and assignments for all businesses (Owner/Admin managed)."
+      ? "System email, campaign senders and personal inboxes for all businesses."
       : tab==="logs"
         ? "Admin error and warning logs across all businesses (Owner/Admin only)."
         : "Businesses, team members, roles and audit log."}</p></div>
     <div className="flex gap-1 overflow-x-auto" role="tablist" aria-label="Settings sections">
-      {[["general","General"],["email","Email / SMTP"],...(showLogsTab?[["logs","Logs"]]:[])].map(([id,label])=>
+      {[["general","General"],["email","Email"],...(showLogsTab?[["logs","Logs"]]:[])].map(([id,label])=>
         <button key={id} role="tab" aria-selected={tab===id} onClick={()=>setTab(id)}
           className={`px-4 py-2 rounded-full text-sm font-semibold whitespace-nowrap ${tab===id?"bg-[#2E2E2E] text-white":"bg-white border border-[#E5E7EB]"}`}>{label}</button>)}
     </div>

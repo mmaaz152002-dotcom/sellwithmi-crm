@@ -120,6 +120,31 @@ Contact/Company → Deal (sales Kanban, product line items with prices)
 
 ## Current status
 
+- Email settings UX redesign (frontend, 2027-01-01): Settings -> Email
+  rebuilt around goals instead of Connection/Identity/Assignments.
+  Overview: System email / Campaign senders / Personal inboxes purpose
+  cards (count, configured/missing, coverage, health warnings, Add) +
+  setup checklist with one-click actions. One Add/Edit wizard
+  (components/EmailAccountWizard.tsx + emailShared.tsx): purpose +
+  extra roles (system+campaigns blocked plainly) -> provider presets
+  (Google/Microsoft 365/SES SMTP/SES API/Custom, auto-filled servers,
+  Advanced collapsed, friendly SES regions, SMTP-creds-vs-AWS-keys and
+  sandbox notes) -> sender + write-only credentials -> who can use it
+  (business chips, campaign eligible/selected people, inbox person,
+  defaults; unmodelled existing access kept verbatim) -> test
+  connection/send + copyable SPF/DKIM/DMARC. Existing APIs only,
+  backend unchanged; save sequence connection->identity->assignments
+  with retry reusing created rows; unfinished connections listed under
+  "Needs finishing"; accounts grouped by purpose + searchable with
+  Edit/Test/Send test/Domain check/Disable/Delete; non-admin read-only
+  view kept. Fix found by API smoke test: wizard sends concrete
+  host/port/imap_port (explicit nulls crash connection create).
+  Verified: frontend build passed (strict TS, no new any); throwaway
+  pytest smoke of the exact wizard payloads (SES campaign selected-
+  users+default, system with empty assignments, Google inbox, SES API
+  keys, PATCH blank-secret retry) 8 passed incl. foundation, then
+  removed. Not pushed.
+
 - Inbox add-to-pipeline backend (2027-01-01): migration 0017
   deals.description (Text nullable; DealIn/DealPatch/serialize_deal +
   deal list/board search, global search and public-API deal search/

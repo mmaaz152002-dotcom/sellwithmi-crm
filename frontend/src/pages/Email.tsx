@@ -47,7 +47,7 @@ type Analytics = { totals: Stats & { open_rate: number; click_rate: number };
 type Named = { id: string; name: string; contact_count?: number };
 type ContactOpt = { id: string; name: string; email?: string; email_status: string };
 /* Campaign/sequence senders come only from identities assigned for campaign
-   use in this business (Settings -> Email / SMTP); value = sending_account_id. */
+   use in this business (Settings -> Email); value = sending_account_id. */
 type SenderOption = { id: string; identity_id: string; name: string; from_email: string;
   is_default: boolean; health_status: string | null };
 const toSenderOptions = (items: AvailableIdentity[] | undefined): SenderOption[] =>
@@ -318,7 +318,7 @@ function CampaignForm({ businessId, initial, accounts, lists, tags, segments, on
             {a.name} ({a.from_email}){a.is_default ? " — default" : ""}</option>)}</select>
           {!accounts.length && <span className="block text-xs text-[#B91C1C] mt-1">
             No campaign identity assigned to you for this business — an
-            Owner/Admin can assign one in Settings → Email / SMTP.</span>}</Field>
+            Owner/Admin can assign one in Settings → Email.</span>}</Field>
         <Field label="Audience"><select className="input" value={audienceType}
           onChange={e => { setAudienceType(e.target.value); setAudienceId(""); }}>
           <option value="all_subscribed">All subscribed</option>
@@ -482,7 +482,7 @@ function SequenceForm({ businessId, initial, accounts, onClose }: {
             {a.name} ({a.from_email}){a.is_default ? " — default" : ""}</label>)}
           {!accounts.length && <span className="text-sm text-[#B91C1C]">
             No campaign identity assigned to you for this business — an
-            Owner/Admin can assign one in Settings → Email / SMTP.</span>}</div></Field>
+            Owner/Admin can assign one in Settings → Email.</span>}</div></Field>
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
         <Field label="Window start"><input type="number" min={0} max={23} className="input"
           value={startHour} onChange={e => setStartHour(parseInt(e.target.value) || 0)} /></Field>
@@ -575,10 +575,9 @@ function Accounts({ businessId }: { businessId: string }) {
   const available = useAvailableIdentities(businessId, "campaign");
   const assigned = toSenderOptions(available.data?.items);
   return <div className="space-y-3">
-    <EmailSettingsBanner text={"Sending accounts are now managed centrally: " +
-      "connections (Simple SMTP / Amazon SES), identities and who may use " +
-      "them per business are set up by an Owner/Admin in Settings. This " +
-      "list is read-only — no credentials are created or edited here."} />
+    <EmailSettingsBanner text={"Campaign senders are managed in Settings " +
+      "→ Email, where an Owner/Admin chooses who may use each sender per " +
+      "business. This list is read-only."} />
     <div className="card p-4">
       <h3 className="font-semibold text-sm">Campaign identities assigned to you</h3>
       {available.isLoading
@@ -586,7 +585,7 @@ function Accounts({ businessId }: { businessId: string }) {
         : assigned.length === 0
           ? <p className="text-sm text-[#555] mt-1">None yet for this business.
               Ask an Owner/Admin to assign a campaign identity in
-              Settings → Email / SMTP.</p>
+              Settings → Email.</p>
           : <ul className="mt-2 space-y-1.5 text-sm">{assigned.map(a =>
               <li key={a.id} className="flex flex-wrap items-center gap-2">
                 <span className="font-medium">{a.name}</span>
@@ -600,7 +599,7 @@ function Accounts({ businessId }: { businessId: string }) {
       : !accounts.data?.length
         ? <div className="card p-10 text-center text-sm text-[#555]">
             No legacy sending accounts for this business. Add a connection
-            and identity in Settings → Email / SMTP.</div>
+            and identity in Settings → Email.</div>
         : <div className="space-y-3">{accounts.data.map(a =>
             <div key={a.id} className="card p-4 flex flex-wrap gap-3 items-center">
               <div className="flex-1 min-w-[240px]">
