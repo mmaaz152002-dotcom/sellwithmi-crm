@@ -12,8 +12,9 @@ import json
 import os
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
+from typing import Any
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
-from fastapi.responses import Response
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 from ..audit import audit
@@ -1750,6 +1751,56 @@ class LedgerPatch(BaseModel):
     due_date: datetime | None = None
 
 
+# Bulk (Finance Sheet) payloads are deliberately loose at the schema level:
+# value validation happens in the endpoint so every bad row can be reported
+# as {client_id, field, message} and nothing is applied (atomic save).
+class LedgerBulkCreate(BaseModel):
+    client_id: Any = None
+    business_id: Any = None
+    entry_type: Any = None
+    date: Any = None
+    category: Any = None
+    description: Any = None
+    counterparty: Any = None
+    account: Any = None
+    amount_minor: Any = None
+    currency: Any = None
+    status: Any = None
+    recurring_interval: Any = None
+    method: Any = None
+
+
+class LedgerBulkUpdate(BaseModel):
+    client_id: Any = None
+    business_id: Any = None
+    record_type: Any = None
+    record_id: Any = None
+    entry_type: Any = None
+    date: Any = None
+    category: Any = None
+    description: Any = None
+    counterparty: Any = None
+    account: Any = None
+    amount_minor: Any = None
+    currency: Any = None
+    status: Any = None
+    recurring_interval: Any = None
+    method: Any = None
+
+
+class LedgerBulkDelete(BaseModel):
+    client_id: Any = None
+    business_id: Any = None
+    record_type: Any = None
+    record_id: Any = None
+
+
+class LedgerBulkIn(BaseModel):
+    creates: list[LedgerBulkCreate] = Field(default_factory=list)
+    updates: list[LedgerBulkUpdate] = Field(default_factory=list)
+    deletes: list[LedgerBulkDelete] = Field(default_factory=list)
+
+
 def authorized_business_ids(db, user, permission: str) -> list[str]:
     memberships = (db.query(Membership).filter_by(user_id=user.id)
                    .join(Business, Business.id == Membership.business_id)
@@ -1818,6 +1869,90 @@ def _ledger_item_for(db, record_type: str, row) -> dict:
     name = business.name if business else None
     return (payment_item(row, name) if record_type == "payment"
             else expense_item(row, name))
+
+
+def _automatic_core_fields(pay: Payment, data: dict) -> list[str]:
+    """Core fields an update tries to change on an automatic payment.
+    Only category/account/description (annotations) may change; values
+    identical to the stored ones are not changes. `data` is exclude_unset."""
+    current_status = {"succeeded": "paid", "pending": "pending"}.get(
+        pay.status, pay.status)
+    checks = {
+        "amount_minor": (data.get("amount_minor"), pay.amount_minor),
+        "currency": ((data.get("currency") or "").upper() or None, pay.currency),
+        "status": (data.get("status"), current_status),
+        "counterparty": ((data.get("counterparty") or "").strip() or None,
+                         (pay.counterparty or "").strip() or None),
+        "recurring_interval": (data.get("recurring_interval"),
+                               pay.recurring_interval or "none"),
+        "method": (data.get("method"), pay.method),
+    }
+    changed = [field for field, (new, old) in checks.items()
+               if field in data and new is not None and new != old]
+    if "date" in data and data["date"] and \
+            aware(data["date"]).date() != aware(pay.paid_at).date():
+        changed.append("date")
+    return changed
+
+
+def _apply_ledger_update(db, business_id, record_type: str, row, data: dict):
+    """Apply an already-validated ledger patch (exclude_unset dict) to an
+    Expense/Payment row. Caller commits. Automatic payments reach here only
+    with annotation fields (category/account/description) changed."""
+    if record_type == "expense":
+        exp = row
+        if "category" in data and data["category"]:
+            exp.category = ensure_category(
+                db, business_id, data["category"], "expense").name
+        if "description" in data:
+            exp.title = (data["description"] or "").strip() or exp.category
+        if "counterparty" in data:
+            exp.vendor = (data["counterparty"] or "").strip() or None
+        if "account" in data:
+            exp.account = (data["account"] or "").strip() or None
+        if "amount_minor" in data and data["amount_minor"] is not None:
+            exp.amount_minor = data["amount_minor"]
+        if "currency" in data and data["currency"]:
+            exp.currency = data["currency"].upper()
+        if "date" in data and data["date"]:
+            exp.expense_date = aware(data["date"])
+        if "due_date" in data:
+            exp.due_date = aware(data["due_date"])
+        if "recurring_interval" in data and data["recurring_interval"]:
+            exp.recurring_interval = data["recurring_interval"]
+        if "method" in data:
+            exp.method = data["method"]
+        if "status" in data and data["status"]:
+            exp.status = data["status"]
+            exp.paid_at = (aware(exp.expense_date)
+                           if exp.status == "paid" else None)
+        elif exp.status == "paid" and "date" in data and data["date"]:
+            exp.paid_at = aware(exp.expense_date)
+        return exp
+    pay = row
+    if is_manual_payment(pay):
+        if "amount_minor" in data and data["amount_minor"] is not None:
+            pay.amount_minor = data["amount_minor"]
+        if "currency" in data and data["currency"]:
+            pay.currency = data["currency"].upper()
+        if "date" in data and data["date"]:
+            pay.paid_at = aware(data["date"])
+        if "counterparty" in data:
+            pay.counterparty = (data["counterparty"] or "").strip() or None
+        if "recurring_interval" in data and data["recurring_interval"]:
+            pay.recurring_interval = data["recurring_interval"]
+        if "method" in data and data["method"]:
+            pay.method = data["method"]
+        if "status" in data and data["status"]:
+            pay.status = "succeeded" if data["status"] == "paid" else "pending"
+    if "category" in data and data["category"]:
+        pay.category = ensure_category(
+            db, business_id, data["category"], "income").name
+    if "account" in data:
+        pay.account = (data["account"] or "").strip() or None
+    if "description" in data:
+        pay.description = (data["description"] or "").strip() or None
+    return pay
 
 
 def _ledger_range(date_from, date_to, month):
@@ -1937,93 +2072,19 @@ def patch_ledger_entry(business_id: str, record_type: str, record_id: str,
                             data.get("method"))
     ensure_default_categories(db, business_id)
     if record_type == "expense":
-        exp = get_expense(db, business_id, record_id)
-        if "category" in data and data["category"]:
-            exp.category = ensure_category(
-                db, business_id, data["category"], "expense").name
-        if "description" in data:
-            exp.title = (data["description"] or "").strip() or exp.category
-        if "counterparty" in data:
-            exp.vendor = (data["counterparty"] or "").strip() or None
-        if "account" in data:
-            exp.account = (data["account"] or "").strip() or None
-        if "amount_minor" in data and data["amount_minor"] is not None:
-            exp.amount_minor = data["amount_minor"]
-        if "currency" in data and data["currency"]:
-            exp.currency = data["currency"].upper()
-        if "date" in data and data["date"]:
-            exp.expense_date = aware(data["date"])
-        if "due_date" in data:
-            exp.due_date = aware(data["due_date"])
-        if "recurring_interval" in data and data["recurring_interval"]:
-            exp.recurring_interval = data["recurring_interval"]
-        if "method" in data:
-            exp.method = data["method"]
-        if "status" in data and data["status"]:
-            exp.status = data["status"]
-            exp.paid_at = (aware(exp.expense_date)
-                           if exp.status == "paid" else None)
-        elif exp.status == "paid" and "date" in data:
-            exp.paid_at = aware(exp.expense_date)
-        audit(db, business_id=business_id, actor_id=user.id,
-              action="finance.ledger_updated", entity_type="expense",
-              entity_id=exp.id)
-        db.commit()
-        return _ledger_item_for(db, "expense", exp)
-
-    pay = get_payment(db, business_id, record_id)
-    if not is_manual_payment(pay):
-        # Automatic payments (invoice/subscription/external/refund/sample):
-        # annotation only — category, account, description.
-        current_status = {"succeeded": "paid", "pending": "pending"}.get(
-            pay.status, pay.status)
-        core_checks = {
-            "amount_minor": (data.get("amount_minor"), pay.amount_minor),
-            "currency": ((data.get("currency") or "").upper() or None,
-                         pay.currency),
-            "status": (data.get("status"), current_status),
-            "counterparty": (data.get("counterparty"), pay.counterparty),
-            "recurring_interval": (data.get("recurring_interval"),
-                                   pay.recurring_interval or "none"),
-            "method": (data.get("method"), pay.method),
-        }
-        for field, (new, old) in core_checks.items():
-            if field in data and new is not None and new != old:
-                raise HTTPException(
-                    422, "Automatic payments can only be annotated "
-                         "(category, account, description)")
-        if "date" in data and data["date"] and \
-                aware(data["date"]).date() != aware(pay.paid_at).date():
+        row = get_expense(db, business_id, record_id)
+    else:
+        row = get_payment(db, business_id, record_id)
+        if not is_manual_payment(row) and _automatic_core_fields(row, data):
             raise HTTPException(
                 422, "Automatic payments can only be annotated "
                      "(category, account, description)")
-    else:
-        if "amount_minor" in data and data["amount_minor"] is not None:
-            pay.amount_minor = data["amount_minor"]
-        if "currency" in data and data["currency"]:
-            pay.currency = data["currency"].upper()
-        if "date" in data and data["date"]:
-            pay.paid_at = aware(data["date"])
-        if "counterparty" in data:
-            pay.counterparty = (data["counterparty"] or "").strip() or None
-        if "recurring_interval" in data and data["recurring_interval"]:
-            pay.recurring_interval = data["recurring_interval"]
-        if "method" in data and data["method"]:
-            pay.method = data["method"]
-        if "status" in data and data["status"]:
-            pay.status = "succeeded" if data["status"] == "paid" else "pending"
-    if "category" in data and data["category"]:
-        pay.category = ensure_category(
-            db, business_id, data["category"], "income").name
-    if "account" in data:
-        pay.account = (data["account"] or "").strip() or None
-    if "description" in data:
-        pay.description = (data["description"] or "").strip() or None
+    _apply_ledger_update(db, business_id, record_type, row, data)
     audit(db, business_id=business_id, actor_id=user.id,
-          action="finance.ledger_updated", entity_type="payment",
-          entity_id=pay.id)
+          action="finance.ledger_updated", entity_type=record_type,
+          entity_id=row.id)
     db.commit()
-    return _ledger_item_for(db, "payment", pay)
+    return _ledger_item_for(db, record_type, row)
 
 
 @router.delete("/api/v1/businesses/{business_id}/finance/ledger/{record_type}/{record_id}")
@@ -2047,6 +2108,256 @@ def delete_ledger_entry(business_id: str, record_type: str, record_id: str,
     db.commit()
     return {"deleted": True, "id": f"{record_type}:{row.id}",
             "record_id": row.id, "record_type": record_type}
+
+
+BULK_MAX_OPS = 2000
+
+
+def _bulk_parse_date(value) -> datetime | None:
+    if isinstance(value, datetime):
+        return aware(value)
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        return aware(datetime.fromisoformat(text))
+    except ValueError:
+        return None
+
+
+@router.post("/api/v1/finance/ledger/bulk")
+def bulk_ledger(payload: LedgerBulkIn, user: User = Depends(current_user),
+                db: Session = Depends(get_db)):
+    """Finance Sheet save: creates + updates + deletes across businesses in
+    ONE transaction. Everything is validated first (finance.edit per
+    business, record belongs to that business, automatic payments
+    annotation-only, entry_type immutable, amounts/currency/status/
+    recurring/date); any error applies nothing and returns
+    {detail: {message, errors: [{client_id, field, message}]}}."""
+    total_ops = len(payload.creates) + len(payload.updates) + len(payload.deletes)
+    if total_ops > BULK_MAX_OPS:
+        # JSONResponse (not HTTPException): the global handler stringifies
+        # dict details, and the sheet needs the structured error list.
+        return JSONResponse({"detail": {
+            "message": f"Bulk save is limited to {BULK_MAX_OPS} operations",
+            "errors": [{"client_id": None, "field": "creates",
+                        "message": f"Too many operations ({total_ops})"}]}},
+            status_code=422)
+    errors: list[dict] = []
+    permission_denied = False
+    authorized = set(authorized_business_ids(db, user, "finance.edit"))
+    seen_clients: set = set()
+    seen_targets: set = set()
+
+    def err(client_id, field, message):
+        errors.append({"client_id": client_id, "field": field,
+                       "message": message})
+
+    def check_client(op) -> None:
+        cid = op.client_id
+        if isinstance(cid, bool) or not isinstance(cid, (str, int)) \
+                or (isinstance(cid, str) and not cid.strip()):
+            err(cid if isinstance(cid, (str, int)) else None, "client_id",
+                "client_id is required")
+            return
+        key = (type(cid).__name__, cid)
+        if key in seen_clients:
+            err(cid, "client_id", "client_id must be unique in a bulk save")
+        seen_clients.add(key)
+
+    def check_business(op) -> bool:
+        nonlocal permission_denied
+        if not isinstance(op.business_id, str) or not op.business_id:
+            err(op.client_id, "business_id", "business_id is required")
+            return False
+        if op.business_id not in authorized:
+            # Same answer for unknown and unauthorized businesses: no leak.
+            permission_denied = True
+            err(op.client_id, "business_id",
+                "No finance.edit permission for this business")
+            return False
+        return True
+
+    def validate_values(op, data: dict, *, require_core: bool,
+                        expected_type: str | None = None) -> dict:
+        data = dict(data)
+        for field, max_len in (("category", 120), ("description", 500),
+                               ("counterparty", 200), ("account", 200),
+                               ("method", 30)):
+            value = data.get(field)
+            if value is not None and not isinstance(value, str):
+                err(op.client_id, field, f"{field} must be text")
+            elif value is not None and len(value) > max_len:
+                err(op.client_id, field, f"{field} is too long")
+        entry_type = data.get("entry_type")
+        if require_core and entry_type not in ("income", "expense"):
+            err(op.client_id, "entry_type",
+                "entry_type must be income or expense")
+        elif expected_type and entry_type and entry_type != expected_type:
+            err(op.client_id, "entry_type", "entry_type cannot be changed")
+        if "date" in data or require_core:
+            if data.get("date") is None:
+                if require_core:
+                    err(op.client_id, "date", "date is required")
+            else:
+                parsed = _bulk_parse_date(data["date"])
+                if parsed is None:
+                    err(op.client_id, "date", "date must be an ISO date/datetime")
+                else:
+                    data["date"] = parsed
+        if "amount_minor" in data or require_core:
+            amount = data.get("amount_minor")
+            if amount is None:
+                if require_core:
+                    err(op.client_id, "amount_minor", "amount_minor is required")
+            elif isinstance(amount, bool) or not isinstance(amount, int):
+                err(op.client_id, "amount_minor",
+                    "amount_minor must be a positive integer (minor units)")
+            elif amount <= 0 or amount > 10**12:
+                err(op.client_id, "amount_minor",
+                    "amount_minor must be greater than 0")
+        currency = data.get("currency")
+        if currency and not isinstance(currency, str):
+            err(op.client_id, "currency", "Currency must be HUF, EUR or USD")
+        elif currency:
+            if currency.upper() not in LEDGER_CURRENCIES:
+                err(op.client_id, "currency", "Currency must be HUF, EUR or USD")
+            else:
+                data["currency"] = currency.upper()
+        status = data.get("status")
+        if status and status not in ("paid", "pending", "overdue"):
+            err(op.client_id, "status",
+                "Status must be paid, pending or overdue")
+        recurring = data.get("recurring_interval")
+        if recurring and recurring not in tuple(RECURRING_INTERVALS):
+            err(op.client_id, "recurring_interval",
+                "recurring_interval must be none, monthly or yearly")
+        method = data.get("method")
+        if method and method not in tuple(PAYMENT_METHODS):
+            err(op.client_id, "method", "Invalid payment method")
+        return data
+
+    def load_record(op, allowed: bool):
+        """Validate record_type/record_id + duplicate target; return the row
+        (scoped to the op's business) or None. Never loads rows from a
+        business the user cannot finance.edit."""
+        if op.record_type not in ("payment", "expense"):
+            err(op.client_id, "record_type",
+                "record_type must be payment or expense")
+            return None
+        if not isinstance(op.record_id, str) or not op.record_id:
+            err(op.client_id, "record_id", "record_id is required")
+            return None
+        target = (op.record_type, op.record_id)
+        if target in seen_targets:
+            err(op.client_id, "record_id",
+                "Record appears more than once in this bulk save")
+        seen_targets.add(target)
+        if not allowed:
+            return None
+        model = Payment if op.record_type == "payment" else Expense
+        row = (db.query(model)
+               .filter_by(id=op.record_id, business_id=op.business_id)
+               .filter(model.deleted_at.is_(None)).first())
+        if row is None:
+            err(op.client_id, "record_id", "Ledger entry not found")
+        return row
+
+    creates, updates, deletes = [], [], []
+    for op in payload.creates:
+        check_client(op)
+        allowed = check_business(op)
+        data = validate_values(op, op.model_dump(), require_core=True)
+        if allowed and not data.get("currency"):
+            business = db.get(Business, op.business_id)
+            data["currency"] = (business.currency if business and
+                                business.currency in LEDGER_CURRENCIES
+                                else "HUF")
+        data["status"] = data.get("status") or "paid"
+        data["recurring_interval"] = data.get("recurring_interval") or "none"
+        creates.append((op, data))
+    for op in payload.updates:
+        check_client(op)
+        allowed = check_business(op)
+        row = load_record(op, allowed)
+        expected = ("income" if op.record_type == "payment" else "expense") \
+            if op.record_type in ("payment", "expense") else None
+        raw = op.model_dump(exclude_unset=True)
+        for key in ("client_id", "business_id", "record_type", "record_id"):
+            raw.pop(key, None)
+        errors_before = len(errors)
+        data = validate_values(op, raw, require_core=False,
+                               expected_type=expected)
+        if row is not None and op.record_type == "payment" \
+                and not is_manual_payment(row) \
+                and len(errors) == errors_before:
+            for field in _automatic_core_fields(row, data):
+                err(op.client_id, field,
+                    "Automatic payments can only be annotated "
+                    "(category, account, description)")
+        updates.append((op, row, data))
+    for op in payload.deletes:
+        check_client(op)
+        allowed = check_business(op)
+        row = load_record(op, allowed)
+        if row is not None and op.record_type == "payment" \
+                and not is_manual_payment(row):
+            err(op.client_id, "record_id",
+                "Automatic payments cannot be deleted from the ledger")
+        deletes.append((op, row))
+
+    if errors:
+        return JSONResponse({"detail": {
+            "message": "Bulk save failed validation; no changes were applied",
+            "errors": errors}},
+            status_code=403 if permission_denied else 422)
+
+    counts_by_business: dict[str, dict] = {}
+
+    def bump(business_id: str, kind: str) -> None:
+        counts_by_business.setdefault(
+            business_id, {"created": 0, "updated": 0, "deleted": 0})[kind] += 1
+
+    created, updated, deleted = [], [], []
+    try:
+        touched = list(dict.fromkeys(
+            [op.business_id for op, _ in creates]
+            + [op.business_id for op, _, _ in updates]
+            + [op.business_id for op, _ in deletes]))
+        for business_id in touched:
+            ensure_default_categories(db, business_id)
+        for op, data in creates:
+            record_type, row = _create_ledger_entry(
+                db, op.business_id, data, source="ledger_manual",
+                user_id=user.id)
+            bump(op.business_id, "created")
+            created.append({"client_id": op.client_id,
+                            "item": _ledger_item_for(db, record_type, row)})
+        for op, row, data in updates:
+            _apply_ledger_update(db, op.business_id, op.record_type, row, data)
+            db.flush()
+            bump(op.business_id, "updated")
+            updated.append({"client_id": op.client_id,
+                            "item": _ledger_item_for(db, op.record_type, row)})
+        for op, row in deletes:
+            row.deleted_at = now()
+            bump(op.business_id, "deleted")
+            deleted.append({"client_id": op.client_id,
+                            "record_type": op.record_type,
+                            "record_id": op.record_id})
+        for business_id, counts in counts_by_business.items():
+            audit(db, business_id=business_id, actor_id=user.id,
+                  action="finance.ledger_bulk_saved", entity_type="business",
+                  entity_id=business_id, details=counts)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    return {"created": created, "updated": updated, "deleted": deleted,
+            "counts": {"created": len(created), "updated": len(updated),
+                       "deleted": len(deleted)}}
 
 
 # ---------- finance categories ----------

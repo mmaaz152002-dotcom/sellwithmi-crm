@@ -208,6 +208,7 @@ export default function FinancePage() {
   const qc = useQueryClient();
   const isAll = businessId === "all";
   const [tab, setTab] = useState("ledger");
+  const [ledgerSheetDirty, setLedgerSheetDirty] = useState(false);
   const [modal, setModal] = useState<string | null>(null);
   const [invoiceDetail, setInvoiceDetail] = useState<Invoice | null>(null);
   const [changePlanSub, setChangePlanSub] = useState<Subscription | null>(null);
@@ -341,7 +342,12 @@ export default function FinancePage() {
       </>}
     <div className="flex flex-wrap gap-2 items-center">
       {tabs.map(([id, label]) =>
-        <button key={id} onClick={() => setTab(id)}
+        <button key={id} onClick={() => {
+          if (tab === "ledger" && id !== "ledger" && ledgerSheetDirty
+            && !confirm("You have unsaved sheet changes. "
+              + "Discard them and leave the Ledger?")) return;
+          setTab(id);
+        }}
           className={`px-4 py-2 rounded-full text-sm font-semibold ${
             tab === id ? "bg-[#2E2E2E] text-white" : "bg-white border border-[#E5E7EB]"}`}>
           {label}</button>)}
@@ -354,7 +360,8 @@ export default function FinancePage() {
     </div>
 
     {tab === "ledger" &&
-      <FinanceLedger businessId={businessId} memberships={me?.memberships || []} />}
+      <FinanceLedger businessId={businessId} memberships={me?.memberships || []}
+        onSheetDirtyChange={setLedgerSheetDirty} />}
 
     {tab === "subscriptions" && <div className="card overflow-x-auto">
       {subs.isLoading ? <EmptyRow text="Loading subscriptions…" />

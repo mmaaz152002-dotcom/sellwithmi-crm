@@ -491,3 +491,191 @@ def test_existing_payment_expense_endpoints_new_fields():
     assert client.post(f"/api/v1/businesses/{b()}/expenses", json={
         "category": "Travel", "amount_minor": 100, "currency": "GBP"},
         headers=H).status_code == 422
+
+
+# ------------------------------------------------------------ bulk save
+def _bulk_business(name):
+    setup()
+    r = client.post("/api/v1/businesses", json={"name": name}, headers=H)
+    assert r.status_code == 201, r.text
+    return r.json()["id"]
+
+
+def _bulk_create(cid, bid, **kw):
+    payload = {"client_id": cid, "business_id": bid, "entry_type": "income",
+               "date": "2025-12-01", "category": "Services",
+               "description": f"Bulk {cid}", "counterparty": "Bulk Client",
+               "account": "Main", "amount_minor": 10000, "currency": "EUR",
+               "status": "paid", "recurring_interval": "none"}
+    payload.update(kw)
+    return payload
+
+
+def _bulk(c, payload):
+    return c.post("/api/v1/finance/ledger/bulk", json=payload, headers=H)
+
+
+def test_bulk_mixed_create_update_delete_and_signs():
+    bid = _bulk_business("Bulk Mixed")
+    seed = _bulk(client, {"creates": [
+        _bulk_create("seed-inc", bid, amount_minor=50000),
+        _bulk_create("seed-exp", bid, entry_type="expense",
+                     category="Bulk Custom Cat", amount_minor=8000),
+        _bulk_create("seed-del", bid, entry_type="expense",
+                     category="Office", amount_minor=1000),
+    ], "updates": [], "deletes": []})
+    assert seed.status_code == 200, seed.text
+    by_client = {c["client_id"]: c["item"] for c in seed.json()["created"]}
+    assert by_client["seed-inc"]["amount_minor"] == 50000  # income +
+    assert by_client["seed-exp"]["amount_minor"] == -8000  # expense -
+    assert seed.json()["counts"] == {"created": 3, "updated": 0, "deleted": 0}
+    # Custom category create-or-reused like the single ledger endpoint.
+    names = [c["name"] for c in client.get(
+        f"/api/v1/businesses/{bid}/finance/categories").json()]
+    assert "Bulk Custom Cat" in names
+
+    inc, exp, gone = (by_client["seed-inc"], by_client["seed-exp"],
+                      by_client["seed-del"])
+    r = _bulk(client, {
+        "creates": [_bulk_create("new-exp", bid, entry_type="expense",
+                                 category="Travel", amount_minor=2500)],
+        "updates": [
+            {"client_id": "upd-inc", "business_id": bid,
+             "record_type": inc["record_type"], "record_id": inc["record_id"],
+             "entry_type": "income", "amount_minor": 60000,
+             "description": "Bulk seed-inc edited"},
+            {"client_id": "upd-exp", "business_id": bid,
+             "record_type": exp["record_type"], "record_id": exp["record_id"],
+             "status": "pending", "amount_minor": 9000},
+        ],
+        "deletes": [{"client_id": "del-1", "business_id": bid,
+                     "record_type": gone["record_type"],
+                     "record_id": gone["record_id"]}],
+    })
+    assert r.status_code == 200, r.text
+    data = r.json()
+    assert data["counts"] == {"created": 1, "updated": 2, "deleted": 1}
+    assert data["created"][0]["client_id"] == "new-exp"
+    assert data["created"][0]["item"]["amount_minor"] == -2500
+    updated = {u["client_id"]: u["item"] for u in data["updated"]}
+    assert updated["upd-inc"]["amount_minor"] == 60000
+    assert updated["upd-inc"]["description"] == "Bulk seed-inc edited"
+    assert updated["upd-exp"]["amount_minor"] == -9000
+    assert updated["upd-exp"]["status"] == "pending"
+    assert data["deleted"] == [{"client_id": "del-1",
+                                "record_type": gone["record_type"],
+                                "record_id": gone["record_id"]}]
+    rows = client.get(f"/api/v1/businesses/{bid}/finance/ledger").json()
+    assert rows["total"] == 3
+    assert all(i["record_id"] != gone["record_id"] for i in rows["items"])
+
+
+def test_bulk_atomic_rollback_on_one_invalid_row():
+    bid = _bulk_business("Bulk Atomic")
+    r = _bulk(client, {"creates": [
+        _bulk_create("good", bid),
+        _bulk_create("bad-amount", bid, amount_minor=0),
+        _bulk_create("bad-currency", bid, currency="GBP"),
+        _bulk_create("bad-date", bid, date="not-a-date"),
+    ], "updates": [], "deletes": []})
+    assert r.status_code == 422, r.text
+    detail = r.json()["detail"]
+    fields = {(e["client_id"], e["field"]) for e in detail["errors"]}
+    assert ("bad-amount", "amount_minor") in fields
+    assert ("bad-currency", "currency") in fields
+    assert ("bad-date", "date") in fields
+    # Nothing applied, not even the valid first row.
+    assert client.get(f"/api/v1/businesses/{bid}/finance/ledger") \
+        .json()["total"] == 0
+
+
+def test_bulk_permission_isolation_is_atomic():
+    allowed = _bulk_business("Bulk Allowed")
+    forbidden = _bulk_business("Bulk Forbidden")
+    finance_user = _user_client("bulk-finance@test.hu", allowed, "finance")
+    r = _bulk(finance_user, {"creates": [
+        _bulk_create("mine", allowed),
+        _bulk_create("theirs", forbidden),
+    ], "updates": [], "deletes": []})
+    assert r.status_code == 403, r.text
+    errors = r.json()["detail"]["errors"]
+    assert errors == [{"client_id": "theirs", "field": "business_id",
+                       "message": "No finance.edit permission for this business"}]
+    # The authorized create was not applied either.
+    assert client.get(f"/api/v1/businesses/{allowed}/finance/ledger") \
+        .json()["total"] == 0
+    assert client.get(f"/api/v1/businesses/{forbidden}/finance/ledger") \
+        .json()["total"] == 0
+    # Record from another business named under the allowed business: not
+    # found, and a valid sibling create still rolls back.
+    other = _bulk(client, {"creates": [_bulk_create("other-row", forbidden)],
+                           "updates": [], "deletes": []}).json()
+    other_item = other["created"][0]["item"]
+    r = _bulk(finance_user, {
+        "creates": [_bulk_create("mine-2", allowed)],
+        "updates": [{"client_id": "cross", "business_id": allowed,
+                     "record_type": other_item["record_type"],
+                     "record_id": other_item["record_id"],
+                     "amount_minor": 1}],
+        "deletes": []})
+    assert r.status_code == 422, r.text
+    assert client.get(f"/api/v1/businesses/{allowed}/finance/ledger") \
+        .json()["total"] == 0
+
+
+def test_bulk_automatic_annotation_allowed_core_rejected_atomically():
+    bid = _bulk_business("Bulk Automatic")
+    from app.models import Payment
+    db = _state["SessionLocal"]()
+    pay = Payment(business_id=bid, amount_minor=70000, currency="EUR",
+                  method="stripe", status="succeeded",
+                  paid_at=datetime(2025, 12, 2, tzinfo=timezone.utc),
+                  external_id="bulk-auto-1", description="Auto sub payment",
+                  source="stripe", category="Subscriptions", account="Stripe")
+    db.add(pay)
+    db.commit()
+    pay_id = pay.id
+    db.close()
+
+    # Annotation-only update (with unchanged core values, as a sheet sends).
+    r = _bulk(client, {"creates": [], "deletes": [], "updates": [{
+        "client_id": "annotate", "business_id": bid, "record_type": "payment",
+        "record_id": pay_id, "entry_type": "income", "date": "2025-12-02",
+        "category": "Setup fees", "account": "Stripe EU",
+        "description": "Annotated auto payment", "amount_minor": 70000,
+        "currency": "EUR", "status": "paid", "recurring_interval": "none",
+        "method": "stripe"}]})
+    assert r.status_code == 200, r.text
+    item = r.json()["updated"][0]["item"]
+    assert item["category"] == "Setup fees" and item["account"] == "Stripe EU"
+    assert item["amount_minor"] == 70000 and item["origin"] == "automatic"
+
+    # Core edit + a valid create + delete attempt: all rejected, no changes.
+    r = _bulk(client, {
+        "creates": [_bulk_create("sibling", bid)],
+        "updates": [{"client_id": "core", "business_id": bid,
+                     "record_type": "payment", "record_id": pay_id,
+                     "amount_minor": 1}],
+        "deletes": []})
+    assert r.status_code == 422, r.text
+    assert {(e["client_id"], e["field"]) for e in r.json()["detail"]["errors"]} \
+        == {("core", "amount_minor")}
+    rows = client.get(f"/api/v1/businesses/{bid}/finance/ledger").json()
+    assert rows["total"] == 1  # sibling create rolled back
+    assert rows["items"][0]["amount_minor"] == 70000
+    assert rows["items"][0]["category"] == "Setup fees"
+
+    r = _bulk(client, {"creates": [], "updates": [], "deletes": [{
+        "client_id": "del-auto", "business_id": bid,
+        "record_type": "payment", "record_id": pay_id}]})
+    assert r.status_code == 422, r.text
+    # entry_type change is forbidden even for manual rows.
+    manual = _bulk(client, {"creates": [_bulk_create("manual", bid)],
+                            "updates": [], "deletes": []}).json()
+    manual_item = manual["created"][0]["item"]
+    r = _bulk(client, {"creates": [], "deletes": [], "updates": [{
+        "client_id": "flip", "business_id": bid,
+        "record_type": manual_item["record_type"],
+        "record_id": manual_item["record_id"], "entry_type": "expense"}]})
+    assert r.status_code == 422, r.text
+    assert r.json()["detail"]["errors"][0]["field"] == "entry_type"

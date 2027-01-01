@@ -501,6 +501,32 @@ Management permission api_keys.manage (owner/admin only).
   finance.edit businesses only, else requires default_business_id.
   Dedupe on business+date+abs amount+type+description+account+category+
   currency (existing + in-file), skip_duplicates default true.
+- Bulk save (Finance Sheet): `POST /api/v1/finance/ledger/bulk`
+  {creates:[{client_id,business_id,entry_type,date,category,
+  description,counterparty,account,amount_minor>0,currency,status,
+  recurring_interval,method?}], updates:[{client_id,business_id,
+  record_type,record_id, ...same fields optional}], deletes:
+  [{client_id,business_id,record_type,record_id}]} (max 2000 ops).
+  Atomic all-or-nothing across businesses: everything is validated
+  before any write (finance.edit per business — unknown and
+  unauthorized businesses get the same 403 error, no leak; record
+  must belong to the named business; automatic payments
+  annotation-only category/account/description, unchanged core values
+  allowed, delete forbidden; entry_type immutable; amount positive
+  int minor; currency HUF/EUR/USD; status/recurring/method enums;
+  ISO date/datetime; duplicate client_id or duplicate record target
+  rejected). Any error applies nothing (not even default/custom
+  categories) and returns 403 (permission) or 422 with
+  `{"detail": {"message": ..., "errors": [{client_id, field,
+  message}]}}` via JSONResponse (global handler stringifies dict
+  details). Success applies creates/updates/deletes in one
+  transaction reusing `_create_ledger_entry`/`_apply_ledger_update`
+  (single PATCH uses the same helpers), custom categories
+  create-or-reuse, one `finance.ledger_bulk_saved` audit per touched
+  business with counts only, and returns {created:[{client_id,item}],
+  updated:[{client_id,item}], deleted:[{client_id,record_type,
+  record_id}], counts:{created,updated,deleted}} with the normal
+  signed ledger-row serializer (income +, expense -).
 - Dashboard analytics adds finance_series (monthly, zero-filled, <=36
   months), finance_by_category/business/account, finance_currencies for
   the selected range, finance.view businesses only (empty when redacted).

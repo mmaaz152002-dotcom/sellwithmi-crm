@@ -3,11 +3,25 @@ export type Me = { user:{id:string;name:string;email:string;is_active:boolean}; 
 export type Business = { id:string;name:string;slug:string;color:string;currency:string;timezone:string;status:string;role:string };
 export type Member = { membership_id:string;user_id:string;name:string;email:string;role:string };
 
+export type ApiError = Error & { status:number; data:unknown };
+const asRecord = (v:unknown):Record<string,unknown>|null =>
+  v && typeof v==="object" && !Array.isArray(v) ? v as Record<string,unknown> : null;
+function apiError(status:number, data:unknown):ApiError{
+  const root = asRecord(data);
+  const detail = asRecord(root?.detail);
+  const message =
+    (typeof asRecord(root?.error)?.message==="string" && asRecord(root?.error)?.message as string)
+    || (typeof detail?.message==="string" && detail.message)
+    || (typeof root?.detail==="string" && root.detail)
+    || (typeof root?.message==="string" && root.message)
+    || `Request failed (${status})`;
+  const err = new Error(message) as ApiError;
+  err.status = status; err.data = data; return err;
+}
 async function req<T>(path:string, init:RequestInit={}):Promise<T>{
   const res = await fetch(path,{credentials:"include",headers:{"Content-Type":"application/json","X-Requested-With":"XMLHttpRequest",...(init.headers||{})},...init});
-  const data = await res.json().catch(()=>({}));
-  if(!res.ok){ const err = new Error(data?.error?.message || `Request failed (${res.status})`) as Error & {status:number};
-    err.status = res.status; throw err; }
+  const data:unknown = await res.json().catch(()=>({}));
+  if(!res.ok) throw apiError(res.status, data);
   return data as T;
 }
 export const api = {
@@ -18,8 +32,8 @@ export const api = {
   del:<T,>(path:string)=>req<T>(path,{method:"DELETE"}),
   upload:async<T,>(path:string,form:FormData):Promise<T>=>{
     const res=await fetch(path,{method:"POST",credentials:"include",headers:{"X-Requested-With":"XMLHttpRequest"},body:form});
-    const data=await res.json().catch(()=>({}));
-    if(!res.ok) throw new Error(data?.error?.message||`Request failed (${res.status})`);
+    const data:unknown=await res.json().catch(()=>({}));
+    if(!res.ok) throw apiError(res.status, data);
     return data as T;
   },
   download:async(path:string,filename:string,body?:unknown)=>{

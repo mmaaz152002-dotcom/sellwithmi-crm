@@ -7,6 +7,7 @@ import {
 } from "lucide-react";
 import { api, type Membership } from "../lib/api";
 import { money, signedMoney } from "../lib/money";
+import FinanceLedgerSheet from "./FinanceLedgerSheet";
 
 /* ---------------- types (backend finance ledger contract) ---------------- */
 export type LedgerEntryType = "income" | "expense";
@@ -133,8 +134,13 @@ const draftBody = (d: Draft) => ({
   ...(d.method ? { method: d.method } : {}),
 });
 
-export default function FinanceLedger({ businessId, memberships }: {
-  businessId: string; memberships: Membership[] }) {
+export default function FinanceLedger({ businessId, memberships,
+  onSheetDirtyChange }: {
+  businessId: string; memberships: Membership[];
+  onSheetDirtyChange?: (dirty: boolean) => void }) {
+  const [viewMode, setViewMode] = useState<"professional" | "sheet">(
+    "professional");
+  const [sheetDirty, setSheetDirty] = useState(false);
   const qc = useQueryClient();
   const isAll = businessId === "all";
   const defaultBusiness = isAll ? (memberships[0]?.business_id || "") : businessId;
@@ -183,6 +189,7 @@ export default function FinanceLedger({ businessId, memberships }: {
     accountFilter, statusFilter, currencyFilter, businessFilter].join("|");
   const ledger = useInfiniteQuery({
     queryKey: ["finance", "ledger", businessId, filterKey],
+    enabled: viewMode === "professional",
     initialPageParam: 0,
     queryFn: ({ pageParam }) => {
       const params = new URLSearchParams();
@@ -412,7 +419,48 @@ export default function FinanceLedger({ businessId, memberships }: {
     </>;
   };
 
+  const viewToggle = <div className="flex flex-wrap items-center gap-2"
+    role="group" aria-label="Ledger view">
+    <div className="inline-flex rounded-full border border-[#E5E7EB] bg-white p-1">
+      <button type="button" aria-pressed={viewMode === "professional"}
+        className={`px-4 py-1.5 rounded-full text-sm font-semibold ${
+          viewMode === "professional"
+            ? "bg-[#2E2E2E] text-white" : "text-[#555] hover:bg-[#F0F2F1]"}`}
+        onClick={() => {
+          if (viewMode === "sheet" && sheetDirty
+            && !confirm("You have unsaved sheet changes. "
+              + "Discard them and return to Professional view?")) return;
+          setViewMode("professional");
+        }}>
+        Professional view</button>
+      <button type="button" aria-pressed={viewMode === "sheet"}
+        className={`px-4 py-1.5 rounded-full text-sm font-semibold ${
+          viewMode === "sheet"
+            ? "bg-[#00B14F] text-white" : "text-[#555] hover:bg-[#F0F2F1]"}`}
+        onClick={() => setViewMode("sheet")}>
+        Sheet mode{sheetDirty ? " ●" : ""}</button>
+    </div>
+    <span className="text-xs text-[#777]">
+      {viewMode === "sheet"
+        ? "Excel-style grid for fast typing. Save returns you here."
+        : "Use Sheet mode for fast manual typing, then Save & Close."}
+    </span>
+  </div>;
+
+  if (viewMode === "sheet")
+    return <div className="space-y-4">
+      {viewToggle}
+      <FinanceLedgerSheet key={businessId} businessId={businessId}
+        memberships={memberships}
+        onClose={() => setViewMode("professional")}
+        onDirtyChange={dirty => {
+          setSheetDirty(dirty);
+          onSheetDirtyChange?.(dirty);
+        }} />
+    </div>;
+
   return <div className="space-y-4">
+    {viewToggle}
     <datalist id="ledger-accounts">
       {accountOptions.map(a => <option key={a} value={a} />)}
     </datalist>

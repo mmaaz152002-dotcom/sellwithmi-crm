@@ -119,6 +119,21 @@ Contact/Company → Deal (sales Kanban, product line items with prices)
 
 ## Current status
 
+- Finance Sheet bulk-save backend (2027-01-01): POST
+  /api/v1/finance/ledger/bulk {creates,updates,deletes} with client_id
+  correlation, atomic all-or-nothing across businesses (validate
+  finance.edit per business, record ownership, automatic-payment
+  annotation-only, entry_type immutable, amount>0, HUF/EUR/USD,
+  status/recurring/method enums, ISO dates before applying; any error
+  = no changes, 403 permission / 422 validation with
+  detail {message, errors:[{client_id,field,message}]}), one
+  transaction, custom categories create-or-reuse, per-business audit
+  summary (counts only), response created/updated ledger rows +
+  deleted refs + counts. Single ledger PATCH refactored onto the same
+  apply/annotation helpers. Tests: backend 129 passed (125 + 4 bulk:
+  mixed create/update/delete + signs, atomic rollback, permission
+  isolation, automatic annotation vs core-edit). Frontend Sheet mode
+  is a separate task.
 - Contacts inline create (2027-01-01): New/Edit contact form can create
   tags, lists and companies inline without leaving the modal
   (components/ContactPickers.tsx: searchable comboboxes, chips,

@@ -364,3 +364,15 @@ state until hidden; never persisted in frontend storage.
   inline and preserve all form input; Save is disabled while an inline
   create is in flight; created records are upserted into the TanStack
   Query cache and the tags/lists/companies queries invalidated.
+
+## Finance Sheet mode (2027-01-01)
+
+- Ledger has Professional view | Sheet mode toggle. Sheet is an Excel
+  grid (Tab/Enter/arrows/Esc, Ctrl+D fill down, Ctrl+Shift+D duplicate,
+  TSV paste, controlled category/business/type/currency/status/recurring
+  dropdowns, HU amount parsing, blank rows at bottom).
+- No autosave: Save (Ctrl+S) persists all dirty/new/deleted rows in one
+  atomic bulk call and stays in Sheet mode with cursor preserved;
+  Save & Close (Ctrl+Shift+S) returns to Professional view. Dirty
+  count + unsaved warnings; automatic rows greyed/locked except
+  category/source annotation.
