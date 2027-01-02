@@ -945,3 +945,16 @@ state until hidden; never persisted in frontend storage.
   log on all changes. Migration derives global role = highest legacy
   membership (owner -> admin), access from existing memberships
   (access_all only for admins already in every business).
+
+## Omni inbox + AI segmentation (2027-01-02)
+
+- Inbox: view tabs Customers (default) / Newsletters / Notifications /
+  All mail with counts; mailbox tabs (color dot, email, business in All
+  Businesses, per-user unread badge); thread rows show mailbox color
+  badge, category, assignee. Thread header shows mailbox+business,
+  category+confidence+source, assignee. Reply From preselects the
+  receiving mailbox. Category correction in actions panel (creates
+  sender rule). Segmentation modal: per-business notify categories,
+  newsletter auto-archive, AI toggle, backfill with progress.
+- Email account wizard: inbox assignment is multi-select users per
+  business (shared mailbox); one user can be assigned many mailboxes.

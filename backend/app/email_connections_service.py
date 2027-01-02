@@ -244,12 +244,24 @@ def sync_identity_shadows(db: Session, ident: EmailIdentity) -> None:
     for acc in db.query(SendingAccount).filter_by(email_identity_id=ident.id).all():
         if acc.business_id not in desired_businesses or not live:
             acc.is_active = False
-    # Mailbox shadows for inbox assignments.
-    desired_boxes = {(a.business_id, a.user_id) for a in rows if a.can_inbox}
-    for bid, user_id in desired_boxes:
-        box = db.query(Mailbox).filter_by(
-            business_id=bid, email_identity_id=ident.id,
-            assignment_user_id=user_id).first()
+    # Mailbox shadow: ONE shared mailbox per business+identity (omni inbox).
+    # Every assigned user sees the same threads; per-user read state and
+    # assignee prevent double replies. assignment_user_id stays null.
+    desired_boxes = {a.business_id for a in rows if a.can_inbox}
+    for bid in desired_boxes:
+        user_id = None
+        boxes = db.query(Mailbox).filter_by(
+            business_id=bid, email_identity_id=ident.id).order_by(
+            Mailbox.created_at).all()
+        box = boxes[0] if boxes else None
+        for dup in boxes[1:]:  # merge legacy per-user shadows
+            from .models import Conversation, InboxMessage
+            db.query(Conversation).filter_by(mailbox_id=dup.id).update(
+                {"mailbox_id": box.id}, synchronize_session=False)
+            db.query(InboxMessage).filter_by(mailbox_id=dup.id).update(
+                {"mailbox_id": box.id}, synchronize_session=False)
+            dup.is_active = False
+            dup.deleted_at = dup.deleted_at or box.created_at
         if box is None:
             box = Mailbox(business_id=bid, source="email_connection")
             db.add(box)
@@ -265,12 +277,13 @@ def sync_identity_shadows(db: Session, ident: EmailIdentity) -> None:
         box.use_ssl = conn.imap_use_ssl
         box.folder = conn.imap_folder or "INBOX"
         box.sending_account_id = accounts[bid].id if bid in accounts else None
+        box.color = ident.color
         box.is_active = live
         if box.deleted_at and live:
             box.deleted_at = None
         db.flush()
     for box in db.query(Mailbox).filter_by(email_identity_id=ident.id).all():
-        if (box.business_id, box.assignment_user_id) not in desired_boxes or not live:
+        if box.business_id not in desired_boxes or not live:
             box.is_active = False
     db.flush()
 

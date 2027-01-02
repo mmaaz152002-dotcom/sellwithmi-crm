@@ -1604,3 +1604,30 @@ Management permission api_keys.manage (owner/admin only).
   log on all changes. Migration derives global role = highest legacy
   membership (owner -> admin), access from existing memberships
   (access_all only for admins already in every business).
+
+## Omni inbox + AI segmentation (2027-01-02, migration 0028)
+
+- One shared Mailbox shadow per business+identity (not per user): admin
+  assigns an inbox identity to many users (shared info@/sales@) and one
+  user may hold many inbox identities per/across businesses. Access =
+  assignment rows + role permissions + per-user business access; legacy
+  per-user shadows merged in 0028 (threads repointed, dupes soft-deleted).
+- Per-user read state (`conversation_user_states`): unread = inbound after
+  last_read_at; no row = legacy global count. Assignee must have mailbox
+  access; internal notes + assignee prevent double replies. Reply defaults
+  to the receiving mailbox's sending account; compose From picker lists
+  only assigned inbox identities and binds the thread to that mailbox.
+- Segmentation (`inbox_segmentation.py`): categories customer_lead /
+  support / billing / newsletter / notification / spam_like stored with
+  confidence+reason+source. Rules first (sender rule, List-Unsubscribe/
+  bulk headers, no-reply senders, known contact/deal/matched send,
+  billing/support wording); classify LLM (fallback chain) only when
+  uncertain and AI enabled. Manual correction writes an
+  `inbox_sender_rules` row. Views customers (default, incl. uncategorized
+  legacy) / newsletters / notifications / all + category/mailbox/business
+  filters; mailbox overview with color badge + per-user unread.
+- Notifications only for `inbox_settings.notify_categories` (default
+  customer_lead+support). Newsletter auto-archive configurable
+  (immediate on ingest when 0 days; worker sweep otherwise). Backfill
+  endpoint batches with AI cost guard (confirm required >50 with AI).
+- MCP `crm_search_conversations` accepts category/view/mailbox_id.

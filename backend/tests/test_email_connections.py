@@ -206,7 +206,7 @@ def test_identity_assignments_shadows_and_available():
     assert shadow_a.host == "smtp.example.com" and shadow_a.signature == "Team Alpha"
     assert decrypt_secret(shadow_a.password_encrypted) == "conn-secret-pw"
     boxes = db.query(Mailbox).filter_by(email_identity_id=ident["id"]).all()
-    assert len(boxes) == 1 and boxes[0].assignment_user_id == _state["users"]["sales"]
+    assert len(boxes) == 1 and boxes[0].assignment_user_id is None  # shared omni mailbox
     assert boxes[0].imap_host == "imap.example.com"
     assert decrypt_secret(boxes[0].password_encrypted) == "imap-secret-pw"
     _state["shadow_a"] = shadow_a.id

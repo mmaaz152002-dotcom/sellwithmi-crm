@@ -1202,12 +1202,18 @@ def _search_conversations(ctx, args):
     q = _conversation_query(
         ctx.db, _actor(ctx), ctx.business_ids, filter_name=filter_name,
         classification=_str(args, "classification", 60),
+        category=_enum(args, "category",
+                       {"customer_lead", "support", "billing", "newsletter",
+                        "notification", "spam_like"}),
+        view=_enum(args, "view",
+                   {"customers", "newsletters", "notifications", "all"}),
+        mailbox_id=_str(args, "mailbox_id", 64),
         assigned_user_id=assigned, search=_str(args, "search", 200),
         include_archived=(filter_name == "archived"))
 
     def serialize(rows):
         return [_strip(c, "suggested_reply", "snippet")
-                for c in conversation_dicts(ctx.db, rows)]
+                for c in conversation_dicts(ctx.db, rows, user=_actor(ctx))]
     return _page_query(q, args, serialize)
 
 
@@ -1249,13 +1255,21 @@ def _get_conversation(ctx, args):
 
 
 _reg("crm_search_conversations", "inbox", "inbox.view",
-     "Filter conversations (unread/needs-reply/classification/assigned/"
-     "mine/search), one business or all; mailbox access enforced.",
+     "Filter conversations (unread/needs-reply/classification/category/"
+     "view/mailbox/assigned/mine/search), one business or all; mailbox "
+     "access + per-user unread enforced. Categories: customer_lead, "
+     "support, billing, newsletter, notification, spam_like.",
      {**_PAGE, "search": _s("Subject/participant text."),
       "filter": {"type": "string",
                  "enum": ["unread", "needs_reply", "archived", "snoozed",
                           "starred", "mine"]},
       "classification": _s("Classification."),
+      "category": {"type": "string",
+                   "enum": ["customer_lead", "support", "billing",
+                            "newsletter", "notification", "spam_like"]},
+      "view": {"type": "string",
+               "enum": ["customers", "newsletters", "notifications", "all"]},
+      "mailbox_id": _s("Mailbox id (omni inbox segregation)."),
       "assigned_user_id": _s("Assignee user id.")},
      _search_conversations)
 _reg("crm_get_conversation", "inbox", "inbox.view",

@@ -1448,3 +1448,12 @@ Contact/Company → Deal (sales Kanban, product line items with prices)
 - [ ] Tests/lint/type checks/build actually run; results reported
 - [ ] `AGENTS.md` status updated; `BACKEND.md`/`FRONTEND.md` updated if rules changed
 - [ ] Limitations, assumptions, and next step stated clearly
+
+- 2027-01-02 — Omni inbox + AI segmentation (migration 0028): shared
+  mailbox per business+identity assigned to many users, many mailboxes
+  per user, color/badge segregation + mailbox/business/category filters,
+  per-user read state, assignee/internal notes, reply-from receiving
+  mailbox; categories customer_lead/support/billing/newsletter/
+  notification/spam_like via rules first + classify LLM when uncertain,
+  correction sender rules, notify filtering, newsletter auto-archive,
+  backfill with cost guard. MCP conversation search category/view/mailbox.

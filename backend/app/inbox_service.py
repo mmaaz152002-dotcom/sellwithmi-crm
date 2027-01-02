@@ -253,6 +253,9 @@ def _find_conversation(db: Session, business_id: str, data: dict,
 
 
 def _notify(db: Session, conv: Conversation, title: str, body: str):
+    from .inbox_segmentation import notify_categories
+    if conv.category and conv.category not in notify_categories(db, conv.business_id):
+        return  # newsletters/notifications never ping by default
     members = db.query(Membership).filter_by(business_id=conv.business_id).all()
     mailbox = db.get(Mailbox, conv.mailbox_id) if conv.mailbox_id else None
     for m in members:
@@ -357,8 +360,18 @@ def process_inbound(db: Session, business_id: str, data: dict,
     if conv.classification_source != "manual":
         conv.classification = classification
         conv.classification_source = "heuristic"
+    # Omni inbox segmentation: rules first, classify LLM only if uncertain.
+    from .inbox_segmentation import get_settings as _inbox_settings
+    from .inbox_segmentation import segment_conversation
+    seg = segment_conversation(db, conv, data, cb, matched_send=bool(send))
+    category = seg["category"]
+    _settings = _inbox_settings(db, business_id)
+    if category == "newsletter" and \
+            _settings.auto_archive_newsletters_days == 0:
+        conv.status = "archived"
     # Phase 11 AI classification (graceful fallback to heuristic).
-    if not is_auto:
+    # Skip for bulk/automated categories: saves cost, no reply needed.
+    if not is_auto and category in {"customer_lead", "support", "billing"}:
         try:
             from . import ai_service
             if ai_service.is_configured() and \
@@ -405,7 +418,8 @@ def process_inbound(db: Session, business_id: str, data: dict,
                    event_key=f"reply_received:{msg.id}")
     db.flush()
     return {"duplicate": False, "conversation_id": conv.id, "message_id": msg.id,
-            "classification": classification, "is_auto_reply": is_auto,
+            "classification": classification, "category": category,
+            "is_auto_reply": is_auto,
             "matched_send_id": send.id if send else None,
             "contact_business_id": cb.id if cb else None,
             "enrollments_replied": stopped}
@@ -550,7 +564,7 @@ def send_outbound_message(db: Session, msg: InboxMessage, sender=None) -> InboxM
     if conv:
         conv.last_message_at = msg.sent_at
         conv.needs_reply = False
-        conv.unread_count = 0
+        pass  # per-user read state; global count kept for other assignees
         if conv.contact_business_id:
             cb = db.get(ContactBusiness, conv.contact_business_id)
             if cb:

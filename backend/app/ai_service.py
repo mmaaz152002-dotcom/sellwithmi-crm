@@ -995,6 +995,35 @@ def classify_conversation(db, conv: Conversation, user_id=None,
             "objection": result.objection, "summary": result.summary}
 
 
+class SegmentResult(BaseModel):
+    category: str
+    confidence: int = 50
+    reason: str = ""
+
+
+def segment_conversation_ai(db, conv: Conversation, data: dict) -> dict:
+    """AI segmentation for uncertain inbound mail (classify task + fallback
+    chain via call_ai). Raises AiNotConfigured/AiError; caller falls back."""
+    prompt = (
+        "Segment this incoming email for a CRM omni inbox. Return JSON: "
+        "category (customer_lead|support|billing|newsletter|notification|"
+        "spam_like), confidence 0-100, reason (short). customer_lead = a "
+        "person who may buy or is a customer; support = help/problem; "
+        "billing = invoice/payment/receipt; newsletter = marketing/bulk; "
+        "notification = automated alert/receipt/no-reply; spam_like = junk.\n"
+        + untrusted("from", data.get("from_email") or "") + "\n"
+        + untrusted("subject", data.get("subject") or "") + "\n"
+        + untrusted("body", (data.get("body_text") or "")[:4000]))
+    result = call_ai(db, conv.business_id, None, "classify", prompt,
+                     SegmentResult)
+    category = result.category if result.category in {
+        "customer_lead", "support", "billing", "newsletter",
+        "notification", "spam_like"} else "customer_lead"
+    return {"category": category,
+            "confidence": max(0, min(100, result.confidence)),
+            "reason": (result.reason or "AI segmentation")[:300]}
+
+
 def _contact_context(db, cb: ContactBusiness | None) -> dict:
     if not cb:
         return {}

@@ -16,6 +16,7 @@ from .api_service import process_webhook_deliveries
 from .notification_service import scan_trial_ending
 from .system_log_service import cleanup_system_logs, log_system_event
 from .contact_import import process_pending_imports
+from .inbox_segmentation import archive_old_newsletters
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 log = logging.getLogger("worker")
@@ -43,6 +44,10 @@ def run_once(limit: int = 50):
                            lambda: process_scheduled_replies(db))
         if scheduled: log.info("sent %s scheduled inbox replies", len(scheduled))
         synced = _stage(db, "imap_sync", lambda: sync_all_mailboxes(db))
+        def _archive_newsletters():
+            n = archive_old_newsletters(db)
+            if n: db.commit(); log.info("auto-archived %s newsletters", n)
+        _stage(db, "newsletter_archive", _archive_newsletters)
         if synced: log.info("synced %s mailboxes", len(synced))
         def _automations():
             due = process_due_automations(db)

@@ -180,7 +180,7 @@ function accountWarnings(identity: EmailIdentity,
   if (!identity.is_system && assignments.length === 0)
     warnings.push("Nobody can use it yet — edit to choose who can");
   if (assignments.some(a => a.can_inbox && !a.user_id))
-    warnings.push("Inbox is shared by the whole business — assign it to one person");
+    warnings.push("Inbox is legacy business-wide — assign it to specific people for omni inbox segregation");
   if (assignments.some(a => a.can_inbox) && connection &&
     !connection.imap_host)
     warnings.push("Replies won't sync (no receiving/IMAP set up)");

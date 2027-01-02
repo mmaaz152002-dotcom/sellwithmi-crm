@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, EmailStr, Field
-from sqlalchemy import func, or_
+from sqlalchemy import and_, case, exists, func, or_
 from sqlalchemy.orm import joinedload
 from collections import defaultdict
 from sqlalchemy.orm import Session
@@ -26,9 +26,11 @@ from ..email_service import (encrypt_secret, is_suppressed, now, render_email,
 from ..inbox_service import (CLASSIFICATIONS, normalize_subject, parse_raw_email,
                              process_inbound, send_outbound_message, sync_mailbox)
 from ..models import (Business, Company, Contact, ContactBusiness, ContactList,
-                      ContactListMember, ContactTag, Conversation, Deal,
+                      ContactListMember, ContactTag, Conversation,
+                      ConversationUserState, Deal, EmailIdentityAssignment,
                       DealActivity, EmailJob, EmailSequence, ExitReason,
-                      InboxMessage, Mailbox, Membership, Note, Notification,
+                      InboxMessage, InboxSenderRule, InboxSettings, Mailbox,
+                      Membership, Note, Notification,
                       Pipeline, PipelineStage, Product, SendingAccount,
                       SequenceEnrollment, Tag, TimelineEvent, User)
 from ..permissions import has_permission
@@ -38,6 +40,9 @@ from ..email_connections_service import (can_access_conversation,
                                          inbox_account_error, route_inbound_by_to)
 from ..email_service import default_identity_account, validate_email_host
 from .contacts import _like_pattern, check_company, check_owner, get_cb
+from ..inbox_segmentation import (CATEGORIES, CATEGORY_LABELS, VIEWS,
+                                  apply_category, get_settings as inbox_settings_row,
+                                  mailbox_color, segment_conversation)
 from ..pagination import envelope, page_params, paginate_query
 from .deals import (DealIn, ExitIn, LineItemIn, MoveIn, apply_exit,
                     create_deal, get_pipeline, get_stage, move_deal,
@@ -91,6 +96,7 @@ class MailboxPatch(BaseModel):
 class ConversationPatch(BaseModel):
     assigned_user_id: str | None = None
     classification: str | None = None
+    category: str | None = None  # manual correction -> sender rule
     status: str | None = None  # open|archived|snoozed
     snoozed_until: datetime | None = None
     labels: list[str] | None = Field(default=None, max_length=20)
@@ -98,6 +104,20 @@ class ConversationPatch(BaseModel):
     unread: bool | None = None
     needs_reply: bool | None = None
     deal_id: str | None = None
+
+
+class InboxSettingsIn(BaseModel):
+    notify_categories: list[str] | None = None
+    auto_archive_newsletters_days: int | None = Field(default=None, ge=0, le=3650)
+    clear_auto_archive: bool = False
+    ai_segmentation: bool | None = None
+
+
+class SegmentBackfillIn(BaseModel):
+    limit: int = Field(default=100, ge=1, le=200)
+    use_ai: bool = False
+    confirm_cost: bool = False
+    only_uncategorized: bool = True
 
 
 class NoteIn(BaseModel):
@@ -159,6 +179,7 @@ def mailbox_dict(m: Mailbox):
             "source": m.source, "email_identity_id": m.email_identity_id,
             "email_connection_id": m.email_connection_id,
             "assignment_user_id": m.assignment_user_id,
+            "color": mailbox_color(m.email_address, m.color),
             "created_at": iso(m.created_at)}
 
 
@@ -178,7 +199,32 @@ def message_dict(msg: InboxMessage):
             "received_at": iso(msg.received_at), "created_at": iso(msg.created_at)}
 
 
-def _conversation_context(db, convs):
+def _user_unread(db, c, user) -> int:
+    if user is None:
+        return c.unread_count or 0
+    st = db.query(ConversationUserState).filter_by(
+        conversation_id=c.id, user_id=user.id).first()
+    if st is None:
+        return c.unread_count or 0
+    q = db.query(InboxMessage).filter_by(conversation_id=c.id,
+                                         direction="inbound")
+    if st.last_read_at is not None:
+        q = q.filter(InboxMessage.created_at > st.last_read_at)
+    return q.count()
+
+
+def _mark_read(db, c, user, read=True):
+    st = db.query(ConversationUserState).filter_by(
+        conversation_id=c.id, user_id=user.id).first()
+    if st is None:
+        st = ConversationUserState(conversation_id=c.id, user_id=user.id)
+        db.add(st)
+    st.last_read_at = now() if read else None
+    db.flush()
+    return st
+
+
+def _conversation_context(db, convs, user=None):
     """Batch-preload contact/company/deal/stage/assignee/business and the
     latest-message snippet for a page of conversations (window function,
     one query) — no per-thread N+1."""
@@ -207,17 +253,40 @@ def _conversation_context(db, convs):
               .subquery())
     snippets = dict(db.query(ranked.c.conversation_id, ranked.c.snippet)
                     .filter(ranked.c.rn == 1).all())
+    mailbox_ids = list({c.mailbox_id for c in convs if c.mailbox_id}) or ["-"]
+    mailboxes = {m.id: m for m in db.query(Mailbox).filter(
+        Mailbox.id.in_(mailbox_ids)).all()}
+    states, unread = {}, {}
+    if user is not None:
+        states = {st.conversation_id: st for st in db.query(
+            ConversationUserState).filter(
+            ConversationUserState.conversation_id.in_(ids),
+            ConversationUserState.user_id == user.id).all()}
+        for c in convs:
+            st = states.get(c.id)
+            if st is None:
+                unread[c.id] = c.unread_count or 0
+            elif st.last_read_at is None:
+                unread[c.id] = db.query(InboxMessage).filter_by(
+                    conversation_id=c.id, direction="inbound").count()
+            else:
+                unread[c.id] = db.query(InboxMessage).filter(
+                    InboxMessage.conversation_id == c.id,
+                    InboxMessage.direction == "inbound",
+                    InboxMessage.created_at > st.last_read_at).count()
     return {"cbs": cbs, "deals": deals, "stages": stages, "users": users,
-            "businesses": businesses, "snippets": snippets}
+            "businesses": businesses, "snippets": snippets,
+            "mailboxes": mailboxes, "unread": unread}
 
 
-def conversation_dicts(db, convs):
-    ctx = _conversation_context(db, convs)
-    return [conversation_dict(db, c, ctx=ctx) for c in convs]
+def conversation_dicts(db, convs, user=None):
+    ctx = _conversation_context(db, convs, user=user)
+    return [conversation_dict(db, c, ctx=ctx, user=user) for c in convs]
 
 
 def conversation_dict(db, c: Conversation, detail: bool = False,
-                      membership: Membership | None = None, ctx=None):
+                      membership: Membership | None = None, ctx=None,
+                      user=None):
     if ctx is not None:
         cb = ctx["cbs"].get(c.contact_business_id) if c.contact_business_id else None
         deal = ctx["deals"].get(c.deal_id) if c.deal_id else None
@@ -225,6 +294,8 @@ def conversation_dict(db, c: Conversation, detail: bool = False,
         assigned = ctx["users"].get(c.assigned_user_id) if c.assigned_user_id else None
         business = ctx["businesses"].get(c.business_id)
         snippet = ctx["snippets"].get(c.id, "")
+        mailbox = ctx.get("mailboxes", {}).get(c.mailbox_id)
+        unread_count = ctx.get("unread", {}).get(c.id, c.unread_count)
     else:
         cb = db.get(ContactBusiness, c.contact_business_id) if c.contact_business_id else None
         deal = db.get(Deal, c.deal_id) if c.deal_id else None
@@ -235,12 +306,19 @@ def conversation_dict(db, c: Conversation, detail: bool = False,
             InboxMessage.direction != "internal").order_by(
             InboxMessage.created_at.desc()).first()
         snippet = last.snippet if last else ""
+        mailbox = db.get(Mailbox, c.mailbox_id) if c.mailbox_id else None
+        unread_count = _user_unread(db, c, user)
     contact = cb.contact if cb else None
     company = cb.company if cb else None
     out = {
         "id": c.id, "business_id": c.business_id,
         "business_name": business.name if business else None,
-        "mailbox_id": c.mailbox_id, "contact_business_id": c.contact_business_id,
+        "mailbox_id": c.mailbox_id,
+        "mailbox_name": mailbox.name if mailbox else None,
+        "mailbox_email": mailbox.email_address if mailbox else None,
+        "mailbox_color": mailbox_color(mailbox.email_address, mailbox.color)
+        if mailbox else None,
+        "contact_business_id": c.contact_business_id,
         "contact_name": (f"{contact.first_name} {contact.last_name}".strip()
                          or contact.email) if contact else c.participant_name,
         "contact_email": (contact.email if contact else c.participant_email),
@@ -260,10 +338,15 @@ def conversation_dict(db, c: Conversation, detail: bool = False,
         "classification_source": c.classification_source,
         "ai_classification": c.ai_classification,
         "ai_confidence": c.ai_confidence, "suggested_reply": c.suggested_reply,
+        "category": c.category,
+        "category_label": CATEGORY_LABELS.get(c.category),
+        "category_confidence": c.category_confidence,
+        "category_reason": c.category_reason,
+        "category_source": c.category_source,
         "assigned_user_id": c.assigned_user_id,
         "assigned_name": assigned.name if assigned else None,
         "labels": json.loads(c.labels or "[]"),
-        "unread_count": c.unread_count, "needs_reply": c.needs_reply,
+        "unread_count": unread_count, "needs_reply": c.needs_reply,
         "is_starred": c.is_starred, "snoozed_until": iso(c.snoozed_until),
         "last_message_at": iso(c.last_message_at),
         "last_inbound_at": iso(c.last_inbound_at),
@@ -474,8 +557,26 @@ def _accessible_mailbox_clause(db, user, business_ids):
                ~Conversation.mailbox_id.in_(known or ["-"]))
 
 
+def _unread_clause(user):
+    """Per-user unread: state row -> inbound after last_read_at; no row ->
+    legacy global count."""
+    st = ConversationUserState.__table__.alias("cus")
+    has_state = exists().where(st.c.conversation_id == Conversation.id,
+                               st.c.user_id == user.id)
+    state_exists_unread = exists().where(
+        st.c.conversation_id == Conversation.id, st.c.user_id == user.id,
+        exists().where(
+            InboxMessage.conversation_id == Conversation.id,
+            InboxMessage.direction == "inbound",
+            or_(st.c.last_read_at.is_(None),
+                InboxMessage.created_at > st.c.last_read_at)))
+    return or_(and_(~has_state, Conversation.unread_count > 0),
+               state_exists_unread)
+
+
 def _conversation_query(db, user, business_ids, filter_name=None, classification=None,
-                        assigned_user_id=None, search=None, include_archived=False):
+                        assigned_user_id=None, search=None, include_archived=False,
+                        category=None, view=None, mailbox_id=None):
     q = db.query(Conversation).filter(
         Conversation.business_id.in_(business_ids),
         Conversation.deleted_at.is_(None),
@@ -483,7 +584,7 @@ def _conversation_query(db, user, business_ids, filter_name=None, classification
     if not include_archived:
         q = q.filter(Conversation.status != "archived")
     if filter_name == "unread":
-        q = q.filter(Conversation.unread_count > 0)
+        q = q.filter(_unread_clause(user))
     elif filter_name == "needs_reply":
         q = q.filter(Conversation.needs_reply.is_(True))
     elif filter_name == "archived":
@@ -494,6 +595,18 @@ def _conversation_query(db, user, business_ids, filter_name=None, classification
         q = q.filter(Conversation.is_starred.is_(True))
     if classification:
         q = q.filter(Conversation.classification == classification)
+    if category:
+        q = q.filter(Conversation.category == category)
+    elif view and view in VIEWS and view != "all":
+        cats = VIEWS[view]
+        if view == "customers":
+            # Uncategorized legacy threads stay visible with customers.
+            q = q.filter(or_(Conversation.category.in_(cats),
+                             Conversation.category.is_(None)))
+        else:
+            q = q.filter(Conversation.category.in_(cats))
+    if mailbox_id:
+        q = q.filter(Conversation.mailbox_id == mailbox_id)
     if assigned_user_id:
         q = q.filter(Conversation.assigned_user_id == assigned_user_id)
     if search:
@@ -505,25 +618,78 @@ def _conversation_query(db, user, business_ids, filter_name=None, classification
 
 
 def _unread_total(db, user, business_ids) -> int:
-    return int(db.query(func.coalesce(func.sum(Conversation.unread_count), 0)).filter(
+    rows = db.query(Conversation).filter(
         Conversation.business_id.in_(business_ids or ["-"]),
         Conversation.deleted_at.is_(None),
         Conversation.status != "archived",
-        _accessible_mailbox_clause(db, user, business_ids)).scalar() or 0)
+        _accessible_mailbox_clause(db, user, business_ids),
+        _unread_clause(user)).all()
+    return sum(_user_unread(db, c, user) for c in rows)
+
+
+def _mailbox_overview(db, user, business_ids):
+    """Accessible mailboxes with per-user unread + shared assignees."""
+    boxes = [m for m in db.query(Mailbox).filter(
+        Mailbox.business_id.in_(business_ids or ["-"]),
+        Mailbox.deleted_at.is_(None), Mailbox.is_active.is_(True)).order_by(
+        Mailbox.business_id, Mailbox.email_address).all()
+        if can_access_mailbox(db, user, m)]
+    businesses = {b.id: b.name for b in db.query(Business).filter(
+        Business.id.in_(business_ids or ["-"])).all()}
+    out = []
+    for m in boxes:
+        convs = db.query(Conversation).filter_by(
+            mailbox_id=m.id).filter(
+            Conversation.deleted_at.is_(None),
+            Conversation.status != "archived").all()
+        unread = sum(_user_unread(db, c, user) for c in convs)
+        assignees = []
+        if m.email_identity_id:
+            rows = db.query(EmailIdentityAssignment).filter_by(
+                identity_id=m.email_identity_id, business_id=m.business_id,
+                can_inbox=True).all()
+            user_ids = [r.user_id for r in rows if r.user_id]
+            names = {u.id: u.name for u in db.query(User).filter(
+                User.id.in_(user_ids or ["-"])).all()}
+            assignees = [{"user_id": uid, "name": names.get(uid, uid)}
+                         for uid in user_ids]
+        out.append({**mailbox_dict(m), "business_name": businesses.get(m.business_id),
+                    "unread_count": unread, "conversation_count": len(convs),
+                    "assignees": assignees, "shared": len(assignees) > 1})
+    return out
+
+
+def _category_counts(db, user, business_ids):
+    base = db.query(Conversation).filter(
+        Conversation.business_id.in_(business_ids or ["-"]),
+        Conversation.deleted_at.is_(None),
+        Conversation.status != "archived",
+        _accessible_mailbox_clause(db, user, business_ids))
+    counts = {c: 0 for c in CATEGORIES}
+    counts["uncategorized"] = 0
+    for cat, n in base.with_entities(Conversation.category,
+                                     func.count(Conversation.id)).group_by(
+            Conversation.category).all():
+        counts[cat if cat in counts else "uncategorized"] += int(n)
+    return counts
 
 
 def _conversation_page(db, user, business_ids, page, page_size, **filters):
     rows, total = paginate_query(
         _conversation_query(db, user, business_ids, **filters), page, page_size)
-    items = conversation_dicts(db, rows)
+    items = conversation_dicts(db, rows, user=user)
     return {**envelope(items, total, page, page_size),
             "conversations": items,
-            "unread_count": _unread_total(db, user, business_ids)}
+            "unread_count": _unread_total(db, user, business_ids),
+            "mailboxes": _mailbox_overview(db, user, business_ids),
+            "category_counts": _category_counts(db, user, business_ids)}
 
 
 @router.get(B + "/conversations")
 def list_conversations(business_id: str, filter: str | None = None,
                        classification: str | None = None,
+                       category: str | None = None, view: str | None = None,
+                       mailbox_id: str | None = None,
                        assigned_user_id: str | None = None,
                        search: str | None = None,
                        page: int = Query(default=1, ge=1),
@@ -534,15 +700,23 @@ def list_conversations(business_id: str, filter: str | None = None,
     page, page_size = page_params(page, page_size)
     if filter == "mine":
         assigned_user_id = m.user_id; filter = None
+    if category and category not in CATEGORIES:
+        raise HTTPException(422, "Invalid category")
+    if view and view not in VIEWS:
+        raise HTTPException(422, "Invalid view")
     return _conversation_page(
         db, user, [business_id], page, page_size, filter_name=filter,
-        classification=classification, assigned_user_id=assigned_user_id,
+        classification=classification, category=category, view=view,
+        mailbox_id=mailbox_id, assigned_user_id=assigned_user_id,
         search=search, include_archived=(filter == "archived"))
 
 
 @router.get("/api/v1/inbox/conversations")
 def list_all_conversations(filter: str | None = None,
                            classification: str | None = None,
+                           category: str | None = None, view: str | None = None,
+                           mailbox_id: str | None = None,
+                           business_id: str | None = None,
                            search: str | None = None,
                            page: int = Query(default=1, ge=1),
                            page_size: int = Query(default=25),
@@ -555,11 +729,18 @@ def list_all_conversations(filter: str | None = None,
     if not business_ids:
         return {**envelope([], 0, page, page_size), "conversations": [],
                 "unread_count": 0}
+    if business_id:
+        business_ids = [b for b in business_ids if b == business_id]
+    if category and category not in CATEGORIES:
+        raise HTTPException(422, "Invalid category")
+    if view and view not in VIEWS:
+        raise HTTPException(422, "Invalid view")
     assigned = user.id if filter == "mine" else None
     return _conversation_page(
         db, user, business_ids, page, page_size,
         filter_name=None if filter == "mine" else filter,
-        classification=classification, assigned_user_id=assigned,
+        classification=classification, category=category, view=view,
+        mailbox_id=mailbox_id, assigned_user_id=assigned,
         search=search, include_archived=(filter == "archived"))
 
 
@@ -570,7 +751,7 @@ def get_one_conversation(business_id: str, conversation_id: str,
                          db: Session = Depends(get_db)):
     conv = _require_conversation_access(
         db, user, get_conversation(db, business_id, conversation_id))
-    return conversation_dict(db, conv, detail=True, membership=m)
+    return conversation_dict(db, conv, detail=True, membership=m, user=user)
 
 
 @router.patch(B + "/conversations/{conversation_id}")
@@ -584,6 +765,8 @@ def patch_conversation(business_id: str, conversation_id: str,
     data = body.model_dump(exclude_unset=True)
     if data.get("classification") and data["classification"] not in CLASSIFICATIONS:
         raise HTTPException(422, "Invalid classification")
+    if data.get("category") and data["category"] not in CATEGORIES:
+        raise HTTPException(422, "Invalid category")
     if data.get("status") and data["status"] not in {"open", "archived", "snoozed"}:
         raise HTTPException(422, "Invalid status")
     if data.get("assigned_user_id"):
@@ -591,12 +774,19 @@ def patch_conversation(business_id: str, conversation_id: str,
             business_id=business_id, user_id=data["assigned_user_id"]).first()
         if not member:
             raise HTTPException(422, "Assignee is not a member of this business")
+        if c.mailbox_id:
+            assignee = db.get(User, data["assigned_user_id"])
+            mailbox = db.get(Mailbox, c.mailbox_id)
+            if assignee is None or not can_access_mailbox(db, assignee, mailbox):
+                raise HTTPException(
+                    422, "Assignee has no access to this mailbox")
     if data.get("deal_id"):
         deal = db.query(Deal).filter_by(id=data["deal_id"],
                                         business_id=business_id).first()
         if not deal:
             raise HTTPException(422, "Deal not found in this business")
     unread = data.pop("unread", None)
+    category = data.pop("category", None)
     if "labels" in data and data["labels"] is not None:
         data["labels"] = json.dumps([str(x)[:60] for x in data["labels"]])
     for k, v in data.items():
@@ -607,9 +797,28 @@ def patch_conversation(business_id: str, conversation_id: str,
         from datetime import timedelta
         c.snoozed_until = now() + timedelta(days=1)
     if unread is not None:
-        c.unread_count = 1 if unread else 0
+        _mark_read(db, c, user, read=not unread)
+    if category:
+        apply_category(c, category, 100, "Corrected by user", "manual")
+        if c.participant_email:
+            rule = db.query(InboxSenderRule).filter_by(
+                business_id=business_id,
+                sender_email=c.participant_email.lower()).first()
+            if rule is None:
+                rule = InboxSenderRule(
+                    business_id=business_id,
+                    sender_email=c.participant_email.lower(),
+                    category=category, created_by_user_id=user.id)
+                db.add(rule)
+            else:
+                rule.category = category
+                rule.created_by_user_id = user.id
+        audit(db, business_id=business_id, actor_id=user.id,
+              action="inbox.category_corrected", entity_type="conversation",
+              entity_id=c.id, details={"category": category,
+                                       "sender": c.participant_email})
     db.commit(); db.refresh(c)
-    return conversation_dict(db, c, detail=True, membership=m)
+    return conversation_dict(db, c, detail=True, membership=m, user=user)
 
 
 @router.post(B + "/conversations/{conversation_id}/notes", status_code=201)
@@ -747,6 +956,7 @@ def reply_conversation(business_id: str, conversation_id: str, body: ReplyIn,
                           in_reply_to=(last_inbound.message_id
                                        if last_inbound and body.mode == "reply" else None),
                           references=references if body.mode == "reply" else [])
+    _mark_read(db, c, user, read=True); db.commit()
     return message_dict(msg)
 
 
@@ -770,7 +980,17 @@ def compose_email(business_id: str, body: ComposeIn,
         if not deal:
             raise HTTPException(422, "Deal not found in this business")
     account = _pick_sending_account(db, business_id, body.sending_account_id, user=user)
+    mailbox = None
+    if account.email_identity_id:
+        mailbox = db.query(Mailbox).filter_by(
+            business_id=business_id,
+            email_identity_id=account.email_identity_id,
+            is_active=True).filter(Mailbox.deleted_at.is_(None)).first()
     conv = Conversation(business_id=business_id,
+                        mailbox_id=mailbox.id if mailbox else None,
+                        category="customer_lead", category_confidence=100,
+                        category_reason="Composed by user",
+                        category_source="manual", categorized_at=now(),
                         contact_business_id=cb.id if cb else None,
                         deal_id=body.deal_id, subject=body.subject,
                         normalized_subject=normalize_subject(body.subject),
@@ -784,8 +1004,124 @@ def compose_email(business_id: str, body: ComposeIn,
                           scheduled_at=body.scheduled_at, cb=cb,
                           include_signature=body.include_signature,
                           include_footer=body.include_footer)
-    return {"conversation": conversation_dict(db, conv, detail=True, membership=m),
+    _mark_read(db, conv, user, read=True); db.commit()
+    return {"conversation": conversation_dict(db, conv, detail=True,
+                                              membership=m, user=user),
             "message": message_dict(msg)}
+
+
+
+# ---------------- omni inbox: mailboxes, settings, backfill ----------------
+@router.get("/api/v1/inbox/mailboxes")
+def omni_mailboxes(user: User = Depends(current_user),
+                   db: Session = Depends(get_db)):
+    memberships = [m for m in db.query(Membership).filter_by(user_id=user.id).all()
+                   if has_permission(m.role, "inbox.view")]
+    return {"mailboxes": _mailbox_overview(
+        db, user, [m.business_id for m in memberships])}
+
+
+def _settings_dict(row):
+    try:
+        notify = json.loads(row.notify_categories or "[]")
+    except ValueError:
+        notify = []
+    return {"business_id": row.business_id,
+            "notify_categories": [c for c in notify if c in CATEGORIES],
+            "auto_archive_newsletters_days": row.auto_archive_newsletters_days,
+            "ai_segmentation": row.ai_segmentation,
+            "categories": [{"id": c, "label": CATEGORY_LABELS[c]}
+                           for c in CATEGORIES]}
+
+
+@router.get(B + "/settings")
+def get_inbox_settings(business_id: str,
+                       m: Membership = Depends(require_permission("inbox.view")),
+                       db: Session = Depends(get_db)):
+    row = inbox_settings_row(db, business_id); db.commit()
+    return _settings_dict(row)
+
+
+@router.patch(B + "/settings")
+def patch_inbox_settings(business_id: str, body: InboxSettingsIn,
+                         m: Membership = Depends(require_permission("inbox.edit")),
+                         user: User = Depends(current_user),
+                         db: Session = Depends(get_db)):
+    row = inbox_settings_row(db, business_id)
+    if body.notify_categories is not None:
+        bad = [c for c in body.notify_categories if c not in CATEGORIES]
+        if bad:
+            raise HTTPException(422, f"Invalid categories: {bad}")
+        row.notify_categories = json.dumps(body.notify_categories)
+    if body.clear_auto_archive:
+        row.auto_archive_newsletters_days = None
+    elif body.auto_archive_newsletters_days is not None:
+        row.auto_archive_newsletters_days = body.auto_archive_newsletters_days
+    if body.ai_segmentation is not None:
+        row.ai_segmentation = body.ai_segmentation
+    audit(db, business_id=business_id, actor_id=user.id,
+          action="inbox.settings_updated", entity_type="inbox_settings",
+          entity_id=row.id)
+    db.commit()
+    return _settings_dict(row)
+
+
+@router.post(B + "/segment-backfill")
+def segment_backfill(business_id: str, body: SegmentBackfillIn,
+                     m: Membership = Depends(require_permission("inbox.edit")),
+                     user: User = Depends(current_user),
+                     db: Session = Depends(get_db)):
+    """Classify existing threads in batches (frontend loops for progress).
+    Rules are free; AI only when use_ai + confirm_cost for big batches."""
+    q = db.query(Conversation).filter(
+        Conversation.business_id == business_id,
+        Conversation.deleted_at.is_(None),
+        _accessible_mailbox_clause(db, user, [business_id]))
+    if body.only_uncategorized:
+        q = q.filter(or_(Conversation.category.is_(None),
+                         Conversation.category_source.is_(None)))
+    else:
+        q = q.filter(or_(Conversation.category_source.is_(None),
+                         Conversation.category_source != "manual"))
+    remaining_before = q.count()
+    if body.use_ai and remaining_before > 50 and not body.confirm_cost:
+        raise HTTPException(
+            422, f"{remaining_before} threads may need AI classification. "
+                 "Confirm cost to continue, or run rules-only first.")
+    rows = q.order_by(Conversation.last_message_at.desc()).limit(body.limit).all()
+    processed = ai_used = 0
+    by_category: dict[str, int] = {}
+    for conv in rows:
+        msg = db.query(InboxMessage).filter_by(
+            conversation_id=conv.id, direction="inbound").order_by(
+            InboxMessage.created_at.desc()).first()
+        if msg is None:
+            apply_category(conv, "customer_lead", 60,
+                           "Outbound-only thread", "rule")
+            processed += 1
+            by_category["customer_lead"] = by_category.get("customer_lead", 0) + 1
+            continue
+        try:
+            headers = json.loads(msg.headers or "{}")
+        except ValueError:
+            headers = {}
+        cb = db.get(ContactBusiness, conv.contact_business_id) \
+            if conv.contact_business_id else None
+        result = segment_conversation(
+            db, conv,
+            {"from_email": msg.from_email, "subject": msg.subject,
+             "body_text": msg.body_text, "headers": headers},
+            cb, matched_send=bool(conv.email_send_id), use_ai=body.use_ai)
+        processed += 1
+        ai_used += 1 if result["ai_used"] else 0
+        by_category[result["category"]] = \
+            by_category.get(result["category"], 0) + 1
+    db.commit()
+    remaining = max(0, remaining_before - processed) \
+        if body.only_uncategorized else 0
+    return {"processed": processed, "ai_used": ai_used,
+            "by_category": by_category, "remaining": remaining,
+            "total_before": remaining_before}
 
 
 # ---------------- one-click actions ----------------

@@ -87,7 +87,7 @@ type Form = {
   isActive: boolean;
   campaignBusinessIds: string[]; transactionalBusinessIds: string[];
   campaignMode: "all" | "selected"; campaignUserIds: string[];
-  inboxBusinessId: string; inboxUserId: string;
+  inboxBusinessId: string; inboxUserIds: string[];
   defaultCampaign: boolean; defaultInbox: boolean;
   defaultTransactional: boolean; keepExtra: boolean;
 };
@@ -154,7 +154,9 @@ function initialForm(initial: WizardInitial, startPurpose: WizardPurpose,
     campaignUserIds: [...new Set(campaignRows
       .map(r => r.user_id).filter((u): u is string => Boolean(u)))],
     inboxBusinessId: inboxRows[0]?.business_id ?? firstBusiness,
-    inboxUserId: inboxRows[0]?.user_id ?? "",
+    inboxUserIds: [...new Set(inboxRows
+      .filter(r => r.business_id === (inboxRows[0]?.business_id ?? firstBusiness))
+      .map(r => r.user_id).filter((u): u is string => Boolean(u)))],
     defaultCampaign: campaignRows.some(r => r.is_default_campaign),
     defaultInbox: inboxRows.some(r => r.is_default_inbox),
     defaultTransactional:
@@ -253,11 +255,13 @@ function buildRows(f: Form, extraRows: AssignmentRowOut[],
       put(row);
     }
   }
-  if (wantInbox(f) && f.inboxBusinessId && f.inboxUserId) {
-    const row = blank(f.inboxBusinessId, f.inboxUserId);
-    row.can_inbox = true;
-    row.is_default_inbox = f.defaultInbox;
-    put(row);
+  if (wantInbox(f) && f.inboxBusinessId) {
+    for (const userId of f.inboxUserIds) {
+      const row = blank(f.inboxBusinessId, userId);
+      row.can_inbox = true;
+      row.is_default_inbox = f.defaultInbox;
+      put(row);
+    }
   }
   if (f.keepExtra) {
     for (const row of extraRows) {
@@ -301,7 +305,7 @@ const PURPOSE_CARDS: { id: WizardPurpose; label: string; hint: string;
     example: "Example: sales@khutbif-ai.hu for Khutbif AI campaigns",
     icon: Megaphone },
   { id: "inbox", label: "Personal inbox",
-    hint: "One person sends and receives mail for a business inside the CRM inbox.",
+    hint: "One or more people send and receive mail for a business inside the CRM omni inbox (shared mailbox supported).",
     example: "Example: your own name@ address as your inbox", icon: Inbox },
 ];
 
@@ -443,13 +447,13 @@ export default function EmailAccountWizard({ initial, startPurpose,
       if (wantInbox(form)) {
         if (!form.inboxBusinessId)
           errors.push("Pick the business this inbox belongs to.");
-        if (!form.inboxUserId)
-          errors.push("Pick the person whose inbox this is — an inbox " +
-            "always belongs to one person.");
+        if (!form.inboxUserIds.length)
+          errors.push("Pick at least one person for this inbox — tick " +
+            "several for a shared mailbox (info@, sales@).");
         else if (form.inboxBusinessId &&
-          !membersOf(form.inboxBusinessId)
-            .some(u => u.id === form.inboxUserId))
-          errors.push("That person is not a member of the selected business.");
+          form.inboxUserIds.some(id => !membersOf(form.inboxBusinessId)
+            .some(u => u.id === id)))
+          errors.push("A selected person is not a member of the selected business.");
       }
     }
     return errors;
@@ -618,7 +622,7 @@ export default function EmailAccountWizard({ initial, startPurpose,
     wantCampaign(form) &&
       `campaign sender for ${form.campaignBusinessIds.map(businessName).join(", ")}`,
     wantInbox(form) &&
-      `inbox for ${userName(form.inboxUserId)} (${businessName(form.inboxBusinessId)})`,
+      `inbox for ${form.inboxUserIds.map(userName).join(", ")} (${businessName(form.inboxBusinessId)})`,
     wantTransactional(form) &&
       `one-to-one mail for ${form.transactionalBusinessIds.map(businessName).join(", ")}`,
   ].filter(Boolean) as string[];
@@ -707,7 +711,7 @@ export default function EmailAccountWizard({ initial, startPurpose,
         <Field label="For which business?">
           <select className="input" value={form.inboxBusinessId}
             onChange={e => patch({ inboxBusinessId: e.target.value,
-              inboxUserId: "" })}>
+              inboxUserIds: [] })}>
             <option value="">Select business…</option>
             {businesses.map(b =>
               <option key={b.id} value={b.id}>{b.name}</option>)}
@@ -733,8 +737,8 @@ export default function EmailAccountWizard({ initial, startPurpose,
                     presetOf(form.preset).imapHost) next.imapOn = true;
                   setForm(next); setDirty(true);
                 }} />
-              <span><strong>Personal inbox</strong> — one person also
-                receives and replies to mail here.</span></label>}
+              <span><strong>Inbox</strong> — one or more people also
+                receive and reply to mail here (shared omni mailbox).</span></label>}
           {form.primary !== "system" &&
             <label className="flex items-start gap-2">
               <input type="checkbox" className="mt-0.5"
@@ -1113,24 +1117,31 @@ export default function EmailAccountWizard({ initial, startPurpose,
       </fieldset>}
       {wantInbox(form) && <fieldset
         className="border border-[#E5E7EB] rounded-2xl p-4 space-y-3">
-        <legend className="font-semibold text-sm px-1">Personal inbox</legend>
+        <legend className="font-semibold text-sm px-1">Inbox (shared omni mailbox)</legend>
         <div className="grid sm:grid-cols-2 gap-3">
           <Field label="Business">
             <select className="input" value={form.inboxBusinessId}
               onChange={e => patch({ inboxBusinessId: e.target.value,
-                inboxUserId: "" })}>
+                inboxUserIds: [] })}>
               <option value="">Select business…</option>
               {businesses.map(b =>
                 <option key={b.id} value={b.id}>{b.name}</option>)}
             </select></Field>
-          <Field label="Whose inbox is this?"
-            hint="Only this person (plus Owners/Admins) sees and uses it.">
-            <select className="input" value={form.inboxUserId}
-              onChange={e => patch({ inboxUserId: e.target.value })}>
-              <option value="">Select person…</option>
+          <Field label="Who can use this mailbox?"
+            hint="Tick several people for a shared mailbox — everyone sees the same threads, with assignee + per-person read state. One person can have many mailboxes (info@ + sales@).">
+            <div className="space-y-1.5 max-h-44 overflow-y-auto">
               {membersOf(form.inboxBusinessId).map(u =>
-                <option key={u.id} value={u.id}>{u.name} ({u.email})</option>)}
-            </select></Field>
+                <label key={u.id} className="flex items-center gap-2 text-sm cursor-pointer">
+                  <input type="checkbox" className="accent-[#00B14F]"
+                    checked={form.inboxUserIds.includes(u.id)}
+                    onChange={e => patch({ inboxUserIds: e.target.checked
+                      ? [...form.inboxUserIds, u.id]
+                      : form.inboxUserIds.filter(id => id !== u.id) })} />
+                  {u.name} <span className="text-[#777]">({u.email})</span>
+                </label>)}
+              {membersOf(form.inboxBusinessId).length === 0 &&
+                <p className="text-sm text-[#777]">No team members in this business yet.</p>}
+            </div></Field>
         </div>
         <label className="flex items-start gap-2 text-sm">
           <input type="checkbox" className="mt-0.5"

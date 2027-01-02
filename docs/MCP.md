@@ -490,7 +490,7 @@ Smart link picker (sets the placeholder href).
 
 | Tool | R/W | Scope | Tier | Description + example prompt |
 |---|---|---|---|---|
-| `crm_search_conversations` | R | inbox.view | auto | Filter unread/needs-reply/classification/assigned/mine, per business or `all`. *"Interested replies I haven't answered."* |
+| `crm_search_conversations` | R | inbox.view | auto | Filter unread/needs-reply/classification/category/view/mailbox_id/assigned/mine, per business or `all`; per-user unread. *"Interested replies I haven't answered."* |
 | `crm_get_conversation` | R | inbox.view | auto | Thread (sanitized), contact/deal context; body marked untrusted (§5). *"Show me Yusuf's thread."* |
 | `crm_summarize_conversation` | R | ai.use + inbox.view | auto | AI summary + structured need/budget/timeline/next step. *"Summarize this thread."* |
 | `crm_draft_reply` | W | inbox.send | auto | AI/template draft only — never sends. *"Draft a reply offering a demo Thursday."* |

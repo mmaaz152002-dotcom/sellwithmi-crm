@@ -1070,6 +1070,7 @@ class Mailbox(Base):
     email_connection_id: Mapped[str | None] = mapped_column(ForeignKey("email_connections.id", ondelete="SET NULL"), index=True, nullable=True)
     email_identity_id: Mapped[str | None] = mapped_column(ForeignKey("email_identities.id", ondelete="SET NULL"), index=True, nullable=True)
     assignment_user_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
+    color: Mapped[str | None] = mapped_column(String(20), nullable=True)  # omni inbox badge
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -1128,6 +1129,7 @@ class EmailIdentity(Base):
     warmup_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
     is_system: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+    color: Mapped[str | None] = mapped_column(String(20), nullable=True)
     health_status: Mapped[str] = mapped_column(String(20), default="unknown", index=True)
     legacy_source_id: Mapped[str | None] = mapped_column(String(120), index=True, nullable=True)
     source: Mapped[str | None] = mapped_column(String(60), index=True, nullable=True)
@@ -1176,6 +1178,13 @@ class Conversation(Base):
     classification: Mapped[str] = mapped_column(String(30), default="needs_review", index=True)
     # interested|question|not_interested|auto_reply|other|needs_review
     classification_source: Mapped[str] = mapped_column(String(20), default="heuristic")  # heuristic|manual|ai
+    # Omni inbox segmentation (0028): customer_lead|support|billing|
+    # newsletter|notification|spam_like; null = not yet segmented.
+    category: Mapped[str | None] = mapped_column(String(30), index=True, nullable=True)
+    category_confidence: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    category_reason: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    category_source: Mapped[str | None] = mapped_column(String(20), nullable=True)  # rule|ai|manual
+    categorized_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     ai_classification: Mapped[str | None] = mapped_column(String(30), nullable=True)  # Phase 11
     ai_confidence: Mapped[int | None] = mapped_column(Integer, nullable=True)  # 0-100, Phase 11
     suggested_reply: Mapped[str | None] = mapped_column(Text, nullable=True)  # Phase 11
@@ -1241,6 +1250,45 @@ class Notification(Base):
     dedupe_key: Mapped[str | None] = mapped_column(String(240), unique=True, index=True, nullable=True)
     is_read: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, index=True)
+
+class ConversationUserState(Base):
+    """Per-user read state on (shared) conversations: unread for a user =
+    inbound messages after last_read_at. No row = legacy global count."""
+    __tablename__ = "conversation_user_states"
+    __table_args__ = (UniqueConstraint("conversation_id", "user_id",
+                                       name="uq_conv_user_state"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    conversation_id: Mapped[str] = mapped_column(ForeignKey("conversations.id", ondelete="CASCADE"), index=True)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    last_read_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
+
+class InboxSenderRule(Base):
+    """Manual category correction -> future mail from this sender in this
+    business gets the category by rule."""
+    __tablename__ = "inbox_sender_rules"
+    __table_args__ = (UniqueConstraint("business_id", "sender_email",
+                                       name="uq_inbox_sender_rule"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), index=True)
+    sender_email: Mapped[str] = mapped_column(String(320), index=True)
+    category: Mapped[str] = mapped_column(String(30))
+    created_by_user_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
+
+class InboxSettings(Base):
+    """Per-business omni inbox segmentation settings."""
+    __tablename__ = "inbox_settings"
+    __table_args__ = (UniqueConstraint("business_id", name="uq_inbox_settings_business"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), index=True)
+    notify_categories: Mapped[str] = mapped_column(Text, default='["customer_lead", "support"]')
+    auto_archive_newsletters_days: Mapped[int | None] = mapped_column(Integer, nullable=True)  # null=off, 0=immediate
+    ai_segmentation: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
 
 # ---- Phase 9: automations ----
 class Automation(Base):

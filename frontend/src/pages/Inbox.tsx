@@ -22,6 +22,9 @@ import {
 
 type Conversation = {
   id: string; business_id: string; business_name?: string; mailbox_id?: string;
+  mailbox_name?: string; mailbox_email?: string; mailbox_color?: string;
+  category?: string; category_label?: string; category_confidence?: number;
+  category_reason?: string; category_source?: string;
   contact_business_id?: string; contact_name?: string; contact_email?: string;
   company_name?: string; company_role?: string; lead_score?: number;
   lifecycle_stage?: string; email_status?: string; deal_id?: string;
@@ -68,11 +71,21 @@ type Named = { id: string; name: string; email?: string; from_email?: string;
 /* Reply/compose senders come only from identities assigned for inbox use
    to this user in the business (Settings -> Email). */
 type InboxSender = { id: string; identity_id: string; name: string;
-  from_email: string; is_default: boolean };
+  from_email: string; is_default: boolean; mailbox_id?: string };
+type OmniMailbox = { id: string; business_id: string; business_name?: string;
+  name: string; email_address: string; color: string; unread_count: number;
+  conversation_count: number; shared: boolean;
+  assignees: { user_id: string; name: string }[] };
+const CATEGORIES = [["customer_lead", "Customer / Lead"], ["support", "Support"],
+  ["billing", "Billing"], ["newsletter", "Newsletter / Marketing"],
+  ["notification", "Notification / Receipt"], ["spam_like", "Spam-like"]] as const;
+const VIEWS = [["customers", "Customers"], ["newsletters", "Newsletters"],
+  ["notifications", "Notifications"], ["all", "All mail"]] as const;
 const toInboxSenders = (items: AvailableIdentity[] | undefined): InboxSender[] =>
   (items ?? []).flatMap(i => i.sending_account_id
     ? [{ id: i.sending_account_id, identity_id: i.identity_id, name: i.name,
-         from_email: i.from_email, is_default: i.is_default }] : []);
+         from_email: i.from_email, is_default: i.is_default,
+         mailbox_id: i.mailbox_id ?? undefined }] : []);
 
 /** Insert rendered template text into a composer, keeping typed text:
     at the cursor when the field was used, appended otherwise. Replacing a
@@ -149,6 +162,9 @@ export default function InboxPage() {
   const qc = useQueryClient();
   const [params] = useSearchParams();
   const [filter, setFilter] = useState("all");
+  const [view, setView] = useState("customers");
+  const [mailboxId, setMailboxId] = useState("");
+  const [showSegmentation, setShowSegmentation] = useState(false);
   const [search, setSearch] = useState("");
   const [selectedId, setSelectedId] = useState<string | null>(params.get("conversation_id"));
   const [showMailboxes, setShowMailboxes] = useState(false);
@@ -163,16 +179,19 @@ export default function InboxPage() {
     const q = new URLSearchParams();
     if (["unread", "needs_reply", "mine", "archived"].includes(filter)) q.set("filter", filter);
     if (["interested", "question", "not_interested"].includes(filter)) q.set("classification", filter);
+    q.set("view", view);
+    if (mailboxId) q.set("mailbox_id", mailboxId);
     if (search) q.set("search", search);
     q.set("page", String(page)); q.set("page_size", String(pageSize));
     return isAll ? `/api/v1/inbox/conversations?${q}`
       : `/api/v1/businesses/${businessId}/inbox/conversations?${q}`;
-  }, [businessId, isAll, filter, search, page, pageSize]);
-  useEffect(() => { setPage(1); }, [businessId, filter, search]);
+  }, [businessId, isAll, filter, view, mailboxId, search, page, pageSize]);
+  useEffect(() => { setPage(1); }, [businessId, filter, view, mailboxId, search]);
   const list = useQuery({
     queryKey: ["inbox-list", listPath],
     queryFn: () => api.get<Paginated<Conversation> & {
-      conversations: Conversation[]; unread_count: number }>(listPath),
+      conversations: Conversation[]; unread_count: number;
+      mailboxes: OmniMailbox[]; category_counts: Record<string, number> }>(listPath),
   });
   const conversations = list.data?.conversations ?? [];
   const selected = conversations.find(c => c.id === selectedId) ?? conversations[0];
@@ -208,9 +227,11 @@ export default function InboxPage() {
           {list.data && list.data.unread_count > 0 &&
             <span className="ml-2 align-middle px-2.5 py-1 rounded-full bg-[#00B14F] text-white text-xs font-bold">
               {list.data.unread_count} unread</span>}</h1>
-        <p className="text-sm text-[#555]">Unified replies from your campaigns and cold sequences
+        <p className="text-sm text-[#555]">Omni inbox — every mailbox assigned to you, segregated by color
           {isAll ? " across all businesses" : ""}.</p>
       </div>
+      <button className="btn-ghost flex items-center gap-2 text-sm"
+        onClick={() => setShowSegmentation(true)}><Sparkles size={16} /> Segmentation</button>
       {!isAll && <button className="btn-ghost flex items-center gap-2 text-sm"
         onClick={() => setShowMailboxes(true)}><Settings2 size={16} /> Mailboxes</button>}
       <button className="btn-primary flex items-center gap-2 text-sm"
@@ -229,6 +250,45 @@ export default function InboxPage() {
           <h2 className="font-semibold flex-1">Threads
             <span className="ml-2 text-xs bg-[#F0F2F1] rounded-full px-2 py-0.5">{list.data?.total ?? conversations.length}</span></h2>
         </div>
+        <div className="flex flex-wrap gap-1.5 mb-2" role="tablist" aria-label="Inbox views">
+          {VIEWS.map(([id, label]) =>
+            <button key={id} role="tab" aria-selected={view === id}
+              onClick={() => { setView(id); setSelectedId(null); }}
+              className={`px-3 py-1.5 rounded-full text-[13px] font-bold ${view === id
+                ? "bg-[#00B14F] text-white" : "bg-[#E3FAF5] text-[#007A38]"}`}>{label}
+              {list.data?.category_counts && id !== "all" &&
+                <span className="ml-1 opacity-80">{
+                  id === "customers"
+                    ? (list.data.category_counts.customer_lead ?? 0) +
+                      (list.data.category_counts.support ?? 0) +
+                      (list.data.category_counts.billing ?? 0) +
+                      (list.data.category_counts.uncategorized ?? 0)
+                    : id === "newsletters"
+                      ? list.data.category_counts.newsletter ?? 0
+                      : (list.data.category_counts.notification ?? 0) +
+                        (list.data.category_counts.spam_like ?? 0)}</span>}
+            </button>)}
+        </div>
+        {(list.data?.mailboxes?.length ?? 0) > 0 &&
+          <div className="flex flex-wrap gap-1.5 mb-3" aria-label="Mailboxes">
+            <button onClick={() => { setMailboxId(""); setSelectedId(null); }}
+              className={`px-3 py-1.5 rounded-full text-[13px] font-semibold ${!mailboxId
+                ? "bg-[#2E2E2E] text-white" : "bg-white border border-[#E5E7EB]"}`}>
+              All mailboxes</button>
+            {list.data!.mailboxes.map(m =>
+              <button key={m.id} title={`${m.business_name ?? ""} · ${m.assignees.map(a => a.name).join(", ")}`}
+                onClick={() => { setMailboxId(m.id); setSelectedId(null); }}
+                className={`px-3 py-1.5 rounded-full text-[13px] font-semibold flex items-center gap-1.5 ${mailboxId === m.id
+                  ? "bg-[#2E2E2E] text-white" : "bg-white border border-[#E5E7EB]"}`}>
+                <span className="w-2.5 h-2.5 rounded-full shrink-0"
+                  style={{ background: m.color }} />
+                {m.email_address}
+                {isAll && m.business_name && <span className="opacity-70">· {m.business_name}</span>}
+                {m.unread_count > 0 &&
+                  <span className="px-1.5 rounded-full bg-[#00B14F] text-white text-[11px] font-bold">
+                    {m.unread_count}</span>}
+              </button>)}
+          </div>}
         <div className="flex flex-wrap gap-1.5 mb-3">
           {FILTERS.map(([id, label]) =>
             <button key={id} onClick={() => { setFilter(id); setSelectedId(null); }}
@@ -266,7 +326,18 @@ export default function InboxPage() {
                   <span className="block text-[13px] text-[#555] truncate">
                     {c.company_name || c.business_name || ""}{c.source === "sample_seed" ? " · sample" : ""}</span>
                   <span className="block text-[13px] text-[#555] truncate mt-0.5">{c.snippet}</span>
-                  <span className="flex gap-1.5 mt-1.5"><Badge c={c.classification} />
+                  <span className="flex gap-1.5 mt-1.5 flex-wrap">
+                    {c.mailbox_email &&
+                      <span className="px-2 py-1 rounded-full text-[11px] font-bold text-white flex items-center gap-1"
+                        style={{ background: c.mailbox_color ?? "#2E2E2E" }}>
+                        {c.mailbox_email}</span>}
+                    {c.category_label &&
+                      <span className="px-2.5 py-1 rounded-full text-xs font-semibold bg-[#F0F2F1] text-[#444]">
+                        {c.category_label}</span>}
+                    <Badge c={c.classification} />
+                    {c.assigned_name &&
+                      <span className="px-2.5 py-1 rounded-full text-xs font-semibold bg-[#DBEAFE] text-[#1D4ED8]">
+                        {c.assigned_name}</span>}
                     {c.needs_reply && <span className="px-2.5 py-1 rounded-full text-xs font-semibold bg-[#FEF3C7] text-[#92400E]">Needs reply</span>}
                   </span>
                 </span>
@@ -317,6 +388,11 @@ export default function InboxPage() {
           m.business_id === businessId &&
           (m.role === "owner" || m.role === "admin")))}
         setNotice={setNotice} invalidate={invalidate} />}
+    {showSegmentation &&
+      <SegmentationSettings memberships={me?.memberships ?? []}
+        defaultBusiness={isAll ? (me?.memberships[0]?.business_id ?? "") : businessId}
+        onClose={() => setShowSegmentation(false)} invalidate={invalidate}
+        setNotice={setNotice} />}
     {showCompose &&
       <Compose defaultBusiness={isAll ? (me?.memberships[0]?.business_id ?? "") : businessId}
         memberships={me?.memberships ?? []}
@@ -348,10 +424,11 @@ function Thread({ detail, onBack, invalidate, setNotice,
   const available = useAvailableIdentities(detail.business_id, "inbox");
   const senderOptions = toInboxSenders(available.data?.items);
   const sendersKey = senderOptions.map(a => a.id).join(",");
-  useEffect(() => { // preselect default inbox identity once loaded
+  useEffect(() => { // reply from the mailbox the mail arrived on
     if (senderOptions.length && !senderOptions.some(a => a.id === accountId))
-      setAccountId((senderOptions.find(a => a.is_default) ??
-        senderOptions[0]).id);
+      setAccountId((senderOptions.find(a => a.mailbox_id &&
+          a.mailbox_id === detail.mailbox_id) ??
+        senderOptions.find(a => a.is_default) ?? senderOptions[0]).id);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sendersKey]);
   const identityId = senderOptions.find(a => a.id === accountId)?.identity_id ?? null;
@@ -400,7 +477,21 @@ function Thread({ detail, onBack, invalidate, setNotice,
       <div className="flex-1 min-w-[200px]">
         <div className="text-[13px] text-[#777]">Inbox / {detail.company_name || detail.business_name}</div>
         <h2 className="text-xl font-semibold leading-snug">{detail.subject}</h2>
-        <div className="flex gap-1.5 mt-2 flex-wrap"><Badge c={detail.classification} />
+        <div className="flex gap-1.5 mt-2 flex-wrap">
+          {detail.mailbox_email &&
+            <span className="px-2.5 py-1 rounded-full text-xs font-bold text-white"
+              style={{ background: detail.mailbox_color ?? "#2E2E2E" }}>
+              {detail.mailbox_email}{detail.business_name ? ` · ${detail.business_name}` : ""}</span>}
+          {detail.category_label &&
+            <span className="px-2.5 py-1 rounded-full text-xs font-semibold bg-[#F0F2F1] text-[#444]"
+              title={detail.category_reason ?? ""}>
+              {detail.category_label}
+              {detail.category_confidence != null ? ` · ${detail.category_confidence}%` : ""}
+              {detail.category_source ? ` · ${detail.category_source}` : ""}</span>}
+          {detail.assigned_name &&
+            <span className="px-2.5 py-1 rounded-full text-xs font-semibold bg-[#DBEAFE] text-[#1D4ED8]">
+              Assigned: {detail.assigned_name}</span>}
+          <Badge c={detail.classification} />
           {detail.sequence_id && <span className="px-2.5 py-1 rounded-full text-xs font-semibold bg-[#F0F2F1]">via sequence</span>}
           {detail.campaign_id && <span className="px-2.5 py-1 rounded-full text-xs font-semibold bg-[#F0F2F1]">via campaign</span>}
           {detail.labels.map(l => <span key={l} className="px-2.5 py-1 rounded-full text-xs font-semibold bg-[#DBEAFE] text-[#1D4ED8]">{l}</span>)}
@@ -662,6 +753,15 @@ function ActionPanel({ detail, invalidate, setNotice,
           onChange={e => patch.mutate({ classification: e.target.value })}>
           {["interested", "question", "not_interested", "auto_reply", "other", "needs_review"]
             .map(c => <option key={c} value={c}>{c.replaceAll("_", " ")}</option>)}
+        </select></label>
+      <label className="block text-sm mt-3"><span className="font-semibold text-[#555]">
+        Inbox category {detail.category_reason ? `— ${detail.category_reason}` : ""}</span>
+        <select className="input mt-1" value={detail.category ?? ""}
+          onChange={e => { patch.mutate({ category: e.target.value });
+            setNotice("Category corrected — future mail from this sender follows it."); }}>
+          <option value="" disabled>Not segmented yet</option>
+          {CATEGORIES.map(([id, label]) =>
+            <option key={id} value={id}>{label}</option>)}
         </select></label>
       <label className="block text-sm mt-3"><span className="font-semibold text-[#555]">Assign to</span>
         <select className="input mt-1" value={detail.assigned_user_id ?? ""}
@@ -1271,7 +1371,7 @@ function Mailboxes({ businessId, isAdmin, onClose, setNotice, invalidate }: {
     <div className="space-y-3">
       <EmailSettingsBanner text={isAdmin
         ? "Personal inboxes are set up in Settings → Email: add the " +
-          "mailbox there and assign it to one person per business. " +
+          "mailbox there and assign it to one or more people per business (shared omni inbox). " +
           "Existing mailboxes below can still be synced."
         : "Inboxes are set up by an Owner/Admin in Settings → Email. " +
           "You only see the inbox assigned to you — never any passwords."} />
@@ -1319,6 +1419,109 @@ function Mailboxes({ businessId, isAdmin, onClose, setNotice, invalidate }: {
       <div className="flex justify-end">
         <button type="button" className="btn-ghost" onClick={onClose}>Close</button>
       </div>
+    </div>
+  </Modal>;
+}
+
+
+function SegmentationSettings({ memberships, defaultBusiness, onClose,
+  invalidate, setNotice }: {
+  memberships: { business_id: string; business_name: string }[];
+  defaultBusiness: string; onClose: () => void; invalidate: () => void;
+  setNotice: (s: string) => void }) {
+  const [businessId, setBusinessId] = useState(defaultBusiness);
+  const [progress, setProgress] = useState("");
+  const [running, setRunning] = useState(false);
+  const settings = useQuery({
+    queryKey: ["inbox-settings", businessId],
+    queryFn: () => api.get<{ notify_categories: string[];
+      auto_archive_newsletters_days: number | null; ai_segmentation: boolean }>(
+      `/api/v1/businesses/${businessId}/inbox/settings`),
+    enabled: Boolean(businessId),
+  });
+  const save = useMutation({
+    mutationFn: (data: Record<string, unknown>) => api.patch(
+      `/api/v1/businesses/${businessId}/inbox/settings`, data),
+    onSuccess: () => { settings.refetch(); setNotice("Segmentation settings saved."); },
+    onError: e => setNotice(e instanceof Error ? e.message : "Save failed"),
+  });
+  const backfill = async (useAi: boolean) => {
+    setRunning(true); setProgress("Starting…");
+    try {
+      let total = 0;
+      for (let i = 0; i < 100; i++) {
+        const r = await api.post<{ processed: number; remaining: number;
+          ai_used: number }>(
+          `/api/v1/businesses/${businessId}/inbox/segment-backfill`,
+          { limit: 100, use_ai: useAi, confirm_cost: useAi,
+            only_uncategorized: true });
+        total += r.processed;
+        setProgress(`Classified ${total} threads · ${r.remaining} remaining` +
+          (r.ai_used ? ` · AI used on ${r.ai_used} in last batch` : " · rules only"));
+        if (!r.processed || r.remaining <= 0) break;
+      }
+      invalidate();
+      setNotice("Backfill done. Customers view is now clean.");
+    } catch (e) {
+      setProgress(e instanceof Error ? e.message : "Backfill failed");
+    } finally { setRunning(false); }
+  };
+  const notify = settings.data?.notify_categories ?? ["customer_lead", "support"];
+  return <Modal title="Inbox segmentation" onClose={onClose}>
+    <div className="space-y-4 text-sm">
+      <Field label="Business">
+        <select className="input" value={businessId}
+          onChange={e => setBusinessId(e.target.value)}>
+          {memberships.map(m =>
+            <option key={m.business_id} value={m.business_id}>{m.business_name}</option>)}
+        </select></Field>
+      {settings.isLoading && <p className="text-[#555]">Loading settings…</p>}
+      {settings.data && <>
+        <div>
+          <div className="font-semibold text-[#555] mb-1.5">Notify me for</div>
+          <div className="flex flex-wrap gap-2">
+            {CATEGORIES.map(([id, label]) =>
+              <label key={id} className="flex items-center gap-1.5 px-3 py-1.5 rounded-full border border-[#E5E7EB] cursor-pointer">
+                <input type="checkbox" className="accent-[#00B14F]"
+                  checked={notify.includes(id)}
+                  onChange={e => save.mutate({ notify_categories: e.target.checked
+                    ? [...notify, id] : notify.filter(c => c !== id) })} />
+                {label}</label>)}
+          </div>
+          <p className="text-xs text-[#777] mt-1">
+            Newsletters and notifications stay silent unless ticked.</p>
+        </div>
+        <Field label="Auto-archive newsletters">
+          <select className="input"
+            value={settings.data.auto_archive_newsletters_days ?? ""}
+            onChange={e => save.mutate(e.target.value === ""
+              ? { clear_auto_archive: true }
+              : { auto_archive_newsletters_days: Number(e.target.value) })}>
+            <option value="">Never</option>
+            <option value="0">Immediately</option>
+            <option value="7">After 7 days</option>
+            <option value="30">After 30 days</option>
+            <option value="90">After 90 days</option>
+          </select></Field>
+        <label className="flex items-center gap-2 cursor-pointer">
+          <input type="checkbox" className="accent-[#00B14F]"
+            checked={settings.data.ai_segmentation}
+            onChange={e => save.mutate({ ai_segmentation: e.target.checked })} />
+          Use AI (classify model) only when rules are uncertain</label>
+        <div className="border-t border-[#E5E7EB] pt-3">
+          <div className="font-semibold text-[#555]">Classify existing inbox</div>
+          <p className="text-xs text-[#777] mt-1">
+            Rules first (free). AI runs only on uncertain threads and only
+            if you pick the AI option.</p>
+          <div className="flex flex-wrap gap-2 mt-2">
+            <button className="btn-ghost text-sm" disabled={running}
+              onClick={() => backfill(false)}>Backfill (rules only)</button>
+            <button className="btn-primary text-sm" disabled={running}
+              onClick={() => backfill(true)}>Backfill with AI</button>
+          </div>
+          {progress && <p className="mt-2 text-[#444]" role="status">{progress}</p>}
+        </div>
+      </>}
     </div>
   </Modal>;
 }
