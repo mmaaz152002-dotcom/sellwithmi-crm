@@ -2,13 +2,13 @@ import { NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
 import { useEffect, useRef, useState } from "react";
 import { LayoutDashboard, Users, KanbanSquare, Inbox, Mail, FolderKanban, Zap,
          Wallet, Package, Settings, Search, Plus, LogOut, Sparkles,
-         CalendarDays, Moon, Sun, Download, RefreshCw, Ellipsis,
+         CalendarDays, Moon, Sun, Download, RefreshCw, Ellipsis, Bot,
          type LucideIcon } from "lucide-react";
 import { useAuth } from "../lib/auth";
 import { api } from "../lib/api";
 import {
   groupedNavItems, hasPermission, mobileNavItems, navAccessForPath,
-  visibleNavItems,
+  visibleNavItems, type NavItemId,
 } from "../lib/navigation";
 import { InboxUnreadBadge, NotificationsBell } from "./NotificationsBell";
 import { CopilotDrawer } from "./Ai";
@@ -17,11 +17,14 @@ import { applyUpdate, canInstall, hasUpdate, onPwaChange, promptInstall } from "
 
 /* Nav structure/context/permission rules live in lib/navigation.ts;
  * Shell only maps item ids to icons and renders the filtered result. */
-const NAV_ICONS: Record<string, LucideIcon> = {
+/* Record<NavItemId, ...> makes a missing icon a compile error: an
+ * unmapped id renders an undefined component and crashes the whole
+ * Shell (React #130). Keep the ?? fallback at render sites too. */
+const NAV_ICONS: Record<NavItemId, LucideIcon> = {
   dashboard: LayoutDashboard, calendar: CalendarDays, contacts: Users,
   pipeline: KanbanSquare, inbox: Inbox, products: Package, email: Mail,
   automations: Zap, projects: FolderKanban, finance: Wallet,
-  settings: Settings,
+  chat: Bot, settings: Settings,
 };
 
 export function useDarkMode() {
@@ -142,7 +145,7 @@ export default function Shell() {
                             tracking-widest text-[#8A8A8A]">{group}</p>
               <div className="space-y-1">
                 {items.map((item) => {
-                  const Icon = NAV_ICONS[item.id];
+                  const Icon = NAV_ICONS[item.id] ?? Sparkles;
                   return <NavLink key={item.id} to={item.path}
                     end={item.path === "/"}
                     className={({ isActive }) =>
@@ -196,7 +199,7 @@ export default function Shell() {
       <nav className="md:hidden fixed bottom-0 inset-x-0 bg-[#2E2E2E] text-[#E8E8E8] grid grid-cols-5 py-2 z-20"
            aria-label="Mobile">
         {mobile.map((item) => {
-          const Icon = NAV_ICONS[item.id];
+          const Icon = NAV_ICONS[item.id] ?? Sparkles;
           return <NavLink key={item.id} to={item.path} end={item.path === "/"}
             className={({ isActive }) =>
               `flex flex-col items-center gap-0.5 text-[11px] py-1 ${isActive ? "text-[#00B14F]" : ""}`}>
@@ -218,7 +221,7 @@ export default function Shell() {
                             tracking-widest text-[#8A8A8A]">{group}</p>
               <div className="grid grid-cols-3 gap-2">
                 {items.map((item) => {
-                  const Icon = NAV_ICONS[item.id];
+                  const Icon = NAV_ICONS[item.id] ?? Sparkles;
                   return <NavLink key={item.id} to={item.path}
                     end={item.path === "/"} onClick={() => setMore(false)}
                     className={({ isActive }) =>

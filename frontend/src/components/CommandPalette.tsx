@@ -5,7 +5,8 @@ import { Building2, CalendarDays, FileText, FolderKanban, Inbox, KanbanSquare,
          LayoutDashboard, Package, Plus, Search, SquareCheck, Users } from "lucide-react";
 import { api } from "../lib/api";
 import { useAuth } from "../lib/auth";
-import { navAccessForPath, visibleNavItems } from "../lib/navigation";
+import { navAccessForPath, visibleNavItems, type NavItemId }
+  from "../lib/navigation";
 
 type Item = { id: string; business_id: string; business_name?: string;
               title: string; subtitle?: string; url: string };
@@ -26,7 +27,8 @@ const GROUP_META: Record<string, { label: string; Icon: any }> = {
 /* Quick actions are gated by the same nav visibility as the sidebar:
  * e.g. "New deal" disappears in All Businesses (Pipeline is per
  * business) and for roles without deals.view. */
-const ACTIONS = [
+const ACTIONS: { navId: NavItemId; title: string; subtitle: string;
+                  url: string }[] = [
   { navId: "pipeline", title: "New deal", subtitle: "Open pipeline",
     url: "/pipeline?new=1" },
   { navId: "contacts", title: "New contact", subtitle: "Open contacts",

@@ -138,3 +138,12 @@ test("settings tabs: Email + Logs only Owner/Admin in All Businesses", () => {
   assert.equal(canSeeSettingsTab("email", "all", [m("a", "owner")]), true);
   assert.equal(canSeeSettingsTab("logs", "a", [m("a", "owner")]), false);
 });
+
+test("every nav item has a Shell icon (missing icon crashes React #130)", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const shell = await readFile(new URL("../src/components/Shell.tsx", import.meta.url), "utf8");
+  const block = shell.match(/const NAV_ICONS[^=]*= \{([^}]*)\}/s);
+  assert.ok(block, "NAV_ICONS map not found in Shell.tsx");
+  const keys = [...block[1].matchAll(/(?:^|[\s,])(\w+):/g)].map((x) => x[1]);
+  assert.deepEqual(keys.sort(), NAV_ITEMS.map((i) => i.id).sort());
+});

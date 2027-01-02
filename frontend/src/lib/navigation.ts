@@ -69,8 +69,12 @@ export type NavContext = "all" | "business" | "both";
 export type NavGroup = "Overview" | "Sales" | "Marketing" | "Operations"
   | "Money" | "System";
 
+export type NavItemId = "dashboard" | "calendar" | "contacts" | "pipeline"
+  | "inbox" | "products" | "email" | "automations" | "projects"
+  | "finance" | "chat" | "settings";
+
 export type NavItem = {
-  id: string;
+  id: NavItemId;
   path: string;
   label: string;
   group: NavGroup;
@@ -209,7 +213,7 @@ export function businessesWhereVisible(
 /* Mobile bottom bar: preferred destinations first, filled from the rest
  * of the visible nav so a hidden item (e.g. Pipeline in All Businesses)
  * never leaves a gap. The More sheet shows everything visible. */
-const MOBILE_PRIORITY = ["dashboard", "inbox", "pipeline", "projects",
+const MOBILE_PRIORITY: NavItemId[] = ["dashboard", "inbox", "pipeline", "projects",
   "contacts", "calendar", "finance", "email", "automations", "products",
   "settings"];
 export function mobileNavItems(visible: readonly NavItem[]): NavItem[] {

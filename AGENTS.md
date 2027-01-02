@@ -128,6 +128,17 @@ Contact/Company → Deal (sales Kanban, product line items with prices)
 
 ## Current status
 
+- Crash fix React #130 (2027-01-02, frontend only): the Assistant
+  (`chat`) nav item added with the chatbot had no entry in Shell's
+  NAV_ICONS, so every page in a specific-business context rendered an
+  undefined icon component and hit the error boundary. Fixed: `chat: Bot`
+  icon, `NavItemId` union type + `Record<NavItemId, LucideIcon>` (missing
+  icon is now a compile error), `?? Sparkles` fallback at all render
+  sites, node regression test asserting NAV_ICONS keys == NAV_ITEMS ids.
+  Verified: frontend build + node tests 32 passed; local backend health/
+  login + frontend serve smoke. Gerald: redeploy in Easypanel, hard
+  refresh (service worker may serve the old bundle once).
+
 - All Businesses dashboard: funnel removed (2027-01-02, frontend only,
   not pushed, no migration/backend change): the standard All-Businesses
   `FunnelSection` (business+pipeline selectors, funnel + Lost counter,
