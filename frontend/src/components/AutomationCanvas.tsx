@@ -455,34 +455,44 @@ function CanvasInner({ businessId, automation, onClose }: { businessId: string;
 
   return <div className="fixed inset-0 z-40 bg-[#F7F7F7] flex flex-col" role="dialog"
       aria-label="Automation builder">
-    <header className="flex flex-wrap items-center gap-2 px-4 py-3 bg-white border-b border-[#E5E7EB]">
-      <button className="btn-ghost !px-3" onClick={() => void close()} aria-label="Back to automations">
+    <header className="flex flex-wrap items-center gap-1.5 px-3 py-2 sm:gap-2 sm:px-4
+        bg-white border-b border-[#E5E7EB]">
+      <button className="btn-ghost !px-2.5" onClick={() => void close()}
+        aria-label="Back to automations" title="Back to automations">
         <ArrowLeft size={16} /></button>
-      <input className="input !w-64 max-sm:!w-40 font-semibold" value={doc.name} aria-label="Automation name"
+      <input className="input !h-[38px] !w-56 max-sm:!w-36 text-sm font-semibold"
+        value={doc.name} aria-label="Automation name"
         onChange={(e) => patchDoc({ name: e.target.value }, "name")} />
-      <span className={`px-2.5 py-1 rounded-full text-xs font-semibold capitalize
-        ${status === "active" ? "bg-[#E3FAF5] text-[#007A38]" : "bg-[#FEF3C7] text-[#92400E]"}`}>
+      <span className={`inline-flex h-6 shrink-0 items-center whitespace-nowrap px-2.5
+          rounded-full text-xs font-semibold capitalize
+          ${status === "active" ? "bg-[#E3FAF5] text-[#007A38]" : "bg-[#FEF3C7] text-[#92400E]"}`}>
         {status}</span>
-      <span className="text-xs text-[#777]" role="status">
-        {saveState === "saving" ? "Saving…"
-          : saveState === "unsaved" ? "Unsaved changes"
-          : saveState === "error" ? "Save failed — will retry on next edit"
-          : savedAt ? `Draft saved ${savedAt.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`
-          : "Draft"}</span>
+      {saveState !== "saved" || savedAt
+        ? <span className="whitespace-nowrap text-xs text-[#777] max-md:hidden" role="status">
+            {saveState === "saving" ? "Saving…"
+              : saveState === "unsaved" ? "Unsaved changes"
+              : saveState === "error" ? "Save failed — will retry on next edit"
+              : savedAt ? `Saved ${savedAt.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`
+              : ""}</span>
+        : null}
       <span className="flex-1" />
-      <button className="btn-ghost !px-3" onClick={undo} disabled={!past.current.length}
-        aria-label="Undo"><Undo2 size={16} /></button>
-      <button className="btn-ghost !px-3" onClick={redo} disabled={!future.current.length}
-        aria-label="Redo"><Redo2 size={16} /></button>
-      <button className="btn-ghost" onClick={() => flow.fitView({ padding: 0.18, maxZoom: 1 })}>
+      <button className="btn-ghost !px-2.5" onClick={undo} disabled={!past.current.length}
+        aria-label="Undo" title="Undo (Ctrl+Z)"><Undo2 size={16} /></button>
+      <button className="btn-ghost !px-2.5" onClick={redo} disabled={!future.current.length}
+        aria-label="Redo" title="Redo (Ctrl+Y)"><Redo2 size={16} /></button>
+      <button className="btn-ghost !px-3 text-[13px] max-sm:hidden"
+        onClick={() => flow.fitView({ padding: 0.18, maxZoom: 1 })}>
         Fit view</button>
-      {errors.length > 0 && <button className="btn-ghost !text-[#B91C1C]"
+      {errors.length > 0 && <button className="btn-ghost !px-3 text-[13px] !text-[#B91C1C]
+          hover:!bg-[#FEE2E2]"
         onClick={() => { const f = errors.find((e) => e.step_path);
           if (f?.step_path) setSelection({ kind: "step", path: f.step_path }); }}>
         <AlertCircle size={15} /> {errors.length} error{errors.length === 1 ? "" : "s"}</button>}
       {status === "active"
-        ? <button className="btn-ghost" onClick={() => void pause()}><Pause size={15} /> Pause</button>
-        : <button className="btn-primary" onClick={() => void publish()}><Play size={15} /> Publish</button>}
+        ? <button className="btn-ghost !px-3.5 text-[13px] max-sm:ml-auto" onClick={() => void pause()}>
+            <Pause size={15} /> Pause</button>
+        : <button className="btn-primary !px-4 text-[13px] max-sm:ml-auto" onClick={() => void publish()}>
+            <Play size={15} /> Publish</button>}
     </header>
     {notice && <div className="px-4 py-2 text-sm bg-[#FEF3C7] text-[#92400E] flex justify-between">
       <span>{notice}</span>
@@ -570,15 +580,15 @@ function CanvasInner({ businessId, automation, onClose }: { businessId: string;
             onChange={(step) => patchDoc(
               { steps: updateStep(docRef.current.steps, selection.path, step) },
               `step:${pathKey(selection.path)}`)} />
-          <div className="flex flex-wrap gap-2 mt-5 pt-4 border-t border-[#E5E7EB]">
-            <button className="btn-ghost" disabled={selectedIndex <= 0}
+          <div className="flex flex-wrap items-center gap-1.5 mt-5 pt-4 border-t border-[#E5E7EB]">
+            <button className="btn-ghost flex-1 !px-3 text-[13px]" disabled={selectedIndex <= 0}
               onClick={() => {
                 patchDoc({ steps: moveStep(docRef.current.steps,
                   selection.path, selectedIndex - 1) });
                 setSelection({ kind: "step",
                   path: [...selection.path.slice(0, -1), selectedIndex - 1] });
               }}><ArrowUp size={14} /> Move up</button>
-            <button className="btn-ghost"
+            <button className="btn-ghost flex-1 !px-3 text-[13px]"
               disabled={selectedIndex >= siblingCount - 1}
               onClick={() => {
                 patchDoc({ steps: moveStep(docRef.current.steps,
@@ -586,10 +596,11 @@ function CanvasInner({ businessId, automation, onClose }: { businessId: string;
                 setSelection({ kind: "step",
                   path: [...selection.path.slice(0, -1), selectedIndex + 1] });
               }}><ArrowDown size={14} /> Move down</button>
-            <button className="btn-ghost" onClick={() =>
+            <button className="btn-ghost flex-1 !px-3 text-[13px]" onClick={() =>
               patchDoc({ steps: duplicateStep(docRef.current.steps, selection.path) })}>
               <Copy size={14} /> Duplicate</button>
-            <button className="btn-ghost !text-[#B91C1C]" onClick={() => {
+            <button className="btn-ghost flex-1 !border-transparent !px-3 text-[13px]
+                !text-[#B91C1C] hover:!bg-[#FEE2E2]" onClick={() => {
               patchDoc({ steps: deleteStep(docRef.current.steps, selection.path) });
               setSelection(null);
             }}><Trash2 size={14} /> Delete</button>
@@ -622,7 +633,8 @@ function InsertPalette({ onPick, onClose }: { onPick: (t: string) => void; onClo
       bg-white rounded-2xl border border-[#E5E7EB] shadow-xl p-3" role="menu" aria-label="Add step">
     <div className="flex items-center justify-between mb-1">
       <p className="font-semibold text-sm">Add step here</p>
-      <button aria-label="Close" onClick={onClose}><X size={16} /></button></div>
+      <button aria-label="Close" onClick={onClose}
+        className="shrink-0 rounded-full p-1.5 hover:bg-[#F0F2F1]"><X size={16} /></button></div>
     <input className="input !h-9" value={query} placeholder="Search actions…"
       aria-label="Search actions" autoFocus
       onChange={(e) => setQuery(e.target.value)} />
@@ -723,7 +735,7 @@ function NamePicker({ businessId, kind, items, failed, idValue, nameValue, onPic
       <input className="input" value={draft} placeholder={`New ${label} name`}
         onChange={(e) => setDraft(e.target.value)}
         onKeyDown={(e) => { if (e.key === "Enter" && draft.trim()) create.mutate(draft.trim()); }} />
-      <button className="btn-ghost shrink-0" disabled={!draft.trim() || create.isPending}
+      <button className="btn-ghost shrink-0 !px-3 text-[13px]" disabled={!draft.trim() || create.isPending}
         onClick={() => create.mutate(draft.trim())}><Plus size={14} /> Create</button>
     </div>
     {!items.length && <Hint>No {label}s yet — create the first one below.</Hint>}
@@ -935,10 +947,10 @@ function ConditionRows({ value, onChange, pickers, depth = 0 }: {
         <option value="all">Match all (AND)</option>
         <option value="any">Match any (OR)</option>
       </select>
-      <button className="btn-ghost" onClick={() =>
+      <button className="btn-ghost !px-3 text-[13px]" onClick={() =>
         setRows([...rows, { field: "lead_score", op: "gte", value: 50 }])}>
         <Plus size={14} /> Condition</button>
-      {depth < 2 && <button className="btn-ghost" onClick={() =>
+      {depth < 2 && <button className="btn-ghost !px-3 text-[13px]" onClick={() =>
         onChange({ ...value, groups: [...groups,
           { match: "any", conditions: [{ field: "tag", op: "eq", value: "" }] }] })}>
         <Plus size={14} /> Group</button>}
@@ -976,7 +988,8 @@ function ConditionRows({ value, onChange, pickers, depth = 0 }: {
             && !customFields?.some((f) => `custom.${f.key}` === row.field)
             && <option value={row.field}>{row.field} (unknown field)</option>}
         </select>
-        <button aria-label="Remove condition" className="shrink-0 p-1"
+        <button aria-label="Remove condition" title="Remove condition"
+          className="shrink-0 rounded-full p-1.5 text-[#777] hover:bg-[#FEE2E2] hover:text-[#B91C1C]"
           onClick={() => setRows(rows.filter((_, j) => j !== i))}><Trash2 size={16} /></button>
       </div>
       <div className="flex flex-wrap gap-2">
@@ -1034,7 +1047,9 @@ function ConditionRows({ value, onChange, pickers, depth = 0 }: {
       <div className="flex items-center justify-between">
         <p className="text-xs font-bold uppercase tracking-wide text-[#777]">
           Group {gi + 1}</p>
-        <button aria-label="Remove group" onClick={() =>
+        <button aria-label="Remove group" title="Remove group"
+          className="rounded-full p-1.5 text-[#777] hover:bg-[#FEE2E2] hover:text-[#B91C1C]"
+          onClick={() =>
           onChange({ ...value, groups: groups.filter((_, j) => j !== gi) })}>
           <Trash2 size={15} /></button>
       </div>
@@ -1503,7 +1518,7 @@ function StepForm({ businessId, step, onChange }: { businessId: string;
           <div className="flex flex-wrap gap-2">
             {([["15 min", 0, 0.25], ["1 hour", 0, 1], ["1 day", 1, 0],
               ["3 days", 3, 0], ["7 days", 7, 0]] as const)
-              .map(([label, d, h]) => <button key={label} className="btn-ghost !px-3"
+              .map(([label, d, h]) => <button key={label} className="btn-ghost !px-2.5 !py-1 text-xs"
                 onClick={() => set({ days: d || undefined, hours: h || undefined })}>{label}</button>)}
           </div>
           <DurationFields cfg={cfg} set={set} daysKey="days" hoursKey="hours" />
@@ -1602,7 +1617,7 @@ function StepForm({ businessId, step, onChange }: { businessId: string;
             <input className="input" type="password" autoComplete="off"
               value={String(cfg.secret ?? "")}
               onChange={(e) => set({ secret: e.target.value })} />
-            <button type="button" className="btn-ghost shrink-0"
+            <button type="button" className="btn-ghost shrink-0 !px-3 text-[13px]"
               onClick={() => set({ secret: Array.from(
                 crypto.getRandomValues(new Uint8Array(24)),
                 (b) => b.toString(16).padStart(2, "0")).join("") })}>
@@ -1741,7 +1756,8 @@ function TriggerForm({ businessId, doc, automationId, webhookPath, onChange,
           <span className="text-xs font-bold uppercase tracking-wide text-[#777]">
             {i === 0 ? "Starts when" : "Or when"}</span>
           <span className="flex-1" />
-          {triggers.length > 1 && <button aria-label="Remove trigger"
+          {triggers.length > 1 && <button aria-label="Remove trigger" title="Remove trigger"
+            className="rounded-full p-1.5 text-[#777] hover:bg-[#FEE2E2] hover:text-[#B91C1C]"
             onClick={() => setTriggers(triggers.filter((_, j) => j !== i))}>
             <Trash2 size={15} /></button>}
         </div>
@@ -1855,7 +1871,7 @@ function TriggerForm({ businessId, doc, automationId, webhookPath, onChange,
           </select></Field>}
       </div>;
     })}
-    <button className="btn-ghost" onClick={() =>
+    <button className="btn-ghost !px-3 text-[13px]" onClick={() =>
       setTriggers([...triggers, { trigger_type: "tag_added",
                                   trigger_config: {} }])}>
       <Plus size={14} /> Add trigger (any of)</button>
@@ -1866,11 +1882,11 @@ function TriggerForm({ businessId, doc, automationId, webhookPath, onChange,
           : "— save the draft first to get the URL —")}
         {" "}with header X-Automation-Secret.</p>
       <span className="flex flex-wrap gap-2 mt-2">
-        <button className="btn-ghost" onClick={() => void navigator.clipboard
+        <button className="btn-ghost !px-3 text-[13px]" onClick={() => void navigator.clipboard
           ?.writeText(`${window.location.origin}${webhookPath
             || `/api/v1/public/automations/${automationId}/webhook`}`)}>
           Copy URL</button>
-        {automationId && <button className="btn-ghost"
+        {automationId && <button className="btn-ghost !px-3 text-[13px]"
           disabled={regen.isPending}
           onClick={() => regen.mutate()}>Regenerate secret</button>}
       </span>

@@ -27,7 +27,8 @@ const badge = (s: string) => ["active", "completed", "goal_met"].includes(s)
   : ["failed"].includes(s) ? "bg-[#FEE2E2] text-[#B91C1C]"
   : "bg-[#FEF3C7] text-[#92400E]";
 const Badge = ({ s }: { s: string }) =>
-  <span className={`px-2.5 py-1 rounded-full text-xs font-semibold capitalize ${badge(s)}`}>
+  <span className={`inline-flex h-6 shrink-0 items-center whitespace-nowrap px-2.5
+    rounded-full text-xs font-semibold capitalize ${badge(s)}`}>
     {s.replaceAll("_", " ")}</span>;
 const Field = ({ label, children }: { label: string; children: React.ReactNode }) =>
   <label className="block text-sm"><span className="font-semibold text-[#555]">{label}</span>
@@ -40,7 +41,7 @@ function Modal({ title, onClose, children }: { title: string; onClose: () => voi
     <div className="bg-white rounded-[20px] w-full max-w-3xl max-h-[90dvh] overflow-y-auto p-6">
       <div className="flex items-center justify-between mb-4">
         <h2 className="text-lg font-semibold">{title}</h2>
-        <button onClick={onClose} aria-label="Close" className="p-1 hover:bg-[#F0F2F1] rounded-full">
+        <button onClick={onClose} aria-label="Close" className="shrink-0 p-1.5 hover:bg-[#F0F2F1] rounded-full">
           <X size={20} /></button>
       </div>{children}
     </div></div>;
@@ -95,11 +96,11 @@ function ProcessButtons({ businessId }: { businessId: string }) {
       qc.invalidateQueries({ queryKey: ["automations"] }); },
     onError: (e) => setMsg(e instanceof Error ? e.message : "Failed") });
   return <div className="text-right">
-    <div className="flex gap-2 flex-wrap">
-      <button className="btn-ghost" disabled={run.isPending}
+    <div className="flex gap-2 flex-wrap justify-end">
+      <button className="btn-ghost !px-3 text-[13px]" disabled={run.isPending}
         title="Resume enrollments whose wait finished (the worker also does this automatically)"
         onClick={() => run.mutate("process-due")}>Process due waits</button>
-      <button className="btn-ghost" disabled={run.isPending}
+      <button className="btn-ghost !px-3 text-[13px]" disabled={run.isPending}
         title="Check trial-ending, renewal, overdue-invoice and no-reply triggers now"
         onClick={() => run.mutate("run-scans")}>Run scheduled scans</button>
     </div>
@@ -135,17 +136,17 @@ function AutomationList({ businessId, onEdit }: { businessId: string;
   if (list.isLoading) return <div className="mt-6"><TableSkeleton label="Loading automations" /></div>;
   if (list.error) return <p className="mt-6 text-sm text-[#B91C1C]">{String(list.error)}</p>;
   return <div className="mt-5">
-    <button className="btn-primary flex items-center gap-1" onClick={() => onEdit("new")}>
+    <button className="btn-primary" onClick={() => onEdit("new")}>
       <Plus size={16} /> New automation</button>
     {toggleErr && <p className="text-sm text-[#B91C1C] mt-3">{toggleErr}</p>}
     {!list.data?.length && <div className="card p-8 text-center mt-4">
       <p className="font-semibold">No automations yet</p>
       <p className="text-sm text-[#555]">Clone a template or build your first automation.</p></div>}
     <div className="grid gap-4 mt-4 md:grid-cols-2">
-      {list.data?.map(a => <div key={a.id} className="card p-5">
+      {list.data?.map(a => <div key={a.id} className="card p-4 sm:p-5">
         <div className="flex items-start justify-between gap-3">
-          <div><p className="font-semibold">{a.name}</p>
-            <p className="text-xs text-[#777] mt-1">
+          <div className="min-w-0"><p className="text-[15px] font-semibold leading-snug">{a.name}</p>
+            <p className="text-xs leading-relaxed text-[#777] mt-1">
               Trigger{(a.triggers?.length || 1) > 1 ? "s (any of)" : ""}: {(a.triggers?.length
                 ? a.triggers.map(t => t.trigger_type.replaceAll("_", " ")).join(" OR ")
                 : a.trigger_type.replaceAll("_", " "))} · {a.steps.length} steps ·
@@ -153,20 +154,28 @@ function AutomationList({ businessId, onEdit }: { businessId: string;
             {a.description && <p className="text-sm text-[#555] mt-2">{a.description}</p>}</div>
           <Badge s={a.status} />
         </div>
-        <p className="text-xs text-[#555] mt-3">
+        <p className="text-xs leading-relaxed text-[#555] mt-3">
           Runs {a.stats.runs} · completed {a.stats.completed} · failed {a.stats.failed} ·
           waiting {a.stats.waiting} · goal met {a.stats.goal_met || 0} ·
           enrollments {a.stats.enrollments}</p>
-        <div className="flex flex-wrap gap-2 mt-4">
-          <button className="btn-ghost" onClick={() => toggle.mutate(a)}>
-            {a.status === "active" ? <><Pause size={14} /> Pause</> : <><Play size={14} /> Activate</>}
-          </button>
-          <button className="btn-ghost" onClick={() => onEdit(a)}>Open builder</button>
-          <button className="btn-ghost" onClick={() => setTestFor(a)}>Test / enroll</button>
-          <button className="btn-ghost" onClick={() => clone.mutate(a)}><Copy size={14} /> Clone</button>
-          <button className="btn-ghost text-[#B91C1C]" aria-label={`Delete ${a.name}`}
+        <div className="flex flex-wrap items-center gap-1.5 mt-4">
+          {a.status === "active"
+            ? <button className="btn-ghost !px-3 text-[13px]" disabled={toggle.isPending}
+                onClick={() => toggle.mutate(a)}><Pause size={14} /> Pause</button>
+            : <button className="btn-primary !px-3.5 text-[13px]" disabled={toggle.isPending}
+                onClick={() => toggle.mutate(a)}><Play size={14} /> Activate</button>}
+          <button className="btn-ghost !px-3 text-[13px]" onClick={() => onEdit(a)}>
+            Open builder</button>
+          <button className="btn-ghost !px-3 text-[13px]" onClick={() => setTestFor(a)}>
+            Test / enroll</button>
+          <button className="btn-ghost !px-3 text-[13px]" disabled={clone.isPending}
+            onClick={() => clone.mutate(a)}><Copy size={14} /> Clone</button>
+          <button className="btn-ghost ml-auto !border-transparent !px-2.5
+              !text-[#B91C1C] hover:!bg-[#FEE2E2]"
+            aria-label={`Delete ${a.name}`} title={`Delete ${a.name}`}
+            disabled={remove.isPending}
             onClick={() => { if (confirm(`Delete ${a.name}?`)) remove.mutate(a); }}>
-            <Trash2 size={14} /></button>
+            <Trash2 size={15} /></button>
         </div>
       </div>)}
     </div>
@@ -191,12 +200,12 @@ function Templates({ businessId, onCloned }: { businessId: string;
   return <div className="grid gap-4 mt-5 md:grid-cols-2">
     {clone.isError && <p className="text-sm text-[#B91C1C] md:col-span-2">
       {clone.error instanceof Error ? clone.error.message : "Clone failed"}</p>}
-    {meta.data?.templates.map(t => <div key={t.key} className="card p-5">
-      <p className="font-semibold">{t.name}</p>
+    {meta.data?.templates.map(t => <div key={t.key} className="card p-4 sm:p-5">
+      <p className="text-[15px] font-semibold leading-snug">{t.name}</p>
       <p className="text-sm text-[#555] mt-1">{t.description}</p>
       <p className="text-xs text-[#777] mt-2">Trigger: {t.trigger_type.replaceAll("_", " ")} ·
         clones as draft and opens in the visual builder, never auto-active</p>
-      <button className="btn-primary mt-4" disabled={clone.isPending}
+      <button className="btn-primary mt-4 !px-3.5 text-[13px]" disabled={clone.isPending}
         onClick={() => clone.mutate(t.key)}>Clone template</button>
     </div>)}
   </div>;
@@ -271,10 +280,10 @@ function TestEnroll({ businessId, automation, onClose }: { businessId: string;
         “no contact in context”.</p>}
     <p className="text-xs text-[#555] mt-2">Dry-run logs would-do steps only — no tags,
       emails, deal moves, or notifications are created.</p>
-    <div className="flex gap-2 mt-4">
-      <button className="btn-primary" disabled={run.isPending} onClick={() => run.mutate(true)}>
+    <div className="flex flex-wrap gap-2 mt-4">
+      <button className="btn-primary !px-3.5 text-[13px]" disabled={run.isPending} onClick={() => run.mutate(true)}>
         Dry-run test</button>
-      <button className="btn-ghost" disabled={run.isPending || !contactId}
+      <button className="btn-ghost !px-3 text-[13px]" disabled={run.isPending || !contactId}
         title={contactId ? "" : "Pick a contact to enroll for real"}
         onClick={() => run.mutate(false)}>
         Enroll for real</button>

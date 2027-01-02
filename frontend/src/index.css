@@ -5,9 +5,27 @@
 }
 body { background:#F7F7F7; color:#2E2E2E; font-family: Inter, system-ui, -apple-system, "Segoe UI", sans-serif; }
 .card { background:#fff; border:1px solid #E5E7EB; border-radius:20px; }
-.btn-primary { background:#00B14F; color:#fff; border-radius:999px; font-weight:600; padding:.55rem 1.1rem; }
-.btn-primary:hover { background:#009544; } .btn-primary:disabled { opacity:.55; }
-.btn-ghost { border:1px solid #E5E7EB; background:#fff; border-radius:999px; font-weight:600; padding:.5rem 1rem; }
+/* Shared buttons live in the components layer so Tailwind utilities
+   (text-xs, !px-3, w-full, flex-1, block…) still override them.
+   inline-flex + nowrap keeps a Lucide icon (display:block in
+   preflight) beside its label instead of stacked above it. */
+@layer components {
+  .btn-primary, .btn-ghost {
+    display:inline-flex; align-items:center; justify-content:center;
+    gap:.375rem; white-space:nowrap; vertical-align:middle;
+    border:1px solid transparent; border-radius:999px;
+    padding:.5rem .875rem; font-size:.875rem; line-height:1.25rem;
+    cursor:pointer; transition:background-color .12s ease-out;
+  }
+  .btn-primary > svg, .btn-ghost > svg { flex:none; }
+  .btn-primary { background:#00B14F; color:#fff; font-weight:600; }
+  .btn-primary:hover { background:#009544; }
+  .btn-ghost { border-color:#E5E7EB; background:#fff; color:#2E2E2E; font-weight:500; }
+  .btn-ghost:hover { background:#F7FAF8; }
+  .btn-primary:disabled, .btn-ghost:disabled { opacity:.55; cursor:default; }
+  html.dark .btn-ghost { background:#2E2E2E; border-color:#3D3D3D; color:#F7F7F7; }
+  html.dark .btn-ghost:hover { background:#3D3D3D; }
+}
 .input { width:100%; height:40px; border:1px solid #E5E7EB; border-radius:12px; padding:0 12px; background:#fff; font-size:14px; }
 .input:focus { outline:2px solid #00B14F; outline-offset:1px; }
 
@@ -20,7 +38,6 @@ body { background:#F7F7F7; color:#2E2E2E; font-family: Inter, system-ui, -apple-
 html.dark body { background: #1F1F1F; color: #F7F7F7; }
 html.dark .card { background: #2E2E2E; border-color: #3D3D3D; }
 html.dark .input { background: #2E2E2E; border-color: #3D3D3D; color: #F7F7F7; }
-html.dark .btn-ghost { background: #2E2E2E; border-color: #3D3D3D; color: #F7F7F7; }
 html.dark .bg-white { background-color: #2E2E2E !important; }
 html.dark .bg-\[\#F7F7F7\] { background-color: #1F1F1F !important; }
 html.dark .bg-\[\#F7F7F7\]\/90 { background-color: rgba(31,31,31,.92) !important; }
