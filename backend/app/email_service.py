@@ -650,8 +650,10 @@ def render_email(db: Session, *, business_id: str, subject: str = "",
     variables = email_variables(db, business_id, cb, user, account,
                                 participant_name, participant_email)
     subj = render_spintax(render_template_text(subject or "", variables), seed)
+    from .smart_link_service import protect_smart_link_hrefs
     html_body = sanitize_html(render_spintax(
-        render_template_text(body_html or "", variables, escape_html=True), seed))
+        render_template_text(protect_smart_link_hrefs(body_html or ""),
+                             variables, escape_html=True), seed))
     text_body = render_spintax(render_template_text(body_text or "", variables), seed)
     html_body, text_body = evaluate_conditionals(db, html_body, text_body, cb)
     footer_html, footer_text = _footer_block(db, business_id, variables) \
@@ -978,6 +980,22 @@ def _deliver(db: Session, send: EmailSend, account: SendingAccount, subject: str
     text_body = text_body.replace("\n\nUnsubscribe: (link added when sending)", "")
     if "Unsubscribe:" not in text_body and "/unsubscribe/" not in text_body:
         text_body = text_body.rstrip() + f"\n\nUnsubscribe: {unsub_url}"
+    # Smart links: {{smart_link:<slug>}} / href="smartlink:<slug>" become
+    # per-contact signed /s/<slug> URLs with source attribution. Done
+    # after apply_tracking so smart links are not click-tracking wrapped.
+    from .smart_link_service import substitute_smart_links
+    if send.campaign_id:
+        _sl_source = ("campaign", send.campaign_id)
+    elif send.sequence_id:
+        _sl_source = ("sequence", send.sequence_id)
+    elif (send.dedupe_key or "").startswith("automation:"):
+        _sl_source = ("automation", send.dedupe_key.split(":")[1])
+    else:
+        _sl_source = ("email", send.id)
+    html_body, text_body = substitute_smart_links(
+        db, html_body, text_body, business_id=send.business_id, cb=cb,
+        source_type=_sl_source[0], source_id=_sl_source[1],
+        email_send_id=send.id)
     msg = build_message(account, send.to_email, subj, html_body, text_body, unsub_url)
     send.subject = subj; send.sending_account_id = account.id
     send.email_identity_id = account.email_identity_id

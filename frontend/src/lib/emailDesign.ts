@@ -196,3 +196,97 @@ export function subjectWarnings(subject: string): string[] {
 /** Force the compiled dark-mode media query on for preview. */
 export const darkPreviewHtml = (html: string) =>
   html.replace("@media (prefers-color-scheme:dark)", "@media all");
+
+/* Canvas rendering of text/HTML blocks. The backend allowlist-sanitizes on
+   compile/save, but the canvas shows block HTML before that round-trip, so
+   it must be sanitized client-side too (stored design JSON is untrusted —
+   another user may have authored it). Mirrors backend ALLOWED_TAGS/ATTRS:
+   unknown tags are unwrapped, dangerous subtrees dropped, only safe
+   href/src schemes and style properties survive. */
+const CANVAS_TAGS = new Set(["a", "b", "strong", "i", "em", "u", "s",
+  "strike", "span", "div", "p", "br", "hr", "h1", "h2", "h3", "h4", "h5",
+  "h6", "ul", "ol", "li", "blockquote", "table", "thead", "tbody", "tr",
+  "td", "th", "img", "center", "font", "small", "sub", "sup"]);
+const CANVAS_DROP = new Set(["script", "style", "iframe", "object", "embed",
+  "form", "input", "button", "link", "base", "meta", "title", "head",
+  "noscript", "template", "svg", "math", "video", "audio", "source"]);
+const CANVAS_ATTRS: Record<string, Set<string>> = {
+  a: new Set(["href", "title", "style", "target"]),
+  img: new Set(["src", "alt", "width", "height", "style"]),
+  table: new Set(["role", "cellpadding", "cellspacing", "border", "width",
+    "align", "bgcolor", "style"]),
+  td: new Set(["align", "valign", "width", "height", "bgcolor", "colspan",
+    "rowspan", "style"]),
+  th: new Set(["align", "valign", "width", "height", "bgcolor", "colspan",
+    "rowspan", "style"]),
+  tr: new Set(["align", "valign", "bgcolor", "style"]),
+  font: new Set(["color", "face", "size"]),
+};
+const SAFE_URL = /^(https?:\/\/|mailto:|tel:|#|\/|\{\{)/i;
+const SAFE_STYLE = /^[a-zA-Z0-9#\s.,%\-'"()!]+$/;
+
+function safeStyle(value: string): string {
+  return value.split(";").map(decl => {
+    const i = decl.indexOf(":");
+    if (i < 0) return "";
+    const prop = decl.slice(0, i).trim().toLowerCase();
+    const val = decl.slice(i + 1).trim();
+    if (!/^[a-z-]+$/.test(prop) || !val || !SAFE_STYLE.test(val)
+        || /url|expression|javascript/i.test(val)) return "";
+    return `${prop}:${val}`;
+  }).filter(Boolean).join(";");
+}
+
+export function sanitizeCanvasHtml(html: string): string {
+  const input = html || "";
+  if (typeof DOMParser !== "undefined") {
+    const doc = new DOMParser().parseFromString(input, "text/html");
+    const walk = (node: Node) => {
+      for (const child of [...node.childNodes]) {
+        if (child.nodeType === Node.COMMENT_NODE) { child.remove(); continue; }
+        if (child.nodeType !== Node.ELEMENT_NODE) continue;
+        const el = child as Element;
+        const tag = el.tagName.toLowerCase();
+        if (CANVAS_DROP.has(tag)) { el.remove(); continue; }
+        walk(el);
+        if (!CANVAS_TAGS.has(tag)) {
+          el.replaceWith(...el.childNodes);
+          continue;
+        }
+        const allowed = CANVAS_ATTRS[tag] ?? new Set(["style", "align"]);
+        for (const attr of [...el.attributes]) {
+          const name = attr.name.toLowerCase();
+          if (!allowed.has(name)) { el.removeAttribute(attr.name); continue; }
+          if ((name === "href" || name === "src")
+              && !SAFE_URL.test(attr.value.trim()))
+            el.removeAttribute(attr.name);
+          else if (name === "style") {
+            const cleaned = safeStyle(attr.value);
+            if (cleaned) el.setAttribute("style", cleaned);
+            else el.removeAttribute("style");
+          } else if (name === "target"
+              && !["_blank", "_self"].includes(attr.value))
+            el.removeAttribute(attr.name);
+        }
+        if (tag === "a") el.setAttribute("rel", "noopener noreferrer");
+      }
+    };
+    walk(doc.body);
+    return doc.body.innerHTML;
+  }
+  /* Non-DOM fallback (node tests / SSR): strip dangerous subtrees, event
+     handlers and unsafe URL schemes. Browsers always take the path above. */
+  return input
+    .replace(/<!--[\s\S]*?-->/g, "")
+    .replace(/<(script|style|iframe|object|embed|form|noscript|template|svg|math|video|audio|title|head)\b[\s\S]*?<\/\1\s*>/gi, "")
+    .replace(/<\/?(script|style|iframe|object|embed|form|input|button|link|base|meta|title|head|noscript|template|svg|math|video|audio|source)\b[^>]*>/gi, "")
+    .replace(/\son\w+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, "")
+    .replace(/\s(href|src)\s*=\s*("([^"]*)"|'([^']*)'|([^\s>]+))/gi,
+      (m, _attr, _q, dq, sq, bare) =>
+        SAFE_URL.test(String(dq ?? sq ?? bare ?? "").trim()) ? m : "")
+    .replace(/\sstyle\s*=\s*("([^"]*)"|'([^']*)')/gi,
+      (_m, _q, dq, sq) => {
+        const cleaned = safeStyle(String(dq ?? sq ?? ""));
+        return cleaned ? ` style="${cleaned}"` : "";
+      });
+}

@@ -1,3 +1,4 @@
+import { createPortal } from "react-dom";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Eye, Lock, Monitor, Plus, Search, Smartphone, Trash2, Users, X } from "lucide-react";
@@ -261,9 +262,12 @@ export function TemplatesManager({ businessId }: { businessId: string }) {
   const [purposeFilter, setPurposeFilter] = useState<"all" | TemplatePurpose>("all");
   const [testTo, setTestTo] = useState("");
   const [msg, setMsg] = useState("");
+  const [pendingId, setPendingId] = useState<string | null>(null);
   const del = useMutation({
     mutationFn: (id: string) =>
       api.del(`/api/v1/businesses/${businessId}/email/templates/${id}`),
+    onMutate: id => setPendingId(id),
+    onSettled: () => setPendingId(null),
     onSuccess: () => { setMsg("Template deleted.");
       qc.invalidateQueries({ queryKey: templatesKey(businessId) }); },
     onError: e => setMsg(errText(e, "Delete failed")),
@@ -277,6 +281,8 @@ export function TemplatesManager({ businessId }: { businessId: string }) {
         to_email: testTo, subject: t.subject,
         body_html: t.body_html, body_text: t.body_text });
     },
+    onMutate: t => setPendingId(t.id),
+    onSettled: () => setPendingId(null),
     onSuccess: () => setMsg(`Test sent to ${testTo}`),
     onError: e => setMsg(errText(e, "Test send failed")),
   });
@@ -347,12 +353,16 @@ export function TemplatesManager({ businessId }: { businessId: string }) {
                 <button className="btn-ghost text-sm" aria-expanded={previewId === t.id}
                   onClick={() => setPreviewId(previewId === t.id ? null : t.id)}>
                   {previewId === t.id ? "Hide preview" : "Preview"}</button>
-                <button className="btn-ghost text-sm" disabled={!testTo || testSend.isPending}
-                  onClick={() => testSend.mutate(t)}>Send test</button>
+                <button className="btn-ghost text-sm"
+                  disabled={!testTo || pendingId === t.id}
+                  title={testTo ? undefined : "Enter a test recipient email above first"}
+                  onClick={() => testSend.mutate(t)}>
+                  {pendingId === t.id && testSend.isPending ? "Sending…" : "Send test"}</button>
                 {canEdit(t) ? <>
-                  <button className="btn-ghost text-sm" onClick={() => setEditing(t)}>Edit</button>
-                  <button className="text-[#B91C1C] p-1" aria-label={`Delete ${t.name}`}
-                    disabled={del.isPending}
+                  <button className="btn-ghost text-sm" disabled={pendingId === t.id}
+                    onClick={() => setEditing(t)}>Edit</button>
+                  <button className="text-[#B91C1C] p-1 disabled:opacity-40" aria-label={`Delete ${t.name}`}
+                    disabled={pendingId === t.id}
                     onClick={() => { if (confirm(`Delete template "${t.name}"?`)) del.mutate(t.id); }}>
                     <Trash2 size={17} /></button>
                 </> : <span className="text-xs text-[#777]">Shared with you — view only</span>}
@@ -384,70 +394,92 @@ function TemplateForm({ businessId, initial, contactBusinessId, onClose }: {
     useState<TemplateVisibility>(initial?.visibility ?? "private");
   const [err, setErr] = useState("");
   const save = useMutation({
-    mutationFn: () => {
+    mutationFn: (closeAfter: boolean) => {
       const payload = { name: name.trim(), subject, body_html: html, body_text: text,
         design_json: editorValue?.designJson ?? initial?.design_json ?? null,
-        preheader: editorValue?.preheader || null,
+        // Cleared preheader must stay cleared (null), not fall back.
+        preheader: editorValue ? editorValue.preheader || null
+          : initial?.preheader ?? null,
         category: category.trim() || "General", purpose, visibility };
-      return initial
-        ? api.patch(`/api/v1/businesses/${businessId}/email/templates/${initial.id}`, payload)
-        : api.post(`/api/v1/businesses/${businessId}/email/templates`, payload);
+      const request = initial
+        ? api.patch<EmailTemplate>(
+            `/api/v1/businesses/${businessId}/email/templates/${initial.id}`, payload)
+        : api.post<EmailTemplate>(
+            `/api/v1/businesses/${businessId}/email/templates`, payload);
+      return request.then(saved => ({ saved, closeAfter }));
     },
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: templatesKey(businessId) }); onClose();
+    onSuccess: ({ closeAfter }) => {
+      qc.invalidateQueries({ queryKey: templatesKey(businessId) });
+      setErr("");
+      if (closeAfter) onClose();
     },
     onError: e => setErr(errorStatus(e) === 403
       ? `You don't have permission to ${initial ? "edit this template" : "create templates"} in this business. ${errText(e, "")}`
       : errText(e, "Save failed")),
   });
-  return <Modal title={initial ? "Edit template" : "New template"} onClose={onClose}>
-    <div className="space-y-3">
-      <div className="grid sm:grid-cols-2 gap-3">
-        <Field label="Template name"><input className="input" value={name}
-          onChange={e => setName(e.target.value)} placeholder="e.g. Friendly follow-up" /></Field>
-        <Field label="Category"><input className="input" value={category}
-          onChange={e => setCategory(e.target.value)} list="template-categories" />
-          <datalist id="template-categories">
-            {["General", "Replies", "Sales", "Onboarding", "Support", "Follow-up"]
-              .map(c => <option key={c} value={c} />)}
-          </datalist></Field>
-        <Field label="Purpose"><select className="input" value={purpose}
-          onChange={e => setPurpose(e.target.value as TemplatePurpose)}>
-          <option value="reply">Reply (inbox)</option>
-          <option value="campaign">Campaign</option>
-          <option value="general">General</option>
-        </select></Field>
-        <Field label="Visibility">
-          <VisibilityToggle value={visibility} onChange={setVisibility} /></Field>
-      </div>
-      <EmailBlockEditor businessId={businessId}
-        initialDesignJson={initial?.design_json}
-        initialHtml={initial?.body_html}
-        subject={subject} onSubjectChange={setSubject}
-        onChange={setEditorValue}
-        entityType="template" entityId={initial?.id}
-        draftKey={initial ? undefined : `template:${businessId}`}
-        purpose={purpose === "reply" ? "reply" : "campaign"}
-        onAutosave={initial ? async value => {
-          await api.patch(`/api/v1/businesses/${businessId}/email/templates/${initial.id}`,
-            { subject, design_json: value.designJson,
-              preheader: value.preheader || null,
-              body_html: value.bodyHtml, body_text: value.bodyText });
-          qc.invalidateQueries({ queryKey: templatesKey(businessId) });
-        } : undefined} />
-      <EmailPreviewPanel businessId={businessId} subject={subject} bodyHtml={html}
-        bodyText={text} contactBusinessId={contactBusinessId} purpose={purpose}
+  const details = <div className="space-y-3">
+    <Field label="Template name"><input className="input" value={name}
+      onChange={e => setName(e.target.value)} placeholder="e.g. Friendly follow-up" /></Field>
+    <Field label="Category"><input className="input" value={category}
+      onChange={e => setCategory(e.target.value)} list="template-categories" />
+      <datalist id="template-categories">
+        {["General", "Replies", "Sales", "Onboarding", "Support", "Follow-up"]
+          .map(c => <option key={c} value={c} />)}
+      </datalist></Field>
+    <Field label="Purpose"><select className="input" value={purpose}
+      onChange={e => setPurpose(e.target.value as TemplatePurpose)}>
+      <option value="reply">Reply (inbox)</option>
+      <option value="campaign">Campaign</option>
+      <option value="general">General</option>
+    </select></Field>
+    <Field label="Visibility">
+      <VisibilityToggle value={visibility} onChange={setVisibility} /></Field>
+    {err && <div className="text-sm text-[#B91C1C]" role="alert">{err}</div>}
+  </div>;
+  return createPortal(<div className="fixed inset-0 z-40 bg-white flex flex-col"
+    role="dialog" aria-modal="true"
+    aria-label={initial ? "Edit template" : "New template"}>
+    <EmailBlockEditor businessId={businessId} layout="fill"
+      initialDesignJson={initial?.design_json}
+      initialHtml={initial?.body_html}
+      subject={subject} onSubjectChange={setSubject}
+      onChange={setEditorValue}
+      entityType="template" entityId={initial?.id}
+      draftKey={initial ? undefined : `template:${businessId}`}
+      purpose={purpose === "reply" ? "reply" : "campaign"}
+      inspectorExtra={details} inspectorExtraLabel="Template"
+      previewExtra={<EmailPreviewPanel businessId={businessId} subject={subject}
+        bodyHtml={html} bodyText={text} contactBusinessId={contactBusinessId}
+        purpose={purpose}
         note={contactBusinessId
           ? "Rendered for the selected contact, with your signature and the business footer."
-          : "Rendered with sample data, with your signature and the business footer."} />
-      {err && <div className="text-sm text-[#B91C1C]" role="alert">{err}</div>}
-      <div className="flex justify-end gap-2">
-        <button type="button" className="btn-ghost text-sm" onClick={onClose}>Cancel</button>
-        <button type="button" className="btn-primary text-sm" disabled={!name.trim() || save.isPending}
-          onClick={() => save.mutate()}>{save.isPending ? "Saving…" : "Save template"}</button>
-      </div>
-    </div>
-  </Modal>;
+          : "Rendered with sample data, with your signature and the business footer."} />}
+      header={{
+        onBack: onClose, backLabel: "Templates",
+        title: <input className="input !border-transparent hover:!border-[#E5E7EB] focus:!border-[#00B14F] font-semibold !text-[15px] max-w-md"
+          value={name} onChange={e => setName(e.target.value)}
+          placeholder="Template name" aria-label="Template name" />,
+        meta: <select className="input !w-auto !h-9 text-sm" value={visibility}
+          aria-label="Template visibility"
+          onChange={e => setVisibility(e.target.value as TemplateVisibility)}>
+          <option value="private">Private — only me</option>
+          <option value="shared">Shared — whole business</option>
+        </select>,
+        onSave: () => save.mutate(false),
+        onSaveAndClose: () => save.mutate(true),
+        saving: save.isPending,
+        saveDisabled: !name.trim(),
+      }}
+      onAutosave={initial ? async value => {
+        await api.patch(`/api/v1/businesses/${businessId}/email/templates/${initial.id}`,
+          { subject, design_json: value.designJson,
+            preheader: value.preheader || null,
+            body_html: value.bodyHtml, body_text: value.bodyText });
+        qc.invalidateQueries({ queryKey: templatesKey(businessId) });
+      } : undefined} />
+    {err && <div className="px-4 py-2 text-sm text-[#B91C1C] bg-[#FEE2E2] shrink-0"
+      role="alert">{err}</div>}
+  </div>, document.body);
 }
 
 /* ---------------- Save draft as template (inbox reply composer) ---------------- */

@@ -33,6 +33,28 @@ export function capForDay(plan: PacePlan, dayIndex: number): number {
 const iso = (d: Date) =>
   `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 
+/** ISO instant -> <input type="datetime-local"> value in the viewer's local
+ *  timezone. Slicing the UTC ISO string instead shifts the shown time by
+ *  the UTC offset (and re-saving then moves the actual send time). */
+export function isoToLocalInput(value?: string | null): string {
+  if (!value) return "";
+  // Naive ISO strings from older API responses are UTC, not local.
+  const normalized = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(value.trim())
+    ? value : `${value.trim()}Z`;
+  const d = new Date(normalized);
+  if (Number.isNaN(d.getTime())) return "";
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
+    + `T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+/** datetime-local value (viewer-local) -> ISO instant, "" when unset/invalid. */
+export function localInputToIso(value: string): string | null {
+  if (!value) return null;
+  const d = new Date(value);
+  return Number.isNaN(d.getTime()) ? null : d.toISOString();
+}
+
 export function estimatePace(total: number, plan: PacePlan, today = new Date()): PaceEstimate {
   if (plan.sendMode !== "paced" || total <= 0 || plan.perDay < 1) {
     return { total, sendingDays: total > 0 ? 1 : 0,

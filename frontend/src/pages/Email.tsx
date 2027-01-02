@@ -1,7 +1,8 @@
 import { TableSkeleton } from "../components/PageLoading";
+import { createPortal } from "react-dom";
 import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Mail, Pause, Play, Plus, Send, ShieldCheck, Trash2, X } from "lucide-react";
+import { ArrowLeft, Mail, Pause, Play, Plus, Send, ShieldCheck, Trash2, X } from "lucide-react";
 import { api, type Paginated } from "../lib/api";
 import { useAuth } from "../lib/auth";
 import { PersonalizeBox } from "../components/Ai";
@@ -13,6 +14,7 @@ import {
 } from "../components/EmailTemplates";
 import { EmailBlockEditor, type EditorValue } from "../components/EmailBlockEditor";
 import { CampaignsTab } from "../components/Campaigns";
+import { SmartLinksTab } from "../components/SmartLinks";
 
 type Account = { id: string; name: string; host: string; port: number; username?: string;
   has_password: boolean; use_tls: boolean; use_ssl: boolean; from_name: string;
@@ -71,44 +73,13 @@ function Modal({ title, onClose, children }: { title: string; onClose: () => voi
   children: React.ReactNode }) {
   return <div className="fixed inset-0 z-30 bg-black/45 grid place-items-center p-4"
     role="dialog" aria-modal="true" aria-label={title}>
-    <div className="bg-white rounded-[20px] w-full max-w-5xl max-h-[92dvh] overflow-y-auto p-6">
+    <div className="bg-white rounded-[20px] w-full max-w-2xl max-h-[92dvh] overflow-y-auto p-5 sm:p-6">
       <div className="flex items-center justify-between mb-4">
         <h2 className="text-lg font-semibold">{title}</h2>
         <button onClick={onClose} aria-label="Close" className="p-1 hover:bg-[#F0F2F1] rounded-full">
           <X size={20} /></button>
       </div>{children}
     </div></div>;
-}
-
-function BodyEditor({ subject, setSubject, html, text, businessId,
-  purpose = "general", sendingAccountId, identityId, previewNote,
-  previewDefaultOpen = true, initialDesignJson, onEditorValue,
-  entityType, entityId, draftKey, onAutosave }: {
-  subject: string; setSubject: (v: string) => void; html: string;
-  text: string; businessId: string;
-  purpose?: TemplatePurpose; sendingAccountId?: string | null;
-  identityId?: string | null; previewNote?: string;
-  previewDefaultOpen?: boolean;
-  initialDesignJson?: string | null;
-  onEditorValue: (value: EditorValue) => void;
-  entityType?: string; entityId?: string | null; draftKey?: string;
-  onAutosave?: (value: EditorValue) => Promise<void> | void }) {
-  const [showPreview, setShowPreview] = useState(previewDefaultOpen);
-  return <div className="space-y-3">
-    <EmailBlockEditor businessId={businessId}
-      initialDesignJson={initialDesignJson} initialHtml={html}
-      subject={subject} onSubjectChange={setSubject}
-      onChange={onEditorValue} entityType={entityType} entityId={entityId}
-      draftKey={draftKey} onAutosave={onAutosave}
-      purpose={purpose === "reply" ? "reply" : "campaign"} />
-    <button type="button" className="btn-ghost text-sm" aria-expanded={showPreview}
-      onClick={() => setShowPreview(!showPreview)}>
-      {showPreview ? "Hide recipient preview" : "Recipient preview"}</button>
-    {showPreview && <EmailPreviewPanel businessId={businessId} subject={subject}
-      bodyHtml={html} bodyText={text} purpose={purpose}
-      sendingAccountId={sendingAccountId ?? null}
-      identityId={identityId ?? null} note={previewNote} />}
-  </div>;
 }
 
 export default function EmailPage() {
@@ -129,7 +100,8 @@ export default function EmailPage() {
       <p className="text-sm text-[#555] mt-2">You don't have access to a business yet —
         campaigns, templates, footer and suppression are per business.</p></div>;
   const allTabs = [["campaigns", "Campaigns"], ["sequences", "Cold sequences"],
-    ["templates", "Templates"], ["footer", "Footer & signature"],
+    ["templates", "Templates"], ["smart-links", "Smart Links"],
+    ["footer", "Footer & signature"],
     ["accounts", "Sending accounts"], ["domains", "Domains"],
     ["suppression", "Suppression"], ["analytics", "Analytics"]];
   /* In All Businesses, per-business tabs that work with a picked business
@@ -160,6 +132,7 @@ export default function EmailPage() {
     {activeTab === "templates" && <div className="space-y-4">
       <PersonalizeBox businessId={effectiveId} />
       <TemplatesManager businessId={effectiveId} /></div>}
+    {activeTab === "smart-links" && <SmartLinksTab businessId={effectiveId} />}
     {activeTab === "footer" && <FooterSignatureSettings businessId={effectiveId}
       businessName={effectiveName} />}
     {activeTab === "accounts" && <Accounts businessId={effectiveId} />}
@@ -200,9 +173,12 @@ function Sequences({ businessId }: { businessId: string }) {
   const [editing, setEditing] = useState<Sequence | "new" | null>(null);
   const [enrolling, setEnrolling] = useState<Sequence | null>(null);
   const [msg, setMsg] = useState("");
+  const [pendingId, setPendingId] = useState<string | null>(null);
   const setStatus = useMutation({
     mutationFn: ({ id, status }: { id: string; status: string }) =>
       api.post(`/api/v1/businesses/${businessId}/email/sequences/${id}/status`, { status }),
+    onMutate: ({ id }) => setPendingId(id),
+    onSettled: () => setPendingId(null),
     onSuccess: () => { qc.invalidateQueries({ queryKey: ["email"] }); setMsg(""); },
     onError: e => setMsg(e instanceof Error ? e.message : "Failed") });
   return <div>
@@ -213,8 +189,13 @@ function Sequences({ businessId }: { businessId: string }) {
         onClick={() => setEditing("new")}><Plus size={16} /> New sequence</button></div>
     {msg && <div className="card p-3 mb-3 text-sm text-[#B91C1C]">{msg}</div>}
     {sequences.isLoading ? <TableSkeleton label="Loading sequences" />
+    : sequences.isError ? <div className="card p-10 text-center text-sm text-[#B91C1C]" role="alert">
+        Could not load sequences. {(sequences.error as Error)?.message || ""}
+        <button className="btn-primary text-sm ml-3"
+          onClick={() => sequences.refetch()}>Retry</button></div>
     : !sequences.data?.length ? <div className="card p-10 text-center text-sm text-[#555]">
-        No sequences yet.</div>
+        No sequences yet. Create one to start cold outreach with rotation,
+        caps and stop-on-reply.</div>
     : <div className="space-y-3">{sequences.data.map(s =>
       <div key={s.id} className="card p-4">
         <div className="flex flex-wrap gap-3 items-center">
@@ -228,16 +209,20 @@ function Sequences({ businessId }: { businessId: string }) {
             <StatsLine s={s.stats} />
           </div>
           <Badge s={s.status} />
-          <button className="btn-ghost text-sm" onClick={() => setEditing(s)}>Edit</button>
+          <button className="btn-ghost text-sm" disabled={pendingId === s.id}
+            onClick={() => setEditing(s)}>Edit</button>
           {s.status !== "active"
             ? <button className="btn-primary text-sm flex items-center gap-1"
+                disabled={pendingId === s.id}
                 onClick={() => setStatus.mutate({ id: s.id, status: "active" })}>
-                <Play size={15} /> Activate</button>
+                <Play size={15} /> {pendingId === s.id ? "Working…" : "Activate"}</button>
             : <button className="btn-ghost text-sm flex items-center gap-1"
+                disabled={pendingId === s.id}
                 onClick={() => setStatus.mutate({ id: s.id, status: "paused" })}>
-                <Pause size={15} /> Pause</button>}
+                <Pause size={15} /> {pendingId === s.id ? "Working…" : "Pause"}</button>}
           {s.status === "active" &&
-            <button className="btn-ghost text-sm" onClick={() => setEnrolling(s)}>Enroll contacts</button>}
+            <button className="btn-ghost text-sm" disabled={pendingId === s.id}
+              onClick={() => setEnrolling(s)}>Enroll contacts</button>}
         </div>
         <div className="mt-3 space-y-1">{s.steps.map((st, i) =>
           <div key={st.id} className="text-sm bg-[#F7F7F7] rounded-xl px-3 py-2 flex flex-wrap gap-2">
@@ -293,6 +278,9 @@ function SequenceForm({ businessId, initial, accounts, onClose }: {
          body_text: "", subject_b: "", design_json: null, preheader: null,
          draft_key: "new-0" }]);
   const [err, setErr] = useState("");
+  const [activeStep, setActiveStep] = useState(0);
+  const stepIndex = Math.min(activeStep, steps.length - 1);
+  const step = steps[stepIndex];
   const save = useMutation({
     mutationFn: () => {
       const payload = { name, sending_account_ids: accountIds,
@@ -308,65 +296,117 @@ function SequenceForm({ businessId, initial, accounts, onClose }: {
     onError: e => setErr(e instanceof Error ? e.message : "Save failed") });
   const setStep = (i: number, patch: Partial<StepDraft>) =>
     setSteps(steps.map((s, j) => j === i ? { ...s, ...patch } : s));
-  return <Modal title={initial ? "Edit sequence" : "New sequence"} onClose={onClose}>
-    <div className="space-y-4">
-      <Field label="Sequence name"><input className="input" value={name}
-        onChange={e => setName(e.target.value)} /></Field>
-      <Field label="Sending identities (rotation pool)">
-        <div className="flex flex-wrap gap-2">{accounts.map(a =>
-          <label key={a.id} className="flex items-center gap-1.5 text-sm bg-[#F7F7F7] rounded-full px-3 py-1.5">
-            <input type="checkbox" checked={accountIds.includes(a.id)}
-              onChange={e => setAccountIds(e.target.checked
-                ? [...accountIds, a.id] : accountIds.filter(x => x !== a.id))} />
-            {a.name} ({a.from_email}){a.is_default ? " — default" : ""}</label>)}
-          {!accounts.length && <span className="text-sm text-[#B91C1C]">
-            No campaign identity assigned to you for this business — an
-            Owner/Admin can assign one in Settings → Email.</span>}</div></Field>
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-        <Field label="Window start"><input type="number" min={0} max={23} className="input"
-          value={startHour} onChange={e => setStartHour(parseInt(e.target.value) || 0)} /></Field>
-        <Field label="Window end"><input type="number" min={1} max={24} className="input"
-          value={endHour} onChange={e => setEndHour(parseInt(e.target.value) || 17)} /></Field>
-        <Field label="Daily cap (optional)"><input type="number" min={1} className="input"
-          value={dailyCap} onChange={e => setDailyCap(e.target.value)} /></Field>
-        <label className="flex items-end gap-2 text-sm pb-2">
-          <input type="checkbox" checked={excludeCustomers}
-            onChange={e => setExcludeCustomers(e.target.checked)} />
-          Exclude existing customers</label>
-      </div>
-      {steps.map((s, i) => <div key={s.draft_key} className="border border-[#E5E7EB] rounded-2xl p-4 space-y-3">
-        <div className="flex items-center gap-3">
-          <span className="font-semibold">Step {i + 1}</span>
-          <label className="text-sm">Wait <input type="number" min={0} className="input !w-20 inline-block"
-            value={s.delay_days} onChange={e => setStep(i, { delay_days: parseInt(e.target.value) || 0 })} /> days
-            {" "}<input type="number" min={0} className="input !w-20 inline-block"
-            value={s.delay_hours} onChange={e => setStep(i, { delay_hours: parseInt(e.target.value) || 0 })} /> hours</label>
-          <div className="flex-1" />
-          {steps.length > 1 && <button className="text-[#B91C1C]" aria-label="Remove step"
-            onClick={() => setSteps(steps.filter((_, j) => j !== i))}><Trash2 size={17} /></button>}
+  const stepSettings = <div className="space-y-3">
+    <div className="flex items-center gap-2">
+      <span className="font-semibold text-sm flex-1">Step {stepIndex + 1} settings</span>
+      {steps.length > 1 && <button type="button"
+        className="text-[#B91C1C] text-sm font-semibold inline-flex items-center gap-1"
+        onClick={() => { setSteps(steps.filter((_, j) => j !== stepIndex));
+          setActiveStep(Math.max(0, stepIndex - 1)); }}>
+        <Trash2 size={14} /> Remove step</button>}
+    </div>
+    <div className="grid grid-cols-2 gap-2">
+      <Field label="Wait days"><input type="number" min={0} className="input"
+        value={step.delay_days}
+        onChange={e => setStep(stepIndex, { delay_days: parseInt(e.target.value) || 0 })} /></Field>
+      <Field label="Wait hours"><input type="number" min={0} className="input"
+        value={step.delay_hours}
+        onChange={e => setStep(stepIndex, { delay_hours: parseInt(e.target.value) || 0 })} /></Field>
+    </div>
+    <p className="text-xs text-[#777]">Delay after the previous step
+      (step 1 sends on enrollment when both are 0).</p>
+    <Field label="A/B subject B (optional)"><input className="input" value={step.subject_b}
+      onChange={e => setStep(stepIndex, { subject_b: e.target.value })} /></Field>
+  </div>;
+  return createPortal(<div className="fixed inset-0 z-40 bg-white flex flex-col"
+    role="dialog" aria-modal="true"
+    aria-label={initial ? "Edit sequence" : "New sequence"}>
+    <div className="flex items-center gap-2 px-3 sm:px-4 h-14 shrink-0 bg-white border-b border-[#E5E7EB]">
+      <button type="button" className="btn-ghost text-sm !px-2.5 shrink-0"
+        onClick={onClose} aria-label="Back to sequences">
+        <ArrowLeft size={16} /><span className="hidden md:inline">Sequences</span>
+      </button>
+      <input className="input !border-transparent hover:!border-[#E5E7EB] focus:!border-[#00B14F] font-semibold !text-[15px] max-w-md flex-1 min-w-0"
+        value={name} onChange={e => setName(e.target.value)}
+        placeholder="Sequence name" aria-label="Sequence name" />
+      <span className="hidden lg:block text-xs text-[#777] shrink-0">
+        {steps.length} step{steps.length === 1 ? "" : "s"} ·
+        window {startHour}:00–{endHour}:00</span>
+      <button type="button" className="btn-primary text-sm shrink-0"
+        disabled={!name.trim() || save.isPending} onClick={() => save.mutate()}>
+        {save.isPending ? "Saving…" : "Save sequence"}</button>
+    </div>
+    {err && <div className="px-4 py-2 text-sm text-[#B91C1C] bg-[#FEE2E2] shrink-0"
+      role="alert">{err}</div>}
+    <div className="flex-1 min-h-0 flex flex-col lg:flex-row">
+      <aside className="lg:w-80 shrink-0 lg:border-r border-b lg:border-b-0 border-[#E5E7EB] bg-[#FAFAFA] lg:overflow-y-auto p-4 space-y-4"
+        aria-label="Sequence settings">
+        <div>
+          <p className="text-[11px] font-bold uppercase tracking-wide text-[#777] mb-1.5">Steps</p>
+          <div className="flex lg:flex-col gap-1.5 overflow-x-auto pb-1">
+            {steps.map((st, i) =>
+              <button key={st.draft_key} type="button" aria-current={i === stepIndex}
+                onClick={() => setActiveStep(i)}
+                className={`shrink-0 lg:w-full text-left px-3 py-2 rounded-xl border text-sm ${i === stepIndex
+                  ? "border-[#00B14F] bg-[#E3FAF5]" : "border-[#E5E7EB] bg-white hover:border-[#00B14F]"}`}>
+                <span className="font-semibold">Step {i + 1}</span>
+                <span className="block text-xs text-[#555] truncate max-w-[200px]">
+                  {st.subject || "(no subject yet)"} · after {st.delay_days}d {st.delay_hours}h</span>
+              </button>)}
+            <button type="button" className="btn-ghost text-sm shrink-0 justify-center"
+              onClick={() => { setSteps([...steps,
+                { delay_days: 3, delay_hours: 0, subject: "", body_html: "",
+                  body_text: "", subject_b: "", design_json: null, preheader: null,
+                  draft_key: `new-${Date.now()}` }]);
+                setActiveStep(steps.length); }}>
+              <Plus size={15} /> Add step</button>
+          </div>
         </div>
-        <BodyEditor subject={s.subject} setSubject={v => setStep(i, { subject: v })}
-          html={s.body_html} text={s.body_text} businessId={businessId}
-          initialDesignJson={s.design_json}
-          onEditorValue={value => setStep(i, { body_html: value.bodyHtml,
+        <Field label="Sending identities (rotation pool)">
+          <div className="flex flex-wrap gap-2">{accounts.map(a =>
+            <label key={a.id} className="flex items-center gap-1.5 text-sm bg-white border border-[#E5E7EB] rounded-full px-3 py-1.5">
+              <input type="checkbox" checked={accountIds.includes(a.id)}
+                onChange={e => setAccountIds(e.target.checked
+                  ? [...accountIds, a.id] : accountIds.filter(x => x !== a.id))} />
+              {a.name} ({a.from_email}){a.is_default ? " — default" : ""}</label>)}
+            {!accounts.length && <span className="text-sm text-[#B91C1C]">
+              No campaign identity assigned to you for this business — an
+              Owner/Admin can assign one in Settings → Email.</span>}</div></Field>
+        <div className="grid grid-cols-2 gap-3">
+          <Field label="Window start"><input type="number" min={0} max={23} className="input"
+            value={startHour} onChange={e => setStartHour(parseInt(e.target.value) || 0)} /></Field>
+          <Field label="Window end"><input type="number" min={1} max={24} className="input"
+            value={endHour} onChange={e => setEndHour(parseInt(e.target.value) || 17)} /></Field>
+          <Field label="Daily cap (optional)"><input type="number" min={1} className="input"
+            value={dailyCap} placeholder="No cap"
+            onChange={e => setDailyCap(e.target.value)} /></Field>
+          <label className="flex items-end gap-2 text-sm pb-2">
+            <input type="checkbox" checked={excludeCustomers}
+              onChange={e => setExcludeCustomers(e.target.checked)} />
+            Exclude existing customers</label>
+        </div>
+        <p className="text-xs text-[#777]">Stop on reply, bounce or unsubscribe
+          is always on. Suppressed contacts are never emailed.</p>
+      </aside>
+      <main className="flex-1 min-w-0 min-h-0">
+        <EmailBlockEditor key={step.draft_key} businessId={businessId} layout="fill"
+          initialDesignJson={step.design_json} initialHtml={step.body_html}
+          subject={step.subject}
+          onSubjectChange={v => setStep(stepIndex, { subject: v })}
+          onChange={value => setStep(stepIndex, { body_html: value.bodyHtml,
             body_text: value.bodyText, design_json: value.designJson,
             preheader: value.preheader || null })}
-          purpose="campaign" sendingAccountId={accountIds[0] ?? null}
-          identityId={accounts.find(a => a.id === accountIds[0])?.identity_id ?? null}
-          previewDefaultOpen={false} />
-        <Field label="A/B subject B (optional)"><input className="input" value={s.subject_b}
-          onChange={e => setStep(i, { subject_b: e.target.value })} /></Field>
-      </div>)}
-      <button className="btn-ghost text-sm" onClick={() => setSteps([...steps,
-        { delay_days: 3, delay_hours: 0, subject: "", body_html: "",
-          body_text: "", subject_b: "", design_json: null, preheader: null,
-          draft_key: `new-${Date.now()}` }])}>+ Add step</button>
-      {err && <div className="text-sm text-[#B91C1C]">{err}</div>}
-      <div className="flex justify-end gap-2">
-        <button className="btn-ghost text-sm" onClick={onClose}>Cancel</button>
-        <button className="btn-primary text-sm" disabled={!name.trim() || save.isPending}
-          onClick={() => save.mutate()}>Save sequence</button></div>
-    </div></Modal>;
+          inspectorExtra={stepSettings} inspectorExtraLabel="Step"
+          previewExtra={<EmailPreviewPanel businessId={businessId}
+            subject={step.subject} bodyHtml={step.body_html}
+            bodyText={step.body_text} purpose="campaign"
+            sendingAccountId={accountIds[0] ?? null}
+            identityId={accounts.find(a => a.id === accountIds[0])?.identity_id ?? null}
+            note="As the recipient sees it, with your signature and the business footer." />}
+          purpose="campaign" />
+      </main>
+    </div>
+  </div>, document.body);
 }
 
 function EnrollForm({ businessId, sequence, onClose }: {
@@ -395,6 +435,11 @@ function EnrollForm({ businessId, sequence, onClose }: {
         <option value="">— or pick contacts below —</option>
         {(lists.data || []).map(l => <option key={l.id} value={l.id}>{l.name}</option>)}
       </select></Field>
+      {contacts.isError && <p className="text-sm text-[#B91C1C]" role="alert">
+        Could not load contacts. {(contacts.error as Error)?.message || ""}
+        <button className="btn-ghost text-xs ml-2"
+          onClick={() => contacts.refetch()}>Retry</button></p>}
+      {contacts.isLoading && <p className="text-sm text-[#777]">Loading contacts…</p>}
       {!listId && <div className="max-h-64 overflow-y-auto space-y-1">
         {(contacts.data || []).filter(c => c.email).map(c =>
           <label key={c.id} className="flex items-center gap-2 text-sm bg-[#F7F7F7] rounded-xl px-3 py-2">
@@ -437,7 +482,12 @@ function Accounts({ businessId }: { businessId: string }) {
                 {a.health_status && <Badge s={a.health_status} />}
               </li>)}</ul>}
     </div>
-    {accounts.isLoading
+    {accounts.isError
+      ? <div className="card p-8 text-center text-sm text-[#B91C1C]" role="alert">
+          Could not load sending accounts. {(accounts.error as Error)?.message || ""}
+          <button className="btn-primary text-sm ml-3"
+            onClick={() => accounts.refetch()}>Retry</button></div>
+      : accounts.isLoading
       ? <TableSkeleton label="Loading" />
       : !accounts.data?.length
         ? <div className="card p-10 text-center text-sm text-[#555]">
@@ -471,13 +521,20 @@ function Domains({ businessId }: { businessId: string }) {
       { domain, dkim_selector: selector }),
     onSuccess: () => { setDomain(""); qc.invalidateQueries({ queryKey: ["email"] }); },
     onError: e => setErr(e instanceof Error ? e.message : "Failed") });
+  const [pendingId, setPendingId] = useState<string | null>(null);
   const check = useMutation({
     mutationFn: (id: string) =>
       api.post(`/api/v1/businesses/${businessId}/email/domains/${id}/check-dns`),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["email"] }) });
+    onMutate: id => setPendingId(id),
+    onSettled: () => setPendingId(null),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["email"] }),
+    onError: e => setErr(e instanceof Error ? e.message : "DNS check failed") });
   const del = useMutation({
     mutationFn: (id: string) => api.del(`/api/v1/businesses/${businessId}/email/domains/${id}`),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["email"] }) });
+    onMutate: id => setPendingId(id),
+    onSettled: () => setPendingId(null),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["email"] }),
+    onError: e => setErr(e instanceof Error ? e.message : "Delete failed") });
   return <div>
     <p className="text-sm text-[#555] mb-3">SPF / DKIM / DMARC checklist for sending domains.
       Run the DNS check after publishing records with your provider.</p>
@@ -490,8 +547,16 @@ function Domains({ businessId }: { businessId: string }) {
         onClick={() => add.mutate()}>Add domain</button>
       {err && <span className="text-sm text-[#B91C1C]">{err}</span>}
     </div>
-    {!domains.data?.length
-      ? <div className="card p-10 text-center text-sm text-[#555]">No domains yet.</div>
+    {domains.isLoading
+      ? <TableSkeleton label="Loading domains" />
+      : domains.isError
+      ? <div className="card p-10 text-center text-sm text-[#B91C1C]" role="alert">
+          Could not load domains. {(domains.error as Error)?.message || ""}
+          <button className="btn-primary text-sm ml-3"
+            onClick={() => domains.refetch()}>Retry</button></div>
+      : !domains.data?.length
+      ? <div className="card p-10 text-center text-sm text-[#555]">No domains yet.
+          Add your sending domain to check SPF, DKIM and DMARC.</div>
       : <div className="space-y-3">{domains.data.map(d =>
         <div key={d.id} className="card p-4">
           <div className="flex flex-wrap gap-3 items-center">
@@ -502,10 +567,13 @@ function Domains({ businessId }: { businessId: string }) {
             <span className="text-xs font-semibold">SPF <Badge s={d.spf_status} /></span>
             <span className="text-xs font-semibold">DKIM <Badge s={d.dkim_status} /></span>
             <span className="text-xs font-semibold">DMARC <Badge s={d.dmarc_status} /></span>
-            <button className="btn-ghost text-sm" disabled={check.isPending}
-              onClick={() => check.mutate(d.id)}>Check DNS</button>
-            <button className="text-[#B91C1C]" aria-label="Delete domain"
-              onClick={() => del.mutate(d.id)}><Trash2 size={17} /></button>
+            <button className="btn-ghost text-sm" disabled={pendingId === d.id}
+              onClick={() => check.mutate(d.id)}>
+              {pendingId === d.id && check.isPending ? "Checking…" : "Check DNS"}</button>
+            <button className="text-[#B91C1C] disabled:opacity-40" aria-label="Delete domain"
+              disabled={pendingId === d.id}
+              onClick={() => { if (confirm(`Remove domain ${d.domain}?`)) del.mutate(d.id); }}>
+              <Trash2 size={17} /></button>
           </div>
           {(d.spf_record || d.dmarc_record) &&
             <div className="text-xs text-[#555] mt-2 break-all">
@@ -525,9 +593,12 @@ function Suppressions({ businessId }: { businessId: string }) {
       { email, reason: "manual" }),
     onSuccess: () => { setEmail(""); qc.invalidateQueries({ queryKey: ["email"] }); },
     onError: e => setErr(e instanceof Error ? e.message : "Failed") });
+  const [pendingId, setPendingId] = useState<string | null>(null);
   const del = useMutation({
     mutationFn: (id: string) =>
       api.del(`/api/v1/businesses/${businessId}/email/suppressions/${id}`),
+    onMutate: id => setPendingId(id),
+    onSettled: () => setPendingId(null),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["email"] }),
     onError: e => setErr(e instanceof Error ? e.message : "Failed") });
   return <div>
@@ -540,7 +611,14 @@ function Suppressions({ businessId }: { businessId: string }) {
         onClick={() => add.mutate()}>Suppress</button>
       {err && <span className="text-sm text-[#B91C1C]">{err}</span>}
     </div>
-    {!rows.data?.length
+    {rows.isLoading
+      ? <TableSkeleton label="Loading suppression list" />
+      : rows.isError
+      ? <div className="card p-10 text-center text-sm text-[#B91C1C]" role="alert">
+          Could not load the suppression list. {(rows.error as Error)?.message || ""}
+          <button className="btn-primary text-sm ml-3"
+            onClick={() => rows.refetch()}>Retry</button></div>
+      : !rows.data?.length
       ? <div className="card p-10 text-center text-sm text-[#555]">Suppression list is empty.</div>
       : <div className="card overflow-x-auto"><table className="w-full text-[13px] min-w-[640px]">
           <thead><tr className="text-left text-[#777] border-b border-[#E5E7EB]">
@@ -552,7 +630,8 @@ function Suppressions({ businessId }: { businessId: string }) {
             <td className="p-3">{new Date(r.created_at).toLocaleDateString()}</td>
             <td className="p-3 text-right">
               {!["unsubscribe", "complaint"].includes(r.reason) &&
-                <button className="text-[#B91C1C]" aria-label="Remove suppression"
+                <button className="text-[#B91C1C] disabled:opacity-40" aria-label="Remove suppression"
+                  disabled={pendingId === r.id}
                   onClick={() => del.mutate(r.id)}><Trash2 size={16} /></button>}</td>
           </tr>)}</tbody></table></div>}
   </div>;
@@ -564,8 +643,10 @@ function AnalyticsTab({ businessId }: { businessId: string }) {
     jobs: { id: string; type: string; status: string; run_at: string;
       attempts: number; last_error?: string }[] }>(businessId, "queue", "queue");
   if (data.isLoading) return <TableSkeleton label="Loading" />;
-  if (data.error || !data.data) return <div className="card p-8 text-center text-sm text-[#B91C1C]">
-    {(data.error as Error)?.message || "Analytics unavailable"}</div>;
+  if (data.error || !data.data) return <div className="card p-8 text-center text-sm text-[#B91C1C]" role="alert">
+    {(data.error as Error)?.message || "Analytics unavailable"}
+    <button className="btn-primary text-sm ml-3"
+      onClick={() => data.refetch()}>Retry</button></div>;
   const t = data.data.totals;
   const kpis = [["Sent", t.sent], ["Delivered", t.delivered],
     ["Opened", `${t.opened} (${t.open_rate}%)`], ["Clicked", `${t.clicked} (${t.click_rate}%)`],
@@ -598,7 +679,11 @@ function AnalyticsTab({ businessId }: { businessId: string }) {
           </div>)}</div>
       <div className="card p-4"><h3 className="font-semibold mb-2">Queue</h3>
         <div className="text-sm mb-2">{Object.entries(data.data.queue)
-          .map(([k, v]) => `${k} ${v}`).join(" · ")}</div>
+          .map(([k, v]) => `${k} ${v}`).join(" · ") || "Queue is empty"}</div>
+        {queue.isError && <p className="text-sm text-[#B91C1C]" role="alert">
+          Could not load queue jobs. {(queue.error as Error)?.message || ""}
+          <button className="btn-ghost text-xs ml-2"
+            onClick={() => queue.refetch()}>Retry</button></p>}
         {(queue.data?.jobs || []).slice(0, 8).map(j =>
           <div key={j.id} className="py-1.5 border-b border-[#F0F2F1] text-[13px] flex gap-2">
             <Badge s={j.status} /><span className="flex-1">{j.type}</span>

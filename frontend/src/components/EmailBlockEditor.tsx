@@ -1,31 +1,57 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-  AlignCenter, AlignLeft, AlignRight, Bold, ChevronDown, ChevronUp, Code,
-  Copy, GripVertical, Italic, Link2, List, ListOrdered, Lock, Monitor,
-  Moon, Plus, Redo2, Save, Smartphone, Strikethrough, Trash2, Underline,
-  Undo2, Upload, X,
+  AlignCenter, AlignLeft, AlignRight, ArrowLeft, Blocks, Bold, Bookmark,
+  Braces, ChevronDown, ChevronUp, ClipboardCheck, Code, Columns3, Copy,
+  Eye, GripVertical, Heading1, History, Image as ImageIcon, Italic, LayoutTemplate,
+  Link2, List, ListOrdered, Lock, Minus, Monitor, Moon, MoreHorizontal,
+  MousePointerClick, MoveVertical, Palette, Plus, Redo2, Rows3, Save,
+  Send, Share2, ShoppingBag, Smartphone, Strikethrough, Trash2, Type,
+  Underline, Undo2, Upload, X,
 } from "lucide-react";
 import { api } from "../lib/api";
+import { SmartLinkPicker } from "./SmartLinks";
 import { errText, useAvailableIdentities } from "../lib/email";
 import {
-  EMAIL_FONTS, LIFECYCLES, buildUtmUrl, cloneDesign, darkPreviewHtml,
+  EMAIL_FONTS, LIFECYCLES, buildUtmUrl, darkPreviewHtml,
   defaultStyle, ensureFooter, makeBlock, makeSection, moveItem, parseDesign,
-  reId, subjectWarnings, variableToken,
+  reId, sanitizeCanvasHtml, subjectWarnings, variableToken,
   type BlockStyle, type BlockType, type DesignItem, type EmailBlock,
   type EmailDesign, type EmailSection,
 } from "../lib/emailDesign";
 
-/* Shared email block editor (campaigns / sequences / templates / automation
-   custom email; lite mode for inbox footer + signature). The design JSON is
-   the source of truth; the backend compiles it to table HTML + plain text
-   (debounced) and re-compiles on save, so preview == sent mail. Rich text
-   is a contentEditable surface — output is allowlist-sanitized server-side
-   on compile/save, and preview HTML only renders in a sandboxed iframe. */
+/* Shared email block editor — one workspace everywhere it appears:
+   - layout="fill" + header: full-screen template editor (sticky header
+     with back / name / visibility / autosave / Save / Save & close /
+     Send test, left block palette, center canvas, right inspector).
+   - layout="fill" without header: campaign wizard + sequence step content.
+   - layout="embedded" (default): automation panel, footer, signature.
+   Secondary tools (raw HTML, starters, brand kit, saved blocks, import,
+   media, history) live in the overflow menu; checks open as a drawer;
+   preview (desktop/mobile/dark) swaps the canvas without leaving.
+   The design JSON is the source of truth; the backend compiles it to table
+   HTML + plain text (debounced) and re-compiles on save, so preview ==
+   sent mail. Rich text is a contentEditable surface — output is
+   allowlist-sanitized server-side on compile/save and client-side
+   (sanitizeCanvasHtml) before canvas rendering; preview HTML only ever
+   renders in a sandboxed iframe. */
 
 export type EditorValue = {
   design: EmailDesign; designJson: string;
   bodyHtml: string; bodyText: string; preheader: string;
+};
+export type EditorHeader = {
+  onBack?: () => void;
+  backLabel?: string;
+  /** Name/title slot (input or text), rendered in the sticky header. */
+  title?: React.ReactNode;
+  /** Compact meta slot (e.g. visibility) — hidden on small screens. */
+  meta?: React.ReactNode;
+  onSave?: () => void;
+  onSaveAndClose?: () => void;
+  saving?: boolean;
+  saveDisabled?: boolean;
+  saveLabel?: string;
 };
 type CompileResult = {
   design: EmailDesign; design_json: string; html: string; text: string;
@@ -47,24 +73,30 @@ type Starter = { key: string; name: string; subject: string; design: EmailDesign
 const VARIABLES = ["first_name", "last_name", "full_name", "email", "company",
   "business_name", "sender_name", "sender_email", "city", "country",
   "job_title", "lifecycle_stage"];
-const PALETTE: { type: BlockType | "section1" | "section2" | "section3"; label: string }[] = [
-  { type: "section1", label: "Section · 1 col" },
-  { type: "section2", label: "Section · 2 col" },
-  { type: "section3", label: "Section · 3 col" },
-  { type: "heading", label: "Heading" }, { type: "text", label: "Text" },
-  { type: "image", label: "Image" }, { type: "button", label: "Button" },
-  { type: "divider", label: "Divider" }, { type: "spacer", label: "Spacer" },
-  { type: "social", label: "Social links" }, { type: "product", label: "Product / deal card" },
-  { type: "html", label: "HTML block" },
+type PaletteType = BlockType | "section1" | "section2" | "section3";
+const PALETTE: { type: PaletteType; label: string; icon: typeof Type }[] = [
+  { type: "section1", label: "Section · 1 column", icon: Rows3 },
+  { type: "section2", label: "Section · 2 columns", icon: Columns3 },
+  { type: "section3", label: "Section · 3 columns", icon: Columns3 },
+  { type: "heading", label: "Heading", icon: Heading1 },
+  { type: "text", label: "Text", icon: Type },
+  { type: "image", label: "Image", icon: ImageIcon },
+  { type: "button", label: "Button", icon: MousePointerClick },
+  { type: "divider", label: "Divider", icon: Minus },
+  { type: "spacer", label: "Spacer", icon: MoveVertical },
+  { type: "social", label: "Social links", icon: Share2 },
+  { type: "product", label: "Product / deal card", icon: ShoppingBag },
+  { type: "html", label: "HTML block", icon: Code },
 ];
 
 const label = "block text-xs font-semibold text-[#555] mb-1";
-const smallBtn = "px-2 py-1 rounded-lg border border-[#E5E7EB] bg-white text-xs font-semibold hover:bg-[#F7FAF8] disabled:opacity-50";
+const smallBtn = "px-2.5 py-1.5 rounded-lg border border-[#E5E7EB] bg-white text-xs font-semibold hover:bg-[#F7FAF8] disabled:opacity-50 inline-flex items-center gap-1.5";
 const iconBtn = "p-1.5 rounded-lg hover:bg-[#F0F2F1] disabled:opacity-40";
+const menuItem = "w-full flex items-center gap-2.5 px-3 py-2 text-sm text-left rounded-lg hover:bg-[#F7FAF8] disabled:opacity-50";
 
 function Modal({ title, onClose, children }: { title: string; onClose: () => void;
   children: React.ReactNode }) {
-  return <div className="fixed inset-0 z-40 bg-black/45 grid place-items-center p-4"
+  return <div className="fixed inset-0 z-[60] bg-black/45 grid place-items-center p-4"
     role="dialog" aria-modal="true" aria-label={title}>
     <div className="bg-white rounded-[20px] w-full max-w-2xl max-h-[90dvh] overflow-y-auto p-5">
       <div className="flex items-center justify-between mb-3">
@@ -75,9 +107,34 @@ function Modal({ title, onClose, children }: { title: string; onClose: () => voi
     </div></div>;
 }
 
+/** Send-test via the default assigned identity (header + preview share it). */
+function useTestSend(businessId: string, purpose: "campaign" | "reply" | "general",
+  subject: string, compiled: CompileResult | null) {
+  const available = useAvailableIdentities(businessId,
+    purpose === "reply" ? "inbox" : "campaign");
+  const [testTo, setTestTo] = useState("");
+  const [msg, setMsg] = useState("");
+  const send = useMutation({
+    mutationFn: () => {
+      const senders = (available.data?.items ?? []).filter(i => i.sending_account_id);
+      const sender = senders.find(i => i.is_default) ?? senders[0];
+      if (!sender?.sending_account_id)
+        throw new Error("No sending identity assigned for this business — an Owner/Admin can assign one in Settings → Email.");
+      return api.post(`/api/v1/businesses/${businessId}/email/test-send`, {
+        sending_account_id: sender.sending_account_id, to_email: testTo,
+        subject: subject || "(test)", body_html: compiled?.html ?? "",
+        body_text: compiled?.text ?? "" });
+    },
+    onSuccess: () => setMsg(`Test sent to ${testTo}`),
+    onError: e => setMsg(errText(e, "Test send failed")),
+  });
+  return { testTo, setTestTo, msg, send };
+}
+
 export function EmailBlockEditor({ businessId, initialDesignJson, initialHtml,
   lite = false, subject, onSubjectChange, onChange, entityType, entityId,
-  draftKey, onAutosave, purpose = "campaign" }: {
+  draftKey, onAutosave, purpose = "campaign", layout = "embedded", header,
+  inspectorExtra, inspectorExtraLabel = "Details", previewExtra }: {
   businessId: string;
   initialDesignJson?: string | null;
   initialHtml?: string;
@@ -89,8 +146,17 @@ export function EmailBlockEditor({ businessId, initialDesignJson, initialHtml,
   draftKey?: string;
   onAutosave?: (value: EditorValue) => Promise<void> | void;
   purpose?: "campaign" | "reply" | "general";
+  /** "fill" = full-height workspace columns scroll independently. */
+  layout?: "embedded" | "fill";
+  header?: EditorHeader;
+  /** Extra inspector tab (template fields, A/B subject, step settings…). */
+  inspectorExtra?: React.ReactNode;
+  inspectorExtraLabel?: string;
+  /** Rendered under the design preview (e.g. recipient preview panel). */
+  previewExtra?: React.ReactNode;
 }) {
   const qc = useQueryClient();
+  const fill = layout === "fill";
   const [design, setDesignState] = useState<EmailDesign>(() => {
     if (draftKey) {
       try {
@@ -101,17 +167,22 @@ export function EmailBlockEditor({ businessId, initialDesignJson, initialHtml,
     return ensureFooter(parseDesign(initialDesignJson, initialHtml ?? "", lite));
   });
   const [selected, setSelected] = useState<string | null>(null);
-  const [tab, setTab] = useState<"edit" | "preview" | "checks" | "raw">("edit");
+  const [view, setView] = useState<"edit" | "preview">("edit");
+  const [checksOpen, setChecksOpen] = useState(false);
+  const [inspectorTab, setInspectorTab] =
+    useState<"block" | "email" | "details">(lite ? "block" : "email");
   const [previewMode, setPreviewMode] = useState<"desktop" | "mobile" | "dark">("desktop");
   const [compiled, setCompiled] = useState<CompileResult | null>(null);
   const [compileError, setCompileError] = useState("");
   const [autosaveState, setAutosaveState] = useState("");
   const [modal, setModal] = useState<null | "media" | "brand" | "saved" | "starters" | "versions" | "import">(null);
+  const [menu, setMenu] = useState<null | "tools" | "variables" | "add" | "test">(null);
   const [dragIndex, setDragIndex] = useState<number | null>(null);
   const history = useRef<{ past: string[]; future: string[] }>({ past: [], future: [] });
   const [, forceHistory] = useState(0);
   const lastValue = useRef<EditorValue | null>(null);
   const richRef = useRef<HTMLDivElement | null>(null);
+  const test = useTestSend(businessId, purpose, subject ?? "", compiled);
 
   const brand = useQuery({
     queryKey: ["email-brand-kit", businessId],
@@ -144,13 +215,18 @@ export function EmailBlockEditor({ businessId, initialDesignJson, initialHtml,
     forceHistory(n => n + 1);
   };
 
-  /* Debounced server compile -> parent value + preview/checks. */
+  /* Debounced server compile -> parent value + preview/checks. A sequence
+     number drops stale responses so a slow compile can't overwrite a
+     newer design in the parent. */
+  const compileSeq = useRef(0);
   useEffect(() => {
+    const seq = ++compileSeq.current;
     const timer = setTimeout(async () => {
       try {
         const result = await api.post<CompileResult>(
           `/api/v1/businesses/${businessId}/email/design/compile`,
           { design, subject: subject ?? "", lite });
+        if (seq !== compileSeq.current) return;
         setCompiled(result); setCompileError("");
         const value: EditorValue = { design: result.design,
           designJson: result.design_json, bodyHtml: result.html,
@@ -162,27 +238,50 @@ export function EmailBlockEditor({ businessId, initialDesignJson, initialHtml,
           catch { /* ignore */ }
         }
       } catch (e) {
-        setCompileError(errText(e, "Could not compile this design"));
+        if (seq === compileSeq.current)
+          setCompileError(errText(e, "Could not compile this design"));
       }
     }, 450);
     return () => clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [design, businessId, lite]);
 
-  /* Autosave draft (existing entities only; parent decides persistence). */
+  /* Autosave draft (existing entities only; parent decides persistence).
+     Single-flight: a newer value queues behind the in-flight save instead
+     of racing it. */
+  const autosaveBusy = useRef(false);
+  const autosaveQueued = useRef<EditorValue | null>(null);
   useEffect(() => {
     if (!onAutosave || !compiled) return;
     const timer = setTimeout(async () => {
-      if (!lastValue.current) return;
+      const value = lastValue.current;
+      if (!value) return;
+      if (autosaveBusy.current) { autosaveQueued.current = value; return; }
+      autosaveBusy.current = true;
       setAutosaveState("Autosaving…");
       try {
-        await onAutosave(lastValue.current);
-        setAutosaveState(`Autosaved ${new Date().toLocaleTimeString()}`);
+        let current: EditorValue | null = value;
+        while (current) {
+          await onAutosave(current);
+          current = autosaveQueued.current;
+          autosaveQueued.current = null;
+        }
+        setAutosaveState(`Autosaved ${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`);
       } catch { setAutosaveState("Autosave failed — use Save"); }
+      autosaveBusy.current = false;
     }, 3500);
     return () => clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [compiled]);
+
+  useEffect(() => {
+    if (!menu && !checksOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") { setMenu(null); setChecksOpen(false); }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [menu, checksOpen]);
 
   const updateItem = (id: string, next: DesignItem) =>
     setDesign({ ...design, blocks: design.blocks.map(b => b.id === id ? next : b) });
@@ -211,17 +310,27 @@ export function EmailBlockEditor({ businessId, initialDesignJson, initialHtml,
     design.blocks.find(b => b.id === id) ?? null;
   const selectedBlock = findBlock(selected);
   const selectedItem = findItem(selected);
+  const select = (id: string | null) => {
+    setSelected(id);
+    if (id) setInspectorTab("block");
+  };
 
-  const addFromPalette = (type: typeof PALETTE[number]["type"]) => {
-    const item: DesignItem = type.startsWith("section")
-      ? makeSection(Number(type.slice(-1)))
-      : makeBlock(type as BlockType, brand.data);
+  const insertAt = (item: DesignItem) => {
     const footerIndex = design.blocks.findIndex(b => b.type === "footer");
     const blocks = [...design.blocks];
     blocks.splice(footerIndex >= 0 ? footerIndex : blocks.length, 0, item);
     setDesign({ ...design, blocks });
-    setSelected(item.type === "section" ? item.cols[0][0]?.id ?? item.id : item.id);
+    select(item.type === "section" ? item.cols[0][0]?.id ?? item.id : item.id);
   };
+  const addFromPalette = (type: PaletteType) => {
+    insertAt(type.startsWith("section")
+      ? makeSection(Number(type.slice(-1)))
+      : makeBlock(type as BlockType, brand.data));
+    setMenu(null);
+    setView("edit");
+  };
+  const palette = PALETTE.filter(p => !lite || !p.type.startsWith("section")
+    || p.type === "section1");
 
   const insertVariable = (token: string) => {
     const el = richRef.current;
@@ -231,145 +340,311 @@ export function EmailBlockEditor({ businessId, initialDesignJson, initialHtml,
     } else if (onSubjectChange && subject !== undefined) {
       onSubjectChange(subject + token);
     }
+    setMenu(null);
   };
 
   const warnings = compiled?.warnings ?? [];
   const subjectWarn = subject !== undefined ? subjectWarnings(subject) : [];
+  const saving = Boolean(header?.saving);
+  const saveDisabled = Boolean(header?.saveDisabled) || saving;
 
-  return <div className="@container border border-[#E5E7EB] rounded-2xl bg-white overflow-hidden"
+  const toolsMenu = <div className="absolute right-0 top-full mt-1.5 z-30 w-60 bg-white border border-[#E5E7EB] rounded-2xl shadow-lg p-1.5"
+    role="menu" aria-label="More tools">
+    <button type="button" role="menuitem" className={menuItem} aria-pressed={design.mode === "raw"}
+      onClick={() => { setDesign({ ...design,
+        mode: design.mode === "raw" ? "blocks" : "raw" }); setView("edit"); setMenu(null); }}>
+      <Code size={16} className="text-[#555]" />
+      {design.mode === "raw" ? "Back to blocks" : "Raw HTML mode"}</button>
+    {!lite && <>
+      <button type="button" role="menuitem" className={menuItem}
+        onClick={() => { setModal("starters"); setMenu(null); }}>
+        <LayoutTemplate size={16} className="text-[#555]" /> Starter templates</button>
+      <button type="button" role="menuitem" className={menuItem}
+        onClick={() => { setModal("brand"); setMenu(null); }}>
+        <Palette size={16} className="text-[#555]" /> Brand kit</button>
+      <button type="button" role="menuitem" className={menuItem}
+        onClick={() => { setModal("saved"); setMenu(null); }}>
+        <Bookmark size={16} className="text-[#555]" /> Saved blocks</button>
+      <button type="button" role="menuitem" className={menuItem}
+        onClick={() => { setModal("import"); setMenu(null); }}>
+        <Braces size={16} className="text-[#555]" /> Import HTML</button>
+    </>}
+    <button type="button" role="menuitem" className={menuItem}
+      onClick={() => { setModal("media"); setMenu(null); }}>
+      <ImageIcon size={16} className="text-[#555]" /> Media library</button>
+    {entityType && entityId &&
+      <button type="button" role="menuitem" className={menuItem}
+        onClick={() => { setModal("versions"); setMenu(null); }}>
+        <History size={16} className="text-[#555]" /> Version history</button>}
+  </div>;
+
+  return <div className={`@container relative bg-white ${fill
+      ? "flex flex-col h-full flex-1 min-h-0"
+      : "border border-[#E5E7EB] rounded-2xl overflow-hidden"}`}
     aria-label={lite ? "Email editor (lite)" : "Email block editor"}>
-    {/* Toolbar */}
-    <div className="flex flex-wrap items-center gap-1.5 px-3 py-2 bg-[#F7F7F7] border-b border-[#E5E7EB]">
-      <div className="flex gap-1" role="tablist" aria-label="Editor view">
-        {(["edit", "preview", "checks"] as const).map(t =>
-          <button key={t} type="button" role="tab" aria-selected={tab === t}
-            onClick={() => setTab(t)}
-            className={`px-2.5 py-1 rounded-full text-xs font-semibold capitalize ${tab === t ? "bg-[#2E2E2E] text-white" : "bg-white border border-[#E5E7EB]"}`}>
-            {t}{t === "checks" && warnings.length ? ` (${warnings.length})` : ""}</button>)}
-        <button type="button" aria-pressed={design.mode === "raw"}
-          onClick={() => setDesign({ ...design,
-            mode: design.mode === "raw" ? "blocks" : "raw" })}
-          className={`px-2.5 py-1 rounded-full text-xs font-semibold inline-flex items-center gap-1 ${design.mode === "raw" ? "bg-[#2E2E2E] text-white" : "bg-white border border-[#E5E7EB]"}`}>
-          <Code size={12} />Raw HTML</button>
+    {menu && <button type="button" aria-label="Close menu" tabIndex={-1}
+      className="fixed inset-0 z-20 cursor-default" onClick={() => setMenu(null)} />}
+
+    {/* Sticky workspace header (template editor) */}
+    {header && <div className="relative z-30 flex items-center gap-2 px-3 sm:px-4 h-14 shrink-0 bg-white border-b border-[#E5E7EB]">
+      {header.onBack && <button type="button" onClick={header.onBack}
+        className="btn-ghost text-sm !px-2.5 shrink-0"
+        aria-label={header.backLabel || "Back"}>
+        <ArrowLeft size={16} /><span className="hidden md:inline">
+          {header.backLabel || "Back"}</span></button>}
+      <div className="flex-1 min-w-0">{header.title}</div>
+      {header.meta && <div className="hidden lg:block shrink-0">{header.meta}</div>}
+      {autosaveState && <span className="hidden xl:block text-xs text-[#777] shrink-0"
+        role="status">{autosaveState}</span>}
+      <div className="relative shrink-0">
+        <button type="button" className="btn-ghost text-sm" aria-expanded={menu === "test"}
+          onClick={() => setMenu(menu === "test" ? null : "test")}>
+          <Send size={15} /><span className="hidden sm:inline">Send test</span></button>
+        {menu === "test" && <div className="absolute right-0 top-full mt-1.5 z-30 w-72 bg-white border border-[#E5E7EB] rounded-2xl shadow-lg p-3 space-y-2">
+          <span className={label}>Send a test of this design</span>
+          <input type="email" className="input !h-9" placeholder="you@company.com"
+            value={test.testTo} onChange={e => test.setTestTo(e.target.value)}
+            aria-label="Test recipient email" />
+          <button type="button" className="btn-primary text-sm w-full justify-center"
+            disabled={!test.testTo || test.send.isPending || !compiled}
+            onClick={() => test.send.mutate()}>
+            {test.send.isPending ? "Sending…" : "Send test"}</button>
+          {test.msg && <p className="text-xs text-[#555]" role="status">{test.msg}</p>}
+        </div>}
       </div>
+      {header.onSave && <button type="button" className="btn-ghost text-sm shrink-0"
+        disabled={saveDisabled} onClick={header.onSave}>
+        {saving ? "Saving…" : header.saveLabel || "Save"}</button>}
+      {header.onSaveAndClose && <button type="button"
+        className="btn-primary text-sm shrink-0" disabled={saveDisabled}
+        onClick={header.onSaveAndClose}>
+        {saving ? "Saving…" : "Save & close"}</button>}
+    </div>}
+
+    {/* Slim toolbar: view toggle, checks, undo/redo, overflow tools */}
+    <div className="relative z-20 flex items-center gap-1.5 px-3 py-2 bg-[#F7F7F7] border-b border-[#E5E7EB] shrink-0">
+      <div className="flex rounded-full bg-white border border-[#E5E7EB] p-0.5"
+        role="tablist" aria-label="Editor view">
+        <button type="button" role="tab" aria-selected={view === "edit"}
+          onClick={() => setView("edit")}
+          className={`px-3 py-1 rounded-full text-xs font-semibold inline-flex items-center gap-1 ${view === "edit" ? "bg-[#2E2E2E] text-white" : "text-[#555]"}`}>
+          <Blocks size={13} />Edit</button>
+        <button type="button" role="tab" aria-selected={view === "preview"}
+          onClick={() => setView("preview")}
+          className={`px-3 py-1 rounded-full text-xs font-semibold inline-flex items-center gap-1 ${view === "preview" ? "bg-[#2E2E2E] text-white" : "text-[#555]"}`}>
+          <Eye size={13} />Preview</button>
+      </div>
+      <button type="button" className={smallBtn} aria-expanded={checksOpen}
+        onClick={() => setChecksOpen(!checksOpen)}>
+        <ClipboardCheck size={14} />Checks
+        {warnings.length > 0 && <span className="px-1.5 rounded-full bg-[#FEF3C7] text-[#92400E] text-[11px]">
+          {warnings.length}</span>}</button>
+      {design.mode === "raw" &&
+        <span className="px-2.5 py-1 rounded-full bg-[#2E2E2E] text-white text-xs font-semibold">
+          Raw HTML</span>}
       <span className="flex-1" />
+      {!header && autosaveState &&
+        <span className="hidden md:block text-xs text-[#777]" role="status">{autosaveState}</span>}
       <button type="button" className={iconBtn} aria-label="Undo" onClick={undo}
         disabled={!history.current.past.length}><Undo2 size={15} /></button>
       <button type="button" className={iconBtn} aria-label="Redo" onClick={redo}
         disabled={!history.current.future.length}><Redo2 size={15} /></button>
-      {!lite && <>
-        <button type="button" className={smallBtn} onClick={() => setModal("starters")}>Starters</button>
-        <button type="button" className={smallBtn} onClick={() => setModal("brand")}>Brand kit</button>
-        <button type="button" className={smallBtn} onClick={() => setModal("saved")}>Saved blocks</button>
-        <button type="button" className={smallBtn} onClick={() => setModal("import")}>Import HTML</button>
-      </>}
-      <button type="button" className={smallBtn} onClick={() => setModal("media")}>Media</button>
-      {entityType && entityId &&
-        <button type="button" className={smallBtn} onClick={() => setModal("versions")}>History</button>}
-      {autosaveState && <span className="text-xs text-[#777]" role="status">{autosaveState}</span>}
+      <div className="relative">
+        <button type="button" className={smallBtn} aria-haspopup="menu"
+          aria-expanded={menu === "tools"} aria-label="More tools"
+          onClick={() => setMenu(menu === "tools" ? null : "tools")}>
+          <MoreHorizontal size={15} /><span className="hidden sm:inline">More</span></button>
+        {menu === "tools" && toolsMenu}
+      </div>
     </div>
 
-    {subject !== undefined && onSubjectChange && <div className="px-3 pt-3">
-      <span className={label}>Subject</span>
-      <input className="input" value={subject} maxLength={500}
-        onChange={e => onSubjectChange(e.target.value)}
-        placeholder="Assalamu alaikum {{first_name|there}}" aria-label="Subject" />
-      <div className="flex flex-wrap gap-x-3 mt-1">
-        <span className="text-xs text-[#777]">{subject.length}/60 characters</span>
-        {subjectWarn.map(w => <span key={w} className="text-xs text-[#92400E]">{w}</span>)}
-      </div>
-    </div>}
+    {/* Subject + variable insert */}
+    {subject !== undefined && onSubjectChange && view === "edit" &&
+      <div className="relative z-10 px-3 sm:px-4 py-2.5 border-b border-[#E5E7EB] bg-white shrink-0">
+        <div className="flex items-end gap-2">
+          <div className="flex-1 min-w-0">
+            <span className={label}>Subject</span>
+            <input className="input" value={subject} maxLength={500}
+              onChange={e => onSubjectChange(e.target.value)}
+              placeholder={"Assalamu alaikum {{first_name|there}}"}
+              aria-label="Subject" />
+          </div>
+          <div className="relative shrink-0">
+            <button type="button" className="btn-ghost text-sm !h-10"
+              aria-expanded={menu === "variables"}
+              onClick={() => setMenu(menu === "variables" ? null : "variables")}>
+              <Braces size={15} /><span className="hidden sm:inline">Variable</span>
+              <ChevronDown size={14} /></button>
+            {menu === "variables" &&
+              <VariableMenu onInsert={insertVariable} />}
+          </div>
+        </div>
+        <div className="flex flex-wrap gap-x-3 mt-1">
+          <span className="text-xs text-[#777]">{subject.length}/60 characters</span>
+          {subjectWarn.map(w => <span key={w} className="text-xs text-[#92400E]">{w}</span>)}
+        </div>
+      </div>}
 
-    <VariablePicker onInsert={insertVariable} />
-
-    {compileError && <p className="mx-3 mt-2 text-sm text-[#B91C1C]" role="alert">
+    {compileError && <p className="mx-3 mt-2 text-sm text-[#B91C1C] shrink-0" role="alert">
       {compileError}</p>}
 
-    {tab === "preview" && <PreviewPane compiled={compiled} mode={previewMode}
-      setMode={setPreviewMode} businessId={businessId} subject={subject ?? ""}
-      purpose={purpose} lite={lite} />}
-    {tab === "checks" && <ChecksPane compiled={compiled} />}
-
-    {tab === "edit" && (design.mode === "raw"
-      ? <div className="p-3">
-          <span className={label}>Raw HTML (sanitized on compile/save; variables still work)</span>
-          <textarea className="input !h-64 py-2 font-mono text-[13px]"
-            value={design.raw_html} aria-label="Raw HTML"
-            onChange={e => setDesign({ ...design, raw_html: e.target.value }, false)}
-            onBlur={() => setDesign({ ...design })} />
-          <p className="text-xs text-[#777] mt-1">Switch Raw HTML off to return to blocks —
-            raw content is kept separately and does not overwrite your blocks.</p>
+    {/* Body */}
+    {view === "preview"
+      ? <div className={fill ? "flex-1 min-h-0 overflow-y-auto" : ""}>
+          <PreviewPane compiled={compiled} mode={previewMode}
+            setMode={setPreviewMode} test={test} lite={lite}
+            showTest={!header} />
+          {previewExtra && <div className="px-3 pb-4 max-w-3xl mx-auto w-full">
+            {previewExtra}</div>}
         </div>
-      : <div className="grid @min-[760px]:grid-cols-[minmax(0,1fr)_300px]">
-          <div className="p-3 space-y-2 min-w-0"
-            style={{ background: design.settings.background }}>
-            <div className="mx-auto space-y-2" style={{
-              maxWidth: design.settings.content_width,
-              background: design.settings.content_background,
-              borderRadius: 16, padding: 8 }}>
-              {design.blocks.map((item, index) =>
-                <CanvasItem key={item.id} item={item} design={design}
-                  selected={selected} onSelect={setSelected}
-                  onUpdateItem={next => updateItem(item.id, next)}
-                  onUpdateBlock={updateBlock}
-                  richRef={richRef}
-                  dragProps={{
-                    draggable: item.type !== "footer",
-                    onDragStart: () => setDragIndex(index),
-                    onDragOver: (e: React.DragEvent) => e.preventDefault(),
-                    onDrop: () => {
-                      if (dragIndex !== null && item.type !== "footer")
-                        setDesign({ ...design,
-                          blocks: moveItem(design.blocks, dragIndex, index) });
-                      setDragIndex(null);
-                    },
-                  }}
-                  controls={<ItemControls item={item} index={index}
-                    total={design.blocks.length}
-                    onMove={dir => setDesign({ ...design,
-                      blocks: moveItem(design.blocks, index, index + dir) })}
-                    onDuplicate={() => {
-                      const copy = reId(item);
-                      const blocks = [...design.blocks];
-                      blocks.splice(index + 1, 0, copy);
-                      setDesign({ ...design, blocks });
-                    }}
-                    onDelete={() => setDesign({ ...design,
-                      blocks: design.blocks.filter(b => b.id !== item.id) })}
-                    onSave={async () => {
-                      const name = prompt("Name this saved block");
-                      if (!name) return;
-                      await api.post(`/api/v1/businesses/${businessId}/email/saved-blocks`,
-                        { name, block: item });
-                      qc.invalidateQueries({ queryKey: ["email-saved-blocks", businessId] });
-                    }} />} />)}
-            </div>
-            <div className="flex flex-wrap gap-1.5 justify-center pt-1"
-              aria-label="Add block">
-              {PALETTE.filter(p => !lite || !p.type.startsWith("section")
-                  || p.type === "section1").map(p =>
-                <button key={p.type} type="button" className={smallBtn}
-                  onClick={() => addFromPalette(p.type)}>
-                  <Plus size={12} className="inline" /> {p.label}</button>)}
-            </div>
+      : design.mode === "raw"
+        ? <div className={`p-3 sm:p-4 ${fill ? "flex-1 min-h-0 flex flex-col" : ""}`}>
+            <span className={label}>Raw HTML (sanitized on compile/save; variables still work)</span>
+            <textarea className={`input py-2 font-mono text-[13px] ${fill ? "flex-1 !h-auto min-h-[240px]" : "!h-64"}`}
+              value={design.raw_html} aria-label="Raw HTML"
+              onChange={e => setDesign({ ...design, raw_html: e.target.value }, false)}
+              onBlur={() => setDesign({ ...design })} />
+            <p className="text-xs text-[#777] mt-1">Switch Raw HTML off (More menu) to
+              return to blocks — raw content is kept separately and does not
+              overwrite your blocks.</p>
           </div>
-          <aside className="border-t @min-[760px]:border-t-0 @min-[760px]:border-l border-[#E5E7EB] p-3 space-y-4 @min-[760px]:max-h-[720px] @min-[760px]:overflow-y-auto min-w-0"
-            aria-label="Block settings">
-            <SettingsPanel design={design} setDesign={setDesign} lite={lite} />
-            {selectedItem && selectedItem.type === "section" &&
-              <SectionSettings section={selectedItem} brand={brand.data}
-                onChange={next => updateItem(selectedItem.id, next)}
-                onSelectBlock={setSelected} />}
-            {selectedBlock &&
-              <BlockSettings key={selectedBlock.id} block={selectedBlock}
-                businessId={businessId} brand={brand.data}
-                onChange={updateBlock}
-                onOpenMedia={() => setModal("media")} />}
-            {!selectedBlock && !selectedItem &&
-              <p className="text-sm text-[#777]">Select a block to edit its
-                content, style and display condition.</p>}
-          </aside>
-        </div>)}
+        : <div className={`grid @min-[760px]:grid-cols-[minmax(0,1fr)_320px] @min-[1100px]:grid-cols-[204px_minmax(0,1fr)_320px] ${fill ? "flex-1 min-h-0 overflow-y-auto @min-[760px]:overflow-hidden @min-[760px]:grid-rows-[minmax(0,1fr)]" : ""}`}>
+            {/* Left block palette (wide containers) */}
+            <nav className="hidden @min-[1100px]:block border-r border-[#E5E7EB] bg-[#FAFAFA] p-2.5 overflow-y-auto min-h-0"
+              aria-label="Add block">
+              <p className="text-[11px] font-bold uppercase tracking-wide text-[#777] px-1.5 pb-1.5">
+                Add block</p>
+              <div className="space-y-0.5">{palette.map(p =>
+                <button key={p.type} type="button" onClick={() => addFromPalette(p.type)}
+                  className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-[13px] font-medium text-[#333] hover:bg-white hover:shadow-sm border border-transparent hover:border-[#E5E7EB] text-left">
+                  <p.icon size={16} className="text-[#007A38] shrink-0" />{p.label}
+                </button>)}</div>
+              <p className="text-[11px] text-[#999] px-1.5 pt-3 leading-relaxed">
+                Click a block on the canvas to edit it. Drag blocks to reorder.</p>
+            </nav>
+
+            {/* Center canvas */}
+            <div className={`min-w-0 min-h-0 px-3 py-4 sm:px-5 ${fill ? "@min-[760px]:overflow-y-auto" : ""}`}
+              style={{ background: design.settings.background }}
+              onClick={() => select(null)}>
+              <div className="mx-auto space-y-1 shadow-sm border border-[#E5E7EB]"
+                style={{ maxWidth: design.settings.content_width,
+                  background: design.settings.content_background,
+                  borderRadius: 16, padding: 10 }}
+                onClick={e => e.stopPropagation()}>
+                {design.blocks.map((item, index) =>
+                  <CanvasItem key={item.id} item={item} design={design}
+                    businessId={businessId}
+                    selected={selected} onSelect={select}
+                    onUpdateItem={next => updateItem(item.id, next)}
+                    onUpdateBlock={updateBlock}
+                    richRef={richRef}
+                    dragProps={{
+                      draggable: item.type !== "footer",
+                      onDragStart: () => setDragIndex(index),
+                      onDragOver: (e: React.DragEvent) => e.preventDefault(),
+                      onDrop: () => {
+                        if (dragIndex !== null && item.type !== "footer")
+                          setDesign({ ...design,
+                            blocks: moveItem(design.blocks, dragIndex, index) });
+                        setDragIndex(null);
+                      },
+                    }}
+                    controls={<ItemControls item={item} index={index}
+                      total={design.blocks.length}
+                      onMove={dir => setDesign({ ...design,
+                        blocks: moveItem(design.blocks, index, index + dir) })}
+                      onDuplicate={() => {
+                        const copy = reId(item);
+                        const blocks = [...design.blocks];
+                        blocks.splice(index + 1, 0, copy);
+                        setDesign({ ...design, blocks });
+                      }}
+                      onDelete={() => setDesign({ ...design,
+                        blocks: design.blocks.filter(b => b.id !== item.id) })}
+                      onSave={async () => {
+                        const name = prompt("Name this saved block");
+                        if (!name) return;
+                        await api.post(`/api/v1/businesses/${businessId}/email/saved-blocks`,
+                          { name, block: item });
+                        qc.invalidateQueries({ queryKey: ["email-saved-blocks", businessId] });
+                      }} />} />)}
+                {design.blocks.every(b => b.type === "footer") &&
+                  <p className="text-sm text-[#777] text-center py-6">
+                    Empty email — add a block to get started.</p>}
+              </div>
+              <div className="relative mx-auto mt-3" style={{ maxWidth: design.settings.content_width }}>
+                <button type="button" aria-expanded={menu === "add"}
+                  onClick={e => { e.stopPropagation();
+                    setMenu(menu === "add" ? null : "add"); }}
+                  className="w-full py-2.5 rounded-xl border border-dashed border-[#C9C9C9] bg-white/70 text-sm font-semibold text-[#555] hover:border-[#00B14F] hover:text-[#007A38] inline-flex items-center justify-center gap-1.5">
+                  <Plus size={15} /> Add block</button>
+                {menu === "add" && <div className="absolute left-1/2 -translate-x-1/2 bottom-full mb-2 z-30 w-[min(420px,92vw)] bg-white border border-[#E5E7EB] rounded-2xl shadow-lg p-2"
+                  role="menu" aria-label="Add block">
+                  <div className="grid grid-cols-2 gap-0.5">{palette.map(p =>
+                    <button key={p.type} type="button" role="menuitem"
+                      onClick={() => addFromPalette(p.type)} className={menuItem}>
+                      <p.icon size={16} className="text-[#007A38] shrink-0" />{p.label}
+                    </button>)}</div>
+                </div>}
+              </div>
+            </div>
+
+            {/* Right inspector */}
+            <aside className={`border-t @min-[760px]:border-t-0 @min-[760px]:border-l border-[#E5E7EB] bg-white min-w-0 min-h-0 ${fill ? "@min-[760px]:overflow-y-auto" : "@min-[760px]:max-h-[780px] @min-[760px]:overflow-y-auto"}`}
+              aria-label="Inspector">
+              <div className="sticky top-0 z-10 flex gap-1 px-3 pt-2.5 pb-2 bg-white border-b border-[#F0F2F1]"
+                role="tablist" aria-label="Inspector tabs">
+                {([["block", "Block"],
+                   ...(lite ? [] : [["email", "Email settings"] as const]),
+                   ...(inspectorExtra
+                     ? [["details", inspectorExtraLabel] as const] : [])] as const)
+                  .map(([id, text]) =>
+                  <button key={id} type="button" role="tab"
+                    aria-selected={inspectorTab === id}
+                    onClick={() => setInspectorTab(id)}
+                    className={`px-2.5 py-1.5 rounded-full text-xs font-semibold ${inspectorTab === id ? "bg-[#2E2E2E] text-white" : "bg-[#F7F7F7] text-[#555] hover:bg-[#F0F2F1]"}`}>
+                    {text}</button>)}
+              </div>
+              <div className="p-3.5 space-y-4">
+                {!lite && inspectorTab === "email" &&
+                  <SettingsPanel design={design} setDesign={setDesign} lite={lite} />}
+                {inspectorTab === "details" && inspectorExtra}
+                {inspectorTab === "block" && <>
+                  {selectedItem?.type === "section" &&
+                    <SectionSettings section={selectedItem} brand={brand.data}
+                      onChange={next => updateItem(selectedItem.id, next)}
+                      onSelectBlock={select} />}
+                  {selectedBlock &&
+                    <BlockSettings key={selectedBlock.id} block={selectedBlock}
+                      businessId={businessId} brand={brand.data}
+                      onChange={updateBlock}
+                      onOpenMedia={() => setModal("media")} />}
+                  {!selectedBlock && !selectedItem &&
+                    <div className="text-sm text-[#777] space-y-2">
+                      <p>Select a block on the canvas to edit its content,
+                        style and display condition.</p>
+                      <button type="button" className={smallBtn}
+                        onClick={() => setInspectorTab("email")}>
+                        Open email settings</button>
+                    </div>}
+                </>}
+              </div>
+            </aside>
+          </div>}
+
+    {/* Checks drawer */}
+    {checksOpen && <div className="absolute inset-y-0 right-0 z-40 w-[min(360px,92%)] bg-white border-l border-[#E5E7EB] shadow-xl flex flex-col"
+      role="dialog" aria-label="Pre-send checks">
+      <div className="flex items-center gap-2 px-4 h-12 border-b border-[#E5E7EB] shrink-0">
+        <ClipboardCheck size={17} className="text-[#007A38]" />
+        <h3 className="font-semibold text-sm flex-1">Pre-send checks</h3>
+        <button type="button" onClick={() => setChecksOpen(false)}
+          aria-label="Close checks" className="p-1 hover:bg-[#F0F2F1] rounded-full">
+          <X size={17} /></button>
+      </div>
+      <div className="overflow-y-auto"><ChecksPane compiled={compiled} /></div>
+    </div>}
 
     {modal === "media" && <MediaModal businessId={businessId}
       onClose={() => setModal(null)}
@@ -381,11 +656,7 @@ export function EmailBlockEditor({ businessId, initialDesignJson, initialHtml,
           const block = makeBlock("image", brand.data);
           block.props = { src: media.url, alt: media.alt_text, href: "",
             width: 0, media_id: media.id };
-          const footerIndex = design.blocks.findIndex(b => b.type === "footer");
-          const blocks = [...design.blocks];
-          blocks.splice(footerIndex >= 0 ? footerIndex : blocks.length, 0, block);
-          setDesign({ ...design, blocks });
-          setSelected(block.id);
+          insertAt(block);
         }
         setModal(null);
       }} />}
@@ -408,14 +679,7 @@ export function EmailBlockEditor({ businessId, initialDesignJson, initialHtml,
       }} />}
     {modal === "saved" && <SavedBlocksModal businessId={businessId}
       onClose={() => setModal(null)}
-      onInsert={item => {
-        const copy = reId(item);
-        const footerIndex = design.blocks.findIndex(b => b.type === "footer");
-        const blocks = [...design.blocks];
-        blocks.splice(footerIndex >= 0 ? footerIndex : blocks.length, 0, copy);
-        setDesign({ ...design, blocks });
-        setModal(null);
-      }} />}
+      onInsert={item => { insertAt(reId(item)); setModal(null); }} />}
     {modal === "starters" && <StartersModal businessId={businessId}
       onClose={() => setModal(null)}
       onApply={starter => {
@@ -429,11 +693,7 @@ export function EmailBlockEditor({ businessId, initialDesignJson, initialHtml,
         const block = makeBlock("html", brand.data);
         block.props = { html: htmlValue };
         block.style = defaultStyle({ padding: 0 });
-        const footerIndex = design.blocks.findIndex(b => b.type === "footer");
-        const blocks = [...design.blocks];
-        blocks.splice(footerIndex >= 0 ? footerIndex : blocks.length, 0, block);
-        setDesign({ ...design, blocks });
-        setSelected(block.id);
+        insertAt(block);
         setModal(null);
       }} />}
     {modal === "versions" && entityType && entityId &&
@@ -447,22 +707,23 @@ export function EmailBlockEditor({ businessId, initialDesignJson, initialHtml,
   </div>;
 }
 
-function VariablePicker({ onInsert }: { onInsert: (token: string) => void }) {
+function VariableMenu({ onInsert }: { onInsert: (token: string) => void }) {
   const [fallback, setFallback] = useState("");
-  const [open, setOpen] = useState(false);
-  return <div className="px-3 pt-2">
-    <button type="button" className={smallBtn} aria-expanded={open}
-      onClick={() => setOpen(!open)}>Insert variable…</button>
-    {open && <div className="flex flex-wrap items-center gap-1.5 mt-2">
+  return <div className="absolute right-0 top-full mt-1.5 z-30 w-[min(340px,90vw)] bg-white border border-[#E5E7EB] rounded-2xl shadow-lg p-3"
+    role="dialog" aria-label="Insert variable">
+    <p className="text-xs font-bold uppercase tracking-wide text-[#777] mb-2">
+      Insert variable</p>
+    <div className="flex flex-wrap gap-1.5">
       {VARIABLES.map(v => <button key={v} type="button"
-        className="px-2 py-1 rounded-full bg-[#E3FAF5] text-[#007A38] text-xs font-semibold"
+        className="px-2 py-1 rounded-full bg-[#E3FAF5] text-[#007A38] text-xs font-semibold hover:bg-[#CFF5E6]"
         onClick={() => onInsert(variableToken(v, fallback))}>{`{{${v}}}`}</button>)}
-      <input className="input !w-40 !h-8" placeholder="Fallback (e.g. there)"
-        value={fallback} onChange={e => setFallback(e.target.value)}
-        aria-label="Variable fallback" />
-      <span className="text-xs text-[#777]">Click into text first, or it goes to the subject.
-        Fallback is used when the contact has no value.</span>
-    </div>}
+    </div>
+    <input className="input !h-9 mt-2.5" placeholder="Fallback (e.g. there)"
+      value={fallback} onChange={e => setFallback(e.target.value)}
+      aria-label="Variable fallback" />
+    <p className="text-xs text-[#777] mt-2">Click into a text block first, or the
+      variable goes to the subject. The fallback is used when the contact has
+      no value.</p>
   </div>;
 }
 
@@ -494,9 +755,10 @@ function ItemControls({ item, index, total, onMove, onDuplicate, onDelete, onSav
   </div>;
 }
 
-function CanvasItem({ item, design, selected, onSelect, onUpdateItem,
-  onUpdateBlock, controls, dragProps, richRef }: {
-  item: DesignItem; design: EmailDesign; selected: string | null;
+function CanvasItem({ item, design, businessId, selected, onSelect,
+  onUpdateItem, onUpdateBlock, controls, dragProps, richRef }: {
+  item: DesignItem; design: EmailDesign; businessId: string;
+  selected: string | null;
   onSelect: (id: string) => void; onUpdateItem: (item: DesignItem) => void;
   onUpdateBlock: (block: EmailBlock) => void; controls: React.ReactNode;
   dragProps: Record<string, unknown>;
@@ -505,9 +767,9 @@ function CanvasItem({ item, design, selected, onSelect, onUpdateItem,
   const isSelected = selected === item.id
     || (item.type === "section" && item.cols.flat().some(b => b.id === selected));
   return <div {...dragProps}
-    className={`rounded-xl border ${isSelected ? "border-[#00B14F]" : "border-transparent hover:border-[#E5E7EB]"}`}
+    className={`group rounded-xl border ${isSelected ? "border-[#00B14F]" : "border-transparent hover:border-[#E5E7EB]"}`}
     onClick={() => onSelect(item.id)}>
-    <div className="flex justify-between px-1 pt-1">{controls}
+    <div className={`flex justify-between px-1 pt-1 transition-opacity ${isSelected ? "opacity-100" : "opacity-0 group-hover:opacity-100 focus-within:opacity-100"}`}>{controls}
       {item.condition && <span className="text-[11px] text-[#92400E]">
         only if {item.condition.negate ? "not " : ""}{item.condition.kind}: {item.condition.value}</span>}
     </div>
@@ -522,18 +784,22 @@ function CanvasItem({ item, design, selected, onSelect, onUpdateItem,
             <div key={ci} className="space-y-2 min-w-0">
               {col.map(block =>
                 <CanvasBlock key={block.id} block={block} design={design}
+                  businessId={businessId}
                   selected={selected === block.id} onSelect={onSelect}
                   onUpdate={onUpdateBlock} richRef={richRef} />)}
               {col.length === 0 && <p className="text-xs text-[#999] p-2">Empty column</p>}
             </div>)}
         </div>
-      : <CanvasBlock block={item} design={design} selected={selected === item.id}
+      : <CanvasBlock block={item} design={design} businessId={businessId}
+          selected={selected === item.id}
           onSelect={onSelect} onUpdate={onUpdateBlock} richRef={richRef} />}
   </div>;
 }
 
-function CanvasBlock({ block, design, selected, onSelect, onUpdate, richRef }: {
-  block: EmailBlock; design: EmailDesign; selected: boolean;
+function CanvasBlock({ block, design, businessId, selected, onSelect,
+  onUpdate, richRef }: {
+  block: EmailBlock; design: EmailDesign; businessId: string;
+  selected: boolean;
   onSelect: (id: string) => void; onUpdate: (block: EmailBlock) => void;
   richRef: React.MutableRefObject<HTMLDivElement | null>;
 }) {
@@ -556,11 +822,12 @@ function CanvasBlock({ block, design, selected, onSelect, onUpdate, richRef }: {
       {String(p.text || "Heading")}</div>;
   } else if (block.type === "text") {
     content = selected
-      ? <RichText key={block.id} html={String(p.html || "")} richRef={richRef}
+      ? <RichText key={block.id} html={String(p.html || "")}
+          businessId={businessId} richRef={richRef}
           onChange={htmlValue => onUpdate({ ...block, props: { ...p, html: htmlValue } })} />
       : <div className="text-[15px] leading-relaxed [&_a]:underline"
           style={{ color: design.settings.text_color }}
-          dangerouslySetInnerHTML={{ __html: String(p.html || "") }} />;
+          dangerouslySetInnerHTML={{ __html: sanitizeCanvasHtml(String(p.html || "")) }} />;
   } else if (block.type === "image") {
     content = p.src
       ? <img src={String(p.src)} alt={String(p.alt || "")}
@@ -599,7 +866,7 @@ function CanvasBlock({ block, design, selected, onSelect, onUpdate, richRef }: {
     </div>;
   } else if (block.type === "html") {
     content = <div className="[&_a]:underline"
-      dangerouslySetInnerHTML={{ __html: String(p.html || "") }} />;
+      dangerouslySetInnerHTML={{ __html: sanitizeCanvasHtml(String(p.html || "")) }} />;
   } else if (block.type === "footer") {
     content = <p className="text-xs text-[#777]">
       {String(p.text || "You are receiving this email because you subscribed or contacted us.")}
@@ -617,16 +884,41 @@ function CanvasBlock({ block, design, selected, onSelect, onUpdate, richRef }: {
 
 /* Rich text: contentEditable + execCommand toolbar (no heavy dependency).
    Output HTML is sanitized server-side on compile/save. */
-function RichText({ html: initial, onChange, richRef }: {
-  html: string; onChange: (html: string) => void;
+function RichText({ html: initial, businessId, onChange, richRef }: {
+  html: string; businessId: string; onChange: (html: string) => void;
   richRef: React.MutableRefObject<HTMLDivElement | null>;
 }) {
   const ref = useRef<HTMLDivElement>(null);
+  const savedRange = useRef<Range | null>(null);
   const [linkUrl, setLinkUrl] = useState("");
   const [showLink, setShowLink] = useState(false);
+  /* The link panel (URL input / smart-link picker) takes focus, which
+     can collapse the text selection createLink needs — save it when
+     the panel opens and restore it before applying. */
+  const toggleLinkPanel = () => {
+    if (!showLink) {
+      const sel = window.getSelection();
+      savedRange.current = sel && sel.rangeCount
+        && ref.current?.contains(sel.anchorNode)
+        ? sel.getRangeAt(0).cloneRange() : null;
+    }
+    setShowLink(!showLink);
+  };
+  const applyLink = (url: string) => {
+    setLinkUrl(url);
+    ref.current?.focus();
+    if (savedRange.current) {
+      const sel = window.getSelection();
+      sel?.removeAllRanges();
+      sel?.addRange(savedRange.current);
+    }
+    document.execCommand("createLink", false, url);
+    if (ref.current) onChange(ref.current.innerHTML);
+    setShowLink(false);
+  };
   useEffect(() => {
-    if (ref.current && ref.current.innerHTML !== initial)
-      ref.current.innerHTML = initial;
+    if (ref.current)
+      ref.current.innerHTML = sanitizeCanvasHtml(initial);
     richRef.current = ref.current;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -693,7 +985,7 @@ function RichText({ html: initial, onChange, richRef }: {
           <option key={v} value={v}>{v}</option>)}
       </select>
       <button type="button" className={btn} aria-label="Add link"
-        onClick={() => setShowLink(!showLink)}><Link2 size={14} /></button>
+        onClick={toggleLinkPanel}><Link2 size={14} /></button>
       <button type="button" className={`${btn} text-xs font-semibold`}
         onClick={() => exec("removeFormat")}>Clear</button>
       <button type="button" className={btn} aria-label="Undo text edit"
@@ -701,8 +993,11 @@ function RichText({ html: initial, onChange, richRef }: {
       <button type="button" className={btn} aria-label="Redo text edit"
         onClick={() => exec("redo")}><Redo2 size={14} /></button>
     </div>
-    {showLink && <UtmLinkForm initial={linkUrl}
-      onApply={url => { setLinkUrl(url); exec("createLink", url); setShowLink(false); }} />}
+    {showLink && <div className="border border-[#E5E7EB] border-t-0 bg-[#F7FAF8] p-2 space-y-2">
+      <SmartLinkPicker businessId={businessId} value={linkUrl}
+        onPick={applyLink} />
+      <UtmLinkForm initial={linkUrl} onApply={applyLink} />
+    </div>}
     <div ref={ref} contentEditable suppressContentEditableWarning
       className="border border-t-0 border-[#E5E7EB] rounded-b-xl p-3 min-h-[72px] text-[15px] leading-relaxed outline-none focus:border-[#00B14F] [&_a]:underline"
       aria-label="Rich text"
@@ -720,7 +1015,7 @@ function UtmLinkForm({ initial, onApply }: { initial: string;
   const [url, setUrl] = useState(initial);
   const [utm, setUtm] = useState({ source: "", medium: "email", campaign: "" });
   const built = useMemo(() => buildUtmUrl(url, utm), [url, utm]);
-  return <div className="border border-[#E5E7EB] border-t-0 bg-[#F7FAF8] p-2 space-y-2">
+  return <div className="space-y-2">
     <input className="input !h-9" placeholder="https://example.com/page" value={url}
       onChange={e => setUrl(e.target.value)} aria-label="Link URL" />
     <div className="grid grid-cols-3 gap-2">
@@ -950,13 +1245,17 @@ function BlockSettings({ block, businessId, brand, onChange, onOpenMedia }: {
   });
   const [showUtm, setShowUtm] = useState(false);
   const linkField = (key: string, labelText: string) =>
-    <div><span className={label}>{labelText}</span>
+    <div className="space-y-2"><div><span className={label}>{labelText}</span>
       <input className="input !h-9" value={String(p[key] ?? "")}
-        placeholder="https://…" onChange={e => setProp(key, e.target.value)} />
-      <button type="button" className={`${smallBtn} mt-1`}
+        placeholder="https://…" onChange={e => setProp(key, e.target.value)} /></div>
+      <SmartLinkPicker businessId={businessId}
+        value={String(p[key] ?? "")}
+        onPick={placeholder => setProp(key, placeholder)} />
+      <button type="button" className={smallBtn}
         onClick={() => setShowUtm(!showUtm)}>UTM builder</button>
-      {showUtm && <UtmLinkForm initial={String(p[key] ?? "")}
-        onApply={url => { setProp(key, url); setShowUtm(false); }} />}
+      {showUtm && <div className="border border-[#E5E7EB] bg-[#F7FAF8] rounded-xl p-2">
+        <UtmLinkForm initial={String(p[key] ?? "")}
+          onApply={url => { setProp(key, url); setShowUtm(false); }} /></div>}
     </div>;
   return <div className="space-y-3 border-t border-[#E5E7EB] pt-3">
     <p className="text-xs font-bold uppercase tracking-wide text-[#777]">
@@ -1122,35 +1421,19 @@ function BlockSettings({ block, businessId, brand, onChange, onOpenMedia }: {
 }
 
 /* ---------------- preview / checks ---------------- */
-function PreviewPane({ compiled, mode, setMode, businessId, subject, purpose, lite }: {
+function PreviewPane({ compiled, mode, setMode, test, lite, showTest }: {
   compiled: CompileResult | null;
   mode: "desktop" | "mobile" | "dark";
   setMode: (m: "desktop" | "mobile" | "dark") => void;
-  businessId: string; subject: string;
-  purpose: "campaign" | "reply" | "general"; lite: boolean;
+  test: ReturnType<typeof useTestSend>; lite: boolean; showTest: boolean;
 }) {
-  const available = useAvailableIdentities(businessId,
-    purpose === "reply" ? "inbox" : "campaign");
-  const [testTo, setTestTo] = useState("");
-  const [msg, setMsg] = useState("");
-  const testSend = useMutation({
-    mutationFn: () => {
-      const senders = (available.data?.items ?? []).filter(i => i.sending_account_id);
-      const sender = senders.find(i => i.is_default) ?? senders[0];
-      if (!sender?.sending_account_id)
-        throw new Error("No sending identity assigned for this business");
-      return api.post(`/api/v1/businesses/${businessId}/email/test-send`, {
-        sending_account_id: sender.sending_account_id, to_email: testTo,
-        subject: subject || "(test)", body_html: compiled?.html ?? "",
-        body_text: compiled?.text ?? "" });
-    },
-    onSuccess: () => setMsg(`Test sent to ${testTo}`),
-    onError: e => setMsg(errText(e, "Test send failed")),
-  });
+  const { testTo, setTestTo, msg } = test;
+  const testSend = test.send;
   const htmlValue = compiled
     ? (mode === "dark" ? darkPreviewHtml(compiled.html) : compiled.html) : "";
-  return <div className="p-3 space-y-3">
+  return <div className="p-3 sm:p-4 space-y-3 max-w-3xl mx-auto w-full">
     <div className="flex flex-wrap items-center gap-2">
+      <h3 className="text-sm font-semibold mr-1">Design preview</h3>
       <div className="flex gap-1" role="group" aria-label="Preview mode">
         {([["desktop", Monitor], ["mobile", Smartphone], ["dark", Moon]] as const)
           .map(([m, Icon]) =>
@@ -1160,7 +1443,7 @@ function PreviewPane({ compiled, mode, setMode, businessId, subject, purpose, li
               <Icon size={13} />{m}</button>)}
       </div>
       <span className="flex-1" />
-      {!lite && <>
+      {!lite && showTest && <>
         <input className="input !w-52 !h-9" placeholder="Test recipient email"
           value={testTo} onChange={e => setTestTo(e.target.value)}
           aria-label="Test recipient email" />
@@ -1176,7 +1459,7 @@ function PreviewPane({ compiled, mode, setMode, businessId, subject, purpose, li
     <div className={`mx-auto border border-[#E5E7EB] rounded-xl overflow-hidden transition-all ${mode === "mobile" ? "max-w-[375px]" : "max-w-full"}`}>
       {compiled
         ? <iframe title="Email preview" sandbox="" srcDoc={htmlValue}
-            className="w-full h-[520px] bg-white" />
+            className={`w-full bg-white ${mode === "mobile" ? "h-[560px]" : "h-[520px]"}`} />
         : <p className="p-6 text-sm text-[#777]">Compiling preview…</p>}
     </div>
     {compiled && <details>

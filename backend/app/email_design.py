@@ -549,7 +549,11 @@ def design_checks(design: dict, compiled_html: str, subject: str = "") -> dict:
     links = []
     for m in re.finditer(r'href="([^"]*)"', compiled_html or ""):
         url = html.unescape(m.group(1))
-        if url.startswith("mailto:") or url.startswith("tel:"):
+        if url.startswith("mailto:") or url.startswith("tel:") \
+                or re.match(r"^\{\{\s*smart_link:[a-z0-9][a-z0-9-]*"
+                            r"\s*\}\}$", url):
+            # Smart-link placeholder: substituted with the per-contact
+            # signed URL at send time, not a leftover placeholder.
             status = "ok"
         elif url in {"", "#"} or "example.com" in url or url.startswith("{{"):
             status = "placeholder"

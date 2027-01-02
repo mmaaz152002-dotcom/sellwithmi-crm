@@ -1,13 +1,15 @@
 import { CardGridSkeleton, TableSkeleton, SkeletonBlock } from "./PageLoading";
-import { useEffect, useMemo, useState } from "react";
+import { createPortal } from "react-dom";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Archive, ArchiveRestore, BarChart3, CalendarClock, CheckCircle2, Copy,
-  Pause, Play, Plus, Rocket, Search, Send, TriangleAlert, X, XCircle,
+  ArrowLeft, Pause, Play, Plus, Rocket, Search, Send, TriangleAlert, X,
+  XCircle,
 } from "lucide-react";
 import { api, type Paginated } from "../lib/api";
 import { useAvailableIdentities, type AvailableIdentity } from "../lib/email";
-import { estimatePace } from "../lib/campaignPace";
+import { estimatePace, isoToLocalInput, localInputToIso } from "../lib/campaignPace";
 import { EmailBlockEditor, type EditorValue } from "./EmailBlockEditor";
 import { EmailPreviewPanel } from "./EmailTemplates";
 
@@ -72,10 +74,12 @@ type PaceSummary = { total: number; sending_days: number; finish_date: string | 
   start_at: string | null; finish_at: string | null; effective_per_day: number | null;
   account_cap_today: number | null; batches: { date: string; count: number;
     cap: number | null; effective_cap: number | null }[] };
-type Plan = { send_mode: string; scheduled_at: string; pace_per_day: number;
+/* Pace numbers are strings in the form so fields can be cleared while
+   typing (Number("") === 0 would snap back and block editing). */
+type Plan = { send_mode: string; scheduled_at: string; pace_per_day: string;
   pace_start_date: string; pace_time: string; pace_timezone: string;
-  pace_weekdays_only: boolean; pace_spread_hours: number;
-  pace_ramp_amount: number; pace_ramp_percent: number; pace_cap: string };
+  pace_weekdays_only: boolean; pace_spread_hours: string;
+  pace_ramp_amount: string; pace_ramp_percent: string; pace_cap: string };
 
 const LIFECYCLES = ["lead", "mql", "sql", "opportunity", "customer", "churned", "partner"];
 const TIMEZONES = ["Europe/Budapest", "Europe/London", "Europe/Berlin",
@@ -91,26 +95,29 @@ const emptyAudience = (): Audience => ({
     lifecycle_stages: [], already_sent_campaign_ids: [] },
 });
 const defaultPlan = (tz: string): Plan => ({
-  send_mode: "immediate", scheduled_at: "", pace_per_day: 1000,
+  send_mode: "immediate", scheduled_at: "", pace_per_day: "1000",
   pace_start_date: "", pace_time: "09:00", pace_timezone: tz || "Europe/Budapest",
-  pace_weekdays_only: true, pace_spread_hours: 0, pace_ramp_amount: 0,
-  pace_ramp_percent: 0, pace_cap: "",
+  pace_weekdays_only: true, pace_spread_hours: "0", pace_ramp_amount: "",
+  pace_ramp_percent: "", pace_cap: "",
 });
 const planFromCampaign = (c: Campaign): Plan => ({
   send_mode: c.send_mode || "immediate",
-  scheduled_at: c.scheduled_at ? c.scheduled_at.slice(0, 16) : "",
-  pace_per_day: c.pace_per_day || 1000, pace_start_date: c.pace_start_date || "",
+  // Convert the UTC instant to viewer-local for datetime-local; slicing
+  // the ISO string would shift the displayed (and re-saved) send time.
+  scheduled_at: isoToLocalInput(c.scheduled_at),
+  pace_per_day: c.pace_per_day ? String(c.pace_per_day) : "1000",
+  pace_start_date: c.pace_start_date || "",
   pace_time: c.pace_time || "09:00", pace_timezone: c.pace_timezone || "Europe/Budapest",
   pace_weekdays_only: Boolean(c.pace_weekdays_only),
-  pace_spread_hours: c.pace_spread_hours || 0,
-  pace_ramp_amount: c.pace_ramp_amount || 0,
-  pace_ramp_percent: c.pace_ramp_percent || 0,
+  pace_spread_hours: String(c.pace_spread_hours || 0),
+  pace_ramp_amount: c.pace_ramp_amount ? String(c.pace_ramp_amount) : "",
+  pace_ramp_percent: c.pace_ramp_percent ? String(c.pace_ramp_percent) : "",
   pace_cap: c.pace_cap ? String(c.pace_cap) : "",
 });
 const planPayload = (p: Plan) => ({
   send_mode: p.send_mode,
-  scheduled_at: p.send_mode === "scheduled" && p.scheduled_at
-    ? new Date(p.scheduled_at).toISOString() : null,
+  scheduled_at: p.send_mode === "scheduled"
+    ? localInputToIso(p.scheduled_at) : null,
   pace_per_day: p.send_mode === "paced" ? Number(p.pace_per_day) || null : null,
   pace_start_date: p.pace_start_date || null, pace_time: p.pace_time,
   pace_timezone: p.pace_timezone, pace_weekdays_only: p.pace_weekdays_only,
@@ -245,7 +252,8 @@ function ScheduleFields({ businessId, plan, setPlan, count, accountId }: {
       <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-3">
         <Field label="Recipients per day" hint="e.g. 1,000/day for a 20,000 audience = 20 sending days">
           <input type="number" min={1} className="input" value={plan.pace_per_day}
-            onChange={e => set({ pace_per_day: Number(e.target.value) })} /></Field>
+            placeholder="1000"
+            onChange={e => set({ pace_per_day: e.target.value })} /></Field>
         <Field label="Start date">
           <input type="date" className="input" value={plan.pace_start_date}
             onChange={e => set({ pace_start_date: e.target.value })} /></Field>
@@ -261,17 +269,19 @@ function ScheduleFields({ businessId, plan, setPlan, count, accountId }: {
         <Field label="Delivery within the day"
           hint="Burst sends the batch at the start time; spread distributes it evenly.">
           <select className="input" value={plan.pace_spread_hours}
-            onChange={e => set({ pace_spread_hours: Number(e.target.value) })}>
+            onChange={e => set({ pace_spread_hours: e.target.value })}>
             <option value={0}>Burst at start time</option>
             {[1, 2, 4, 6, 8, 12].map(h =>
               <option key={h} value={h}>Spread over {h} hour{h > 1 ? "s" : ""}</option>)}
           </select></Field>
         <Field label="Ramp up per day (+ recipients)" hint="Optional warmup ramp">
           <input type="number" min={0} className="input" value={plan.pace_ramp_amount}
-            onChange={e => set({ pace_ramp_amount: Number(e.target.value) })} /></Field>
+            placeholder="0"
+            onChange={e => set({ pace_ramp_amount: e.target.value })} /></Field>
         <Field label="Ramp up per day (+ %)">
           <input type="number" min={0} className="input" value={plan.pace_ramp_percent}
-            onChange={e => set({ pace_ramp_percent: Number(e.target.value) })} /></Field>
+            placeholder="0"
+            onChange={e => set({ pace_ramp_percent: e.target.value })} /></Field>
         <Field label="Maximum per day (cap)" hint="Ramp never exceeds this">
           <input type="number" min={1} className="input" value={plan.pace_cap}
             placeholder="No cap" onChange={e => set({ pace_cap: e.target.value })} /></Field>
@@ -288,14 +298,14 @@ function ScheduleFields({ businessId, plan, setPlan, count, accountId }: {
           : <>
             <span className="font-semibold">{num(count)} recipients</span>
             {" at "}<span className="font-semibold">
-              {num(summary?.effective_per_day ?? local.effectivePerDay ?? plan.pace_per_day)}/day</span>
+              {num(summary?.effective_per_day ?? local.effectivePerDay ?? (Number(plan.pace_per_day) || 0))}/day</span>
             {" = "}<span className="font-semibold">
               {summary?.sending_days ?? local.sendingDays} sending day(s)</span>
             {", finishing "}<span className="font-semibold">
               {fmtDay(summary?.finish_date ?? local.finishDate)}</span>
             {plan.pace_weekdays_only ? " (weekdays only)" : ""}.
             {summary?.account_cap_today !== null && summary?.account_cap_today !== undefined
-              && summary.account_cap_today < plan.pace_per_day &&
+              && summary.account_cap_today < (Number(plan.pace_per_day) || 0) &&
               <span className="block text-[#92400E] mt-1">
                 Your sending account cap is {num(summary.account_cap_today)}/day
                 (daily limit / warmup) — the lower cap wins, overflow moves to
@@ -307,7 +317,9 @@ function ScheduleFields({ businessId, plan, setPlan, count, accountId }: {
                 {summary.batches.length > 7 ? " · …" : ""}</span>}
             {preview.error &&
               <span className="block text-[#B91C1C] mt-1">
-                {(preview.error as Error).message}</span>}
+                {(preview.error as Error).message}
+                <button type="button" className="btn-ghost text-xs ml-2"
+                  onClick={() => preview.refetch()}>Retry</button></span>}
           </>}
       </div>
     </>}
@@ -431,7 +443,9 @@ function AudienceFields({ businessId, audience, setAudience, lists, tags,
           ? <div className="text-sm text-[#777] mt-2">Counting…</div>
           : preview.error
             ? <div className="text-sm text-[#B91C1C] mt-2">
-                {(preview.error as Error).message}</div>
+                {(preview.error as Error).message}
+                <button type="button" className="btn-ghost text-xs ml-2"
+                  onClick={() => preview.refetch()}>Retry</button></div>
             : b && <>
               <div className="text-3xl font-semibold mt-1">{num(b.final)}</div>
               <div className="text-sm text-[#555]">recipients will be queued</div>
@@ -511,19 +525,40 @@ function CampaignWizard({ businessId, initial, accounts, lists, tags, segments,
     ab_split_percent: initial?.ab_split_percent ?? 50,
     body_html: html, body_text: text,
     design_json: editorValue?.designJson ?? initial?.design_json ?? null,
-    preheader: editorValue?.preheader || initial?.preheader || null,
+    // Cleared preheader must stay cleared, not fall back to the saved one.
+    preheader: editorValue ? editorValue.preheader || null
+      : initial?.preheader ?? null,
     audience, audience_mode: audienceMode, ...planPayload(plan),
   });
-  const saveDraft = async (): Promise<Campaign> => {
-    const result = saved
-      ? await api.patch<Campaign>(
-          `/api/v1/businesses/${businessId}/email/campaigns/${saved.id}`, payload())
-      : await api.post<Campaign>(
-          `/api/v1/businesses/${businessId}/email/campaigns`, payload());
-    setSaved(result);
-    qc.invalidateQueries({ queryKey: ["email"] });
-    return result;
+  /* Saves are serialized through one queue: Save draft / Continue /
+     autosave / test-send / launch can never run concurrently, so a new
+     campaign is created exactly once and later saves PATCH it. Each
+     queued save reads the latest form state when it actually runs. */
+  const savedRef = useRef<Campaign | undefined>(initial);
+  const payloadRef = useRef(payload);
+  payloadRef.current = payload;
+  const saveQueue = useRef<Promise<unknown>>(Promise.resolve());
+  const [savingDraft, setSavingDraft] = useState(false);
+  const saveDraft = (overrides?: Record<string, unknown>): Promise<Campaign> => {
+    setSavingDraft(true);
+    const run = saveQueue.current.catch(() => undefined).then(async () => {
+      const body = { ...payloadRef.current(), ...overrides };
+      const current = savedRef.current;
+      const result = current
+        ? await api.patch<Campaign>(
+            `/api/v1/businesses/${businessId}/email/campaigns/${current.id}`, body)
+        : await api.post<Campaign>(
+            `/api/v1/businesses/${businessId}/email/campaigns`, body);
+      savedRef.current = result;
+      setSaved(result);
+      qc.invalidateQueries({ queryKey: ["email"] });
+      return result;
+    });
+    saveQueue.current = run;
+    run.then(() => setSavingDraft(false), () => setSavingDraft(false));
+    return run;
   };
+
   const save = useMutation({ mutationFn: saveDraft,
     onError: e => setErr(e instanceof Error ? e.message : "Save failed") });
   const review = useQuery({
@@ -563,26 +598,70 @@ function CampaignWizard({ businessId, initial, accounts, lists, tags, segments,
     onError: e => { setConfirming(false);
       setErr(e instanceof Error ? e.message : "Launch failed"); },
   });
+  const busy = savingDraft || save.isPending || testSend.isPending
+    || launch.isPending;
   const steps = ["Audience", "Content", "Schedule", "Review"];
   const sender = accounts.find(a => a.id === accountId);
   const r = review.data;
-  return <Modal wide title={initial ? `Edit campaign — ${initial.name}` : "New campaign"}
-    onClose={onClose}>
-    <ol className="flex flex-wrap gap-2 mb-5" aria-label="Campaign steps">
-      {steps.map((label, i) =>
-        <li key={label}>
-          <button type="button" disabled={i === 3 && !saved}
-            onClick={() => i === 3 ? goReview() : setStep(i)}
-            aria-current={step === i ? "step" : undefined}
-            className={`px-4 py-2 rounded-full text-sm font-semibold ${step === i
-              ? "bg-[#2E2E2E] text-white"
-              : "bg-white border border-[#E5E7EB] hover:border-[#00B14F]"}`}>
-            {i + 1}. {label}</button>
-        </li>)}
-    </ol>
-    {err && <div className="card p-3 mb-3 text-sm text-[#B91C1C]">{err}</div>}
+  return createPortal(<div className="fixed inset-0 z-40 bg-white flex flex-col"
+    role="dialog" aria-modal="true"
+    aria-label={initial ? `Edit campaign ${initial.name}` : "New campaign"}>
+    {/* Sticky wizard header: back, name, steps, save/continue always visible */}
+    <div className="flex items-center gap-2 px-3 sm:px-4 min-h-14 py-2 shrink-0 bg-white border-b border-[#E5E7EB]">
+      <button type="button" className="btn-ghost text-sm !px-2.5 shrink-0"
+        onClick={onClose} aria-label="Back to campaigns">
+        <ArrowLeft size={16} /><span className="hidden md:inline">Campaigns</span>
+      </button>
+      <div className="min-w-0 max-w-[220px] hidden sm:block">
+        <div className="font-semibold truncate">{name || "New campaign"}</div>
+        <div className="text-xs text-[#777]">
+          {saved ? "Draft saved" : "Not saved yet"}</div>
+      </div>
+      <span className="md:hidden text-[13px] font-semibold whitespace-nowrap"
+        aria-label={`Step ${step + 1} of 4: ${steps[step]}`}>
+        {step + 1}/4 {steps[step]}</span>
+      <ol className="hidden md:flex gap-1 mx-auto overflow-x-auto" aria-label="Campaign steps">
+        {steps.map((labelText, i) =>
+          <li key={labelText} className="shrink-0">
+            <button type="button" disabled={busy || (i === 3 && !name.trim())}
+              onClick={() => i === 3 ? goReview() : setStep(i)}
+              aria-current={step === i ? "step" : undefined}
+              className={`px-3 py-1.5 rounded-full text-[13px] font-semibold whitespace-nowrap disabled:opacity-50 ${step === i
+                ? "bg-[#2E2E2E] text-white"
+                : "bg-white border border-[#E5E7EB] hover:border-[#00B14F]"}`}>
+              {i + 1}. {labelText}</button>
+          </li>)}
+      </ol>
+      <button type="button" className="btn-ghost text-sm shrink-0"
+        disabled={!name.trim() || busy} onClick={() => save.mutate()}>
+        {savingDraft ? "Saving…" : saved ? "Save draft" : "Save as draft"}</button>
+      {step > 0 && <button type="button" className="btn-ghost text-sm shrink-0 hidden sm:inline-flex"
+        disabled={busy} onClick={() => setStep(step - 1)}>Back</button>}
+      {step < 2 && <button type="button" className="btn-primary text-sm shrink-0"
+        disabled={!name.trim() || busy}
+        title={!name.trim() ? "Name the campaign to continue" : undefined}
+        onClick={() => setStep(step + 1)}>
+        <span className="hidden md:inline">Continue to {steps[step + 1]}</span>
+        <span className="md:hidden">Continue</span></button>}
+      {step === 2 && <button type="button" className="btn-primary text-sm shrink-0"
+        disabled={!name.trim() || busy} onClick={goReview}>
+        <span className="hidden md:inline">Continue to Review</span>
+        <span className="md:hidden">Review</span></button>}
+      {step === 3 && <button type="button"
+        className="btn-primary text-sm flex items-center gap-1 shrink-0"
+        disabled={!r?.ready || busy} onClick={() => setConfirming(true)}>
+        <Rocket size={15} />
+        <span className="hidden md:inline">Launch campaign</span>
+        <span className="md:hidden">Launch</span></button>}
+    </div>
+    {err && <div className="px-4 py-2 text-sm text-[#B91C1C] bg-[#FEE2E2] shrink-0"
+      role="alert">{err}</div>}
+    {!name.trim() && step === 0 &&
+      <p className="px-4 pt-2 text-xs text-[#666] shrink-0">
+        Name the campaign to continue to Content.</p>}
 
-    {step === 0 && <div className="space-y-5">
+
+    {step === 0 && <div className="flex-1 min-h-0 overflow-y-auto"><div className="max-w-6xl mx-auto w-full px-4 py-5 space-y-5">
       <div className="grid sm:grid-cols-2 gap-3">
         <Field label="Campaign name">
           <input className="input" value={name} autoFocus
@@ -618,39 +697,51 @@ function CampaignWizard({ businessId, initial, accounts, lists, tags, segments,
             <p className="text-xs text-[#555] mt-1">{text}</p>
           </button>)}
       </div>
-    </div>}
-
-    {step === 1 && <div className="space-y-3">
-      <EmailBlockEditor businessId={businessId}
+    </div></div>}
+    {step === 1 && <div className="flex-1 min-h-0">
+      <EmailBlockEditor businessId={businessId} layout="fill"
         initialDesignJson={initial?.design_json} initialHtml={html}
         subject={subject} onSubjectChange={setSubject}
         onChange={setEditorValue} entityType="campaign" entityId={saved?.id}
         draftKey={initial ? undefined : `campaign:${businessId}`}
         onAutosave={saved ? async value => {
-          await api.patch(
-            `/api/v1/businesses/${businessId}/email/campaigns/${saved.id}`,
-            { ...payload(), design_json: value.designJson,
-              preheader: value.preheader || null,
-              body_html: value.bodyHtml, body_text: value.bodyText });
+          await saveDraft({ design_json: value.designJson,
+            preheader: value.preheader || null,
+            body_html: value.bodyHtml, body_text: value.bodyText });
         } : undefined}
+        inspectorExtraLabel="Campaign"
+        inspectorExtra={<Field label="A/B subject B (optional)"
+          hint="Half of recipients get subject B; results show in the report.">
+          <input className="input" value={subjectB}
+            onChange={e => setSubjectB(e.target.value)}
+            placeholder="Alternative subject" /></Field>}
+        previewExtra={<EmailPreviewPanel businessId={businessId} subject={subject}
+          bodyHtml={html} bodyText={text} purpose="campaign"
+          sendingAccountId={accountId || null}
+          identityId={sender?.identity_id ?? null}
+          note="As the recipient sees it: signature and business footer are added, and the unsubscribe link is added automatically." />}
         purpose="campaign" />
-      <EmailPreviewPanel businessId={businessId} subject={subject}
-        bodyHtml={html} bodyText={text} purpose="campaign"
-        sendingAccountId={accountId || null}
-        identityId={sender?.identity_id ?? null}
-        note="As the recipient sees it: signature and business footer are added, and the unsubscribe link is added automatically." />
-      <Field label="A/B subject B (optional)"
-        hint="Half of recipients get subject B; results show in the report.">
-        <input className="input" value={subjectB}
-          onChange={e => setSubjectB(e.target.value)}
-          placeholder="Alternative subject" /></Field>
     </div>}
 
-    {step === 2 && <ScheduleFields businessId={businessId} plan={plan}
-      setPlan={setPlan} count={audienceCount} accountId={accountId} />}
 
-    {step === 3 && <div className="space-y-4">
-      {review.isLoading || !r
+    {step === 2 && <div className="flex-1 min-h-0 overflow-y-auto">
+      <div className="max-w-6xl mx-auto w-full px-4 py-5">
+        <ScheduleFields businessId={businessId} plan={plan}
+          setPlan={setPlan} count={audienceCount} accountId={accountId} />
+      </div></div>}
+
+    {step === 3 && <div className="flex-1 min-h-0 overflow-y-auto"><div className="max-w-6xl mx-auto w-full px-4 py-5 space-y-4">
+      {review.isError
+        ? <div className="card p-8 text-center text-sm text-[#B91C1C]" role="alert">
+            Could not run the pre-launch checks.{" "}
+            {(review.error as Error)?.message || ""}
+            <div className="mt-3 flex justify-center gap-2">
+              <button type="button" className="btn-primary text-sm"
+                onClick={() => review.refetch()}>Retry checks</button>
+              <button type="button" className="btn-ghost text-sm"
+                onClick={() => setStep(2)}>Back to Schedule</button>
+            </div></div>
+        : review.isLoading || !r
         ? <div className="grid lg:grid-cols-2 gap-3" role="status" aria-busy="true" aria-label="Running pre-launch checks">{[0,1,2,3].map(i => <SkeletonBlock key={i} className="h-16 w-full" />)}</div>
         : <>
           <div className="grid lg:grid-cols-2 gap-3">
@@ -677,7 +768,7 @@ function CampaignWizard({ businessId, initial, accounts, lists, tags, segments,
                   placeholder="you@company.com"
                   onChange={e => setTestTo(e.target.value)} /></Field>
             </div>
-            <button className="btn-ghost text-sm" disabled={!testTo || testSend.isPending}
+            <button className="btn-ghost text-sm" disabled={!testTo || busy}
               onClick={() => testSend.mutate()}>
               {testSend.isPending ? "Sending…" : "Send test"}</button>
             {testMsg && <span className="text-sm text-[#555]">{testMsg}</span>}
@@ -685,30 +776,7 @@ function CampaignWizard({ businessId, initial, accounts, lists, tags, segments,
           {!r.ready && <p className="text-sm text-[#B91C1C]">
             Fix the blocking items above before launching.</p>}
         </>}
-    </div>}
-
-    <div className="flex flex-wrap items-center gap-2 mt-6 pt-4 border-t border-[#E5E7EB]">
-      <button className="btn-ghost text-sm" disabled={!name.trim() || save.isPending}
-        onClick={() => save.mutate()}>
-        {save.isPending ? "Saving…" : saved ? "Save draft" : "Save as draft"}</button>
-      {saved && <span className="text-xs text-[#777]">Draft saved</span>}
-      <div className="flex-1" />
-      {step > 0 && <button className="btn-ghost text-sm"
-        onClick={() => setStep(step - 1)}>Back</button>}
-      <button className="btn-ghost text-sm" onClick={onClose}>Cancel</button>
-      {step < 2 && <>
-        {!name.trim() && <span className="text-xs text-[#666] self-center">
-          Name the campaign to continue</span>}
-        <button className="btn-primary text-sm"
-          disabled={!name.trim()} onClick={() => setStep(step + 1)}>
-          Continue to {steps[step + 1]}</button></>}
-      {step === 2 && <button className="btn-primary text-sm"
-        disabled={!name.trim()} onClick={goReview}>Continue to Review</button>}
-      {step === 3 && <button className="btn-primary text-sm flex items-center gap-1"
-        disabled={!r?.ready || launch.isPending}
-        onClick={() => setConfirming(true)}>
-        <Rocket size={15} /> Launch campaign</button>}
-    </div>
+    </div></div>}
 
     {confirming && r && <Modal title="Confirm launch" onClose={() => setConfirming(false)}>
       <div className="space-y-2 text-sm">
@@ -724,26 +792,27 @@ function CampaignWizard({ businessId, initial, accounts, lists, tags, segments,
           <li>Subject: <strong>“{subject}”</strong>
             {subjectB ? ` (A/B with “${subjectB}”)` : ""}</li>
           <li>{plan.send_mode === "paced"
-            ? <>Paced at <strong>{num(plan.pace_per_day)}/day</strong>
+            ? <>Paced at <strong>{num(Number(plan.pace_per_day) || 0)}/day</strong>
               {plan.pace_weekdays_only ? ", weekdays only" : ""}, starting{" "}
               {plan.pace_start_date ? fmtDay(plan.pace_start_date) : "today"}{" "}
               {plan.pace_time} {plan.pace_timezone}
-              {plan.pace_spread_hours
+              {Number(plan.pace_spread_hours)
                 ? `, spread over ${plan.pace_spread_hours}h` : " (burst)"}
-              {(plan.pace_ramp_amount || plan.pace_ramp_percent)
-                ? `, ramping +${plan.pace_ramp_amount}/+${plan.pace_ramp_percent}% per day` : ""}
+              {(Number(plan.pace_ramp_amount) || Number(plan.pace_ramp_percent))
+                ? `, ramping +${plan.pace_ramp_amount || 0}/+${plan.pace_ramp_percent || 0}% per day` : ""}
               {plan.pace_cap ? `, cap ${num(Number(plan.pace_cap))}/day` : ""} —{" "}
               <strong>{r.schedule.sending_days} sending day(s)</strong>,
               finishing <strong>{fmtDay(r.schedule.finish_date)}</strong></>
             : plan.send_mode === "scheduled"
-              ? <>Scheduled for <strong>{fmtDate(plan.scheduled_at)}</strong></>
+              ? <>Scheduled for <strong>{fmtDate(localInputToIso(plan.scheduled_at))}</strong></>
               : <>Sending <strong>immediately</strong> (account daily cap still applies)</>}</li>
           <li>Suppressed/unsubscribed contacts are rechecked at send time.
             You can pause, edit the pace, or cancel remaining recipients
             after launch.</li>
         </ul>
         <div className="flex justify-end gap-2 pt-3">
-          <button className="btn-ghost text-sm" onClick={() => setConfirming(false)}>
+          <button className="btn-ghost text-sm" disabled={launch.isPending}
+            onClick={() => setConfirming(false)}>
             Not yet</button>
           <button className="btn-primary text-sm flex items-center gap-1"
             disabled={launch.isPending} onClick={() => launch.mutate()}>
@@ -753,7 +822,7 @@ function CampaignWizard({ businessId, initial, accounts, lists, tags, segments,
         </div>
       </div>
     </Modal>}
-  </Modal>;
+  </div>, document.body);
 }
 
 /* ---------------- Detail / report ---------------- */
@@ -817,9 +886,11 @@ function CampaignDetail({ businessId, campaignId, onBack, actions }: {
   if (report.isLoading)
     return <CardGridSkeleton label="Loading report" />;
   if (report.error || !report.data)
-    return <div className="card p-8 text-center text-sm text-[#B91C1C]">
+    return <div className="card p-8 text-center text-sm text-[#B91C1C]" role="alert">
       {(report.error as Error)?.message || "Report unavailable"}
-      <button className="btn-ghost text-sm ml-3" onClick={onBack}>Back</button></div>;
+      <button className="btn-primary text-sm ml-3"
+        onClick={() => report.refetch()}>Retry</button>
+      <button className="btn-ghost text-sm ml-2" onClick={onBack}>Back</button></div>;
   const { campaign: c, stats, progress, funnel, per_day } = report.data;
   const maxDay = Math.max(1, ...per_day.map(d => d.sent));
   const maxFunnel = Math.max(1, ...funnel.map(f => f.count));
@@ -955,7 +1026,12 @@ function CampaignDetail({ businessId, campaignId, onBack, actions }: {
             <option key={s} value={s}>{s.replaceAll("_", " ")}</option>)}
         </select>
       </div>
-      {recipients.isLoading
+      {recipients.isError
+        ? <p className="text-sm text-[#B91C1C]" role="alert">
+            Could not load recipients. {(recipients.error as Error)?.message || ""}
+            <button className="btn-ghost text-xs ml-2"
+              onClick={() => recipients.refetch()}>Retry</button></p>
+        : recipients.isLoading
         ? <TableSkeleton rows={4} label="Loading recipients" />
         : !recipients.data?.items.length
           ? <p className="text-sm text-[#777]">No recipients match.</p>
@@ -1065,50 +1141,56 @@ export function CampaignsTab({ businessId }: { businessId: string }) {
   const [detailId, setDetailId] = useState<string | null>(null);
   const [paceEditing, setPaceEditing] = useState<Campaign | null>(null);
   const [msg, setMsg] = useState("");
+  const [pendingAction, setPendingAction] = useState<string | null>(null);
   const act = useMutation({
     mutationFn: ({ id, action }: { id: string; action: string }) =>
       api.post(`/api/v1/businesses/${businessId}/email/campaigns/${id}/${action}`),
+    onMutate: ({ id, action }) => setPendingAction(`${id}:${action}`),
+    onSettled: () => setPendingAction(null),
     onSuccess: () => { qc.invalidateQueries({ queryKey: ["email"] });
       qc.invalidateQueries({ queryKey: ["campaign-report"] }); setMsg(""); },
     onError: e => setMsg(e instanceof Error ? e.message : "Failed"),
   });
-  const actions = (c: Campaign) => <div className="flex flex-wrap gap-1.5">
+  const actBusy = (id: string) =>
+    pendingAction !== null && pendingAction.startsWith(`${id}:`);
+  const actions = (c: Campaign) => <div className="flex flex-wrap gap-1.5" aria-busy={actBusy(c.id)}>
     {!detailId && <button className="btn-ghost text-sm flex items-center gap-1"
-      onClick={() => setDetailId(c.id)}><BarChart3 size={15} /> Report</button>}
+      disabled={actBusy(c.id)} onClick={() => setDetailId(c.id)}><BarChart3 size={15} /> Report</button>}
     {["draft", "scheduled"].includes(c.status) && !c.launched_at && !c.archived &&
-      <button className="btn-ghost text-sm" onClick={() => setEditing(c)}>Edit</button>}
+      <button className="btn-ghost text-sm" disabled={actBusy(c.id)}
+        onClick={() => setEditing(c)}>Edit</button>}
     {["scheduled", "sending"].includes(c.status) && <>
       <button className="btn-ghost text-sm flex items-center gap-1"
-        onClick={() => act.mutate({ id: c.id, action: "pause" })}>
+        disabled={actBusy(c.id)} onClick={() => act.mutate({ id: c.id, action: "pause" })}>
         <Pause size={15} /> Pause</button>
-      <button className="btn-ghost text-sm"
+      <button className="btn-ghost text-sm" disabled={actBusy(c.id)}
         onClick={() => setPaceEditing(c)}>Edit pace</button>
-      <button className="btn-ghost text-sm text-[#B91C1C]"
+      <button className="btn-ghost text-sm text-[#B91C1C]" disabled={actBusy(c.id)}
         onClick={() => { if (confirm(
           `Cancel remaining ${num(c.progress.remaining)} recipients of "${c.name}"? Already-sent mail stays sent.`))
           act.mutate({ id: c.id, action: "cancel" }); }}>Cancel remaining</button>
     </>}
     {c.status === "paused" && <>
       <button className="btn-primary text-sm flex items-center gap-1"
-        onClick={() => act.mutate({ id: c.id, action: "resume" })}>
+        disabled={actBusy(c.id)} onClick={() => act.mutate({ id: c.id, action: "resume" })}>
         <Play size={15} /> Resume</button>
-      <button className="btn-ghost text-sm"
+      <button className="btn-ghost text-sm" disabled={actBusy(c.id)}
         onClick={() => setPaceEditing(c)}>Edit pace</button>
-      <button className="btn-ghost text-sm text-[#B91C1C]"
+      <button className="btn-ghost text-sm text-[#B91C1C]" disabled={actBusy(c.id)}
         onClick={() => { if (confirm(
           `Cancel remaining ${num(c.progress.remaining)} recipients of "${c.name}"?`))
           act.mutate({ id: c.id, action: "cancel" }); }}>Cancel remaining</button>
     </>}
     <button className="btn-ghost text-sm flex items-center gap-1"
-      onClick={() => act.mutate({ id: c.id, action: "duplicate" })}>
+      disabled={actBusy(c.id)} onClick={() => act.mutate({ id: c.id, action: "duplicate" })}>
       <Copy size={15} /> Duplicate</button>
     {c.archived
       ? <button className="btn-ghost text-sm flex items-center gap-1"
-          onClick={() => act.mutate({ id: c.id, action: "unarchive" })}>
+          disabled={actBusy(c.id)} onClick={() => act.mutate({ id: c.id, action: "unarchive" })}>
           <ArchiveRestore size={15} /> Unarchive</button>
       : !["sending"].includes(c.status) &&
         <button className="btn-ghost text-sm flex items-center gap-1"
-          onClick={() => act.mutate({ id: c.id, action: "archive" })}>
+          disabled={actBusy(c.id)} onClick={() => act.mutate({ id: c.id, action: "archive" })}>
           <Archive size={15} /> Archive</button>}
   </div>;
 
@@ -1153,8 +1235,10 @@ export function CampaignsTab({ businessId }: { businessId: string }) {
     {campaigns.isLoading
       ? <TableSkeleton label="Loading campaigns" />
       : campaigns.error
-        ? <div className="card p-8 text-center text-sm text-[#B91C1C]">
-            {(campaigns.error as Error).message}</div>
+        ? <div className="card p-8 text-center text-sm text-[#B91C1C]" role="alert">
+            {(campaigns.error as Error).message}
+            <button className="btn-primary text-sm ml-3"
+              onClick={() => campaigns.refetch()}>Retry</button></div>
         : !campaigns.data?.length
           ? <div className="card p-10 text-center text-sm text-[#555]">
               {search || status || archived

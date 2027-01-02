@@ -76,3 +76,17 @@ test("brand button defaults flow into new button blocks", () => {
   assert.equal(block.props.background, "#123456");
   assert.equal(block.props.radius, 20);
 });
+
+import { sanitizeCanvasHtml } from "../src/lib/emailDesign.ts";
+
+test("sanitizeCanvasHtml strips scripts, handlers and unsafe URLs", () => {
+  const dirty = `<p onclick="alert(1)">Hi<script>alert(2)</script>` +
+    `<a href="javascript:alert(3)">x</a><a href="https://example.org">ok</a>` +
+    `<img src="x" onerror="alert(4)"><iframe src="https://evil.example"></iframe>` +
+    `<span style="color:red;behavior:url(evil)">y</span></p>`;
+  const clean = sanitizeCanvasHtml(dirty);
+  assert.ok(!/script|onclick|onerror|javascript:|iframe|behavior/i.test(clean), clean);
+  assert.ok(clean.includes("https://example.org"));
+  assert.ok(clean.includes("color:red"));
+  assert.ok(clean.includes("Hi"));
+});

@@ -32,3 +32,27 @@ test("account cap lower wins", () => {
   assert.equal(est.sendingDays, 4);
   assert.equal(est.effectivePerDay, 500);
 });
+
+import { isoToLocalInput, localInputToIso } from "../src/lib/campaignPace.ts";
+
+test("scheduled_at round-trips through datetime-local without TZ shift", () => {
+  const iso = "2027-06-15T08:30:00.000Z";
+  const local = isoToLocalInput(iso);
+  // Local wall-clock fields must match the viewer's timezone conversion,
+  // and converting back must return the exact same instant.
+  const d = new Date(iso);
+  const pad = (n) => String(n).padStart(2, "0");
+  assert.equal(local,
+    `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`);
+  assert.equal(localInputToIso(local), iso);
+  assert.equal(isoToLocalInput(null), "");
+  assert.equal(isoToLocalInput("not-a-date"), "");
+  assert.equal(localInputToIso(""), null);
+});
+
+test("naive UTC ISO from the API is not parsed as local time", () => {
+  assert.equal(isoToLocalInput("2027-06-15T08:30:00"),
+               isoToLocalInput("2027-06-15T08:30:00.000Z"));
+  assert.equal(localInputToIso(isoToLocalInput("2027-06-15T08:30:00")),
+               "2027-06-15T08:30:00.000Z");
+});

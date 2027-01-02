@@ -244,7 +244,12 @@ class ContactSuppressionIn(BaseModel):
     reason: str = "manual"
 
 # ---------------- serializers ----------------
-def iso(v): return v.isoformat() if v else None
+def iso(v):
+    # Stored timestamps are naive UTC; emit the offset so clients don't
+    # parse them as local time (scheduled_at shifted by the UTC offset).
+    if not v:
+        return None
+    return (v if v.tzinfo else v.replace(tzinfo=timezone.utc)).isoformat()
 
 def _compiled(design_json, lite=False):
     """Server-side recompile: stored body_html/body_text always match the
