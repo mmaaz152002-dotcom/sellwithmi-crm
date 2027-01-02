@@ -147,17 +147,110 @@ def revoke_others(db: Session = Depends(get_db), user: User = Depends(current_us
     audit(db, actor_id=user.id, action="auth.sessions_revoked_others", entity_type="user", entity_id=user.id)
     db.commit(); return {"ok": True, "revoked": n}
 
+def _aware(dt: datetime | None) -> datetime | None:
+    """SQLite returns naive datetimes for DateTime(timezone=True); the app
+    only ever writes UTC, so re-attach it (same as the expiry checks)."""
+    return dt.replace(tzinfo=timezone.utc) if dt and dt.tzinfo is None else dt
+
+# A rotation writes the successor in the same transaction that revokes the
+# predecessor, so the successor's created_at lands within moments of the
+# predecessor's revoked_at. This window is how a successor is recognised
+# without a family/replaced-by column (no schema change).
+_SUCCESSOR_WINDOW = timedelta(seconds=5)
+
+def _successor(db: Session, rec: RefreshToken) -> RefreshToken | None:
+    revoked_at = _aware(rec.revoked_at)
+    rows = (db.query(RefreshToken)
+            .filter(RefreshToken.user_id == rec.user_id, RefreshToken.id != rec.id)
+            .order_by(RefreshToken.created_at).all())
+    for row in rows:
+        created = _aware(row.created_at)
+        if created and revoked_at - _SUCCESSOR_WINDOW <= created <= revoked_at + _SUCCESSOR_WINDOW:
+            return row
+    return None
+
+def _rotation_consumed(rec: RefreshToken) -> bool:
+    """True only if this token was revoked by being used to refresh.
+    Rotation stamps last_used_at == revoked_at; logout / revoke-session /
+    password-reset revoke without touching last_used_at, so their tokens
+    never qualify for grace or reuse handling."""
+    if not rec.revoked_at or not rec.last_used_at:
+        return False
+    return abs((_aware(rec.last_used_at) - _aware(rec.revoked_at)).total_seconds()) <= 5
+
 @router.post("/refresh", response_model=MeOut)
-def refresh(resp: Response, db: Session = Depends(get_db), refresh_token: str | None = Cookie(default=None)):
+def refresh(resp: Response, request: Request, db: Session = Depends(get_db),
+            refresh_token: str | None = Cookie(default=None)):
     if not refresh_token: raise HTTPException(401, "No refresh token")
-    rec = db.query(RefreshToken).filter_by(token_hash=hash_token(refresh_token), revoked_at=None).first()
-    if not rec or rec.expires_at.replace(tzinfo=timezone.utc) < datetime.now(timezone.utc):
+    rec = db.query(RefreshToken).filter_by(token_hash=hash_token(refresh_token)).first()
+    current = datetime.now(timezone.utc)
+    if not rec or _aware(rec.expires_at) < current:
         raise HTTPException(401, "Invalid or expired refresh token")
-    rec.revoked_at = now()  # rotation: old token single-use
     user = db.get(User, rec.user_id)
     if not user or not user.is_active: raise HTTPException(401, "Invalid refresh token")
-    set_cookies(resp, db, user); db.commit()
-    return me_payload(db, user)
+
+    if rec.revoked_at is None:
+        # Normal rotation. Claim the token atomically so two in-flight
+        # requests presenting it cannot both rotate: the loser falls
+        # through to the grace path below instead of minting a second
+        # successor chain.
+        claimed = (db.query(RefreshToken)
+                   .filter_by(id=rec.id, revoked_at=None)
+                   .update({"revoked_at": current, "last_used_at": current},
+                           synchronize_session=False))
+        if claimed:
+            set_cookies(resp, db, user, request); db.commit()
+            return me_payload(db, user)
+        db.rollback(); db.expire_all()
+        rec = db.get(RefreshToken, rec.id)
+        current = datetime.now(timezone.utc)
+
+    if not _rotation_consumed(rec):
+        # Revoked deliberately (logout, session revoke, password reset).
+        raise HTTPException(401, "Invalid or expired refresh token")
+
+    # Walk the successor chain (A -> B -> C ...): alive only if it ends at
+    # a still-active token. A chain ending in logout / revoke / reset is
+    # dead — grace must not resurrect it and a stale replay must not nuke
+    # a later fresh login.
+    chain_alive = False
+    node = rec
+    for _ in range(10):
+        nxt = _successor(db, node)
+        if nxt is None:
+            break
+        if nxt.revoked_at is None:
+            chain_alive = _aware(nxt.expires_at) >= current
+            break
+        if not _rotation_consumed(nxt):
+            break
+        node = nxt
+
+    within_grace = current - _aware(rec.revoked_at) <= timedelta(
+        seconds=settings.refresh_reuse_grace_seconds)
+    if within_grace:
+        # Concurrent-tab race: another request already rotated this token
+        # and its successor session is still alive. Issue this caller its
+        # own pair (the successor's plaintext is unknowable — only its hash
+        # is stored); the shared cookie jar keeps whichever lands last and
+        # the unused sibling simply expires / can be revoked in Sessions.
+        if chain_alive:
+            audit(db, actor_id=user.id, action="auth.refresh_grace_reuse",
+                  entity_type="session", entity_id=rec.id)
+            set_cookies(resp, db, user, request); db.commit()
+            return me_payload(db, user)
+        raise HTTPException(401, "Invalid or expired refresh token")
+
+    # Reuse of a rotated token after the grace window: treat as theft.
+    # Revoke every live refresh token for the user (there is no family id,
+    # so the family is approximated by all of the user's sessions).
+    if chain_alive:
+        db.query(RefreshToken).filter_by(user_id=user.id, revoked_at=None).update(
+            {"revoked_at": current}, synchronize_session=False)
+        audit(db, actor_id=user.id, action="auth.refresh_reuse_detected",
+              entity_type="session", entity_id=rec.id)
+        db.commit()
+    raise HTTPException(401, "Invalid or expired refresh token")
 
 @router.post("/logout")
 def logout(resp: Response, db: Session = Depends(get_db), user: User = Depends(current_user)):

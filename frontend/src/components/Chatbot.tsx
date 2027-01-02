@@ -6,7 +6,7 @@ import {
   ExternalLink, History, Loader2, MessageSquarePlus, Send, ShieldAlert,
   Sparkles, Wrench, X, XCircle,
 } from "lucide-react";
-import { api, type ApiError } from "../lib/api";
+import { api, refreshSession, type ApiError } from "../lib/api";
 import {
   createSseParser, formatDuration, friendlyToolName, summarizePreview,
 } from "../lib/chat";
@@ -22,9 +22,13 @@ import {
  * pending confirmation the user approves or rejects here.
  *
  * Sends stream over SSE (…/chat/stream, …/chat/confirm/stream) so the
- * thread shows live stages + tool steps; if the stream fails before a
- * final response the plain endpoints are used as fallback (for confirm,
- * only when nothing was received yet — an approval must never replay).
+ * thread shows live stages + tool steps; if the stream fails before any
+ * SSE event arrives the plain endpoints are used as fallback — once an
+ * event/tool step was received the turn is never replayed (it may
+ * already have run tools). The raw stream fetch refreshes the session
+ * once on 401 and retries, like the api client. In-flight send/confirm
+ * are tagged with their businessId; responses landing after a business
+ * switch are dropped instead of polluting the new business's thread.
  */
 
 type ToolCallResult = {
@@ -253,6 +257,12 @@ export default function Chatbot({ businessId, businessName }: {
   const [activity, setActivity] = useState<Activity | null>(null);
   const threadRef = useRef<HTMLDivElement>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
+  // Latest business, readable from async callbacks: an in-flight
+  // send/confirm tagged with another businessId is stale and dropped.
+  const businessIdRef = useRef(businessId);
+  businessIdRef.current = businessId;
+  const isCurrent = (tagged: string | null | undefined) =>
+    tagged != null && tagged === businessIdRef.current;
 
   // Reset everything when the business context changes.
   useEffect(() => {
@@ -303,7 +313,8 @@ export default function Chatbot({ businessId, businessName }: {
     onError: e => setError({ text: errText(e), status: errStatus(e) }),
   });
 
-  const applyResponse = (res: ChatResponse) => {
+  const applyResponse = (res: ChatResponse, taggedBusinessId: string) => {
+    if (!isCurrent(taggedBusinessId)) return;
     setConversationId(res.conversation_id);
     setPending(res.pending_confirmation ?? null);
     setMessages(prev => {
@@ -318,27 +329,42 @@ export default function Chatbot({ businessId, businessName }: {
         ? prev.map(m => (m.id === msg.id ? msg : m))
         : [...prev, msg];
     });
-    void qc.invalidateQueries({ queryKey: ["chat-conversations", businessId] });
+    void qc.invalidateQueries(
+      { queryKey: ["chat-conversations", taggedBusinessId] });
   };
 
   /** Consume one SSE chat turn, mirroring stages/tool steps into activity. */
   const streamTurn = async (
-    path: string, body: unknown,
+    path: string, body: unknown, taggedBusinessId: string,
   ): Promise<ChatResponse> => {
-    setActivity({ label: "Thinking", steps: [] });
+    if (isCurrent(taggedBusinessId)) {
+      setActivity({ label: "Thinking", steps: [] });
+    }
     let receivedAny = false;
+    const postStream = () => fetch(path, {
+      method: "POST",
+      credentials: "include",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Requested-With": "XMLHttpRequest",
+        Accept: "text/event-stream",
+      },
+      body: JSON.stringify(body),
+    });
     let res: Response;
     try {
-      res = await fetch(path, {
-        method: "POST",
-        credentials: "include",
-        headers: {
-          "Content-Type": "application/json",
-          "X-Requested-With": "XMLHttpRequest",
-          Accept: "text/event-stream",
-        },
-        body: JSON.stringify(body),
-      });
+      res = await postStream();
+      if (res.status === 401) {
+        // Raw fetch bypasses the api client's refresh: an expired
+        // access token (30 min) must not kill the chat. Refresh once
+        // (single-flight in lib/api) and retry the stream POST once.
+        // A failed refresh surfaces the original 401 below.
+        try {
+          await refreshSession();
+          void res.body?.cancel().catch(() => undefined);
+          res = await postStream();
+        } catch { /* keep the original 401 response */ }
+      }
     } catch {
       throw new StreamFailure("Connection interrupted");
     }
@@ -369,6 +395,7 @@ export default function Chatbot({ businessId, businessName }: {
           || (tool && stage === "running_tool"
             ? `Running ${friendlyToolName(tool)}`
             : STAGE_LABELS[stage] ?? "Working");
+        if (!isCurrent(taggedBusinessId)) return;
         setActivity(prev => {
           const steps = [...(prev?.steps ?? [])];
           if (tool && stage === "running_tool"
@@ -386,6 +413,7 @@ export default function Chatbot({ businessId, businessName }: {
           summary: typeof ev.summary === "string" ? ev.summary : null,
           errorCode: typeof ev.error_code === "string" ? ev.error_code : null,
         };
+        if (!isCurrent(taggedBusinessId)) return;
         setActivity(prev => {
           const steps = [...(prev?.steps ?? [])];
           const idx = steps.map(s => s.tool).lastIndexOf(tool);
@@ -430,61 +458,84 @@ export default function Chatbot({ businessId, businessName }: {
     return final;
   };
 
-  /** Stream first; fall back to the plain endpoint when the stream fails
-   *  before a final response (confirm: only if nothing was received, so
-   *  an approval can never run twice). */
+  /** Stream first; fall back to the plain endpoint only when the stream
+   *  fails before ANY SSE event/tool activity arrived. After the first
+   *  event the turn may already have run tools (send) or executed the
+   *  approval (confirm), so replaying via the plain endpoint could
+   *  duplicate it — replaySafe turns false at that point. */
   const chatTurn = async (
-    streamPath: string, plainPath: string, body: unknown,
-    opts: { replaySafe: boolean },
+    taggedBusinessId: string, streamPath: string, plainPath: string,
+    body: unknown,
   ): Promise<ChatResponse> => {
     try {
-      return await streamTurn(streamPath, body);
+      return await streamTurn(streamPath, body, taggedBusinessId);
     } catch (e) {
       const failure = e instanceof StreamFailure ? e : null;
-      if (failure?.definitive || (!opts.replaySafe && failure?.receivedAny)) {
-        throw e;
+      const replaySafe = !failure?.receivedAny;
+      if (failure?.definitive || !replaySafe) throw e;
+      if (isCurrent(taggedBusinessId)) {
+        setActivity(prev => ({
+          label: "Still working", steps: prev?.steps ?? [],
+        }));
       }
-      setActivity(prev => ({
-        label: "Still working", steps: prev?.steps ?? [],
-      }));
       return api.post<ChatResponse>(plainPath, body);
     }
   };
 
   const send = useMutation({
-    mutationFn: (text: string) => {
+    mutationFn: (vars: { text: string; businessId: string;
+                          conversationId: string | null }) => {
       const body = {
-        message: text,
-        ...(conversationId ? { conversation_id: conversationId } : {}),
+        message: vars.text,
+        ...(vars.conversationId
+          ? { conversation_id: vars.conversationId } : {}),
       };
       return chatTurn(
-        `/api/v1/businesses/${businessId}/chat/stream`,
-        `/api/v1/businesses/${businessId}/chat`, body, { replaySafe: true });
+        vars.businessId,
+        `/api/v1/businesses/${vars.businessId}/chat/stream`,
+        `/api/v1/businesses/${vars.businessId}/chat`, body);
     },
-    onSuccess: res => { setError(null); applyResponse(res); },
-    onError: (e, text) => {
+    onSuccess: (res, vars) => {
+      if (!isCurrent(vars.businessId)) return;  // switched meanwhile
+      setError(null); applyResponse(res, vars.businessId);
+    },
+    onError: (e, vars) => {
+      if (!isCurrent(vars.businessId)) return;
       // Restore the draft and drop the optimistic bubble so nothing looks sent.
-      setDraft(text);
+      setDraft(vars.text);
       setMessages(prev => prev.filter(m => !m.id.startsWith("local-")));
       setError({ text: errText(e), status: errStatus(e) });
     },
-    onSettled: () => setActivity(null),
+    onSettled: (_data, _e, vars) => {
+      if (isCurrent(vars.businessId)) setActivity(null);
+    },
   });
 
   const confirm = useMutation({
-    mutationFn: (approve: boolean) => {
+    mutationFn: (vars: { approve: boolean; businessId: string;
+                          pendingId: string | undefined;
+                          conversationId: string | null }) => {
       const body = {
-        id: pending?.id, approve,
-        ...(conversationId ? { conversation_id: conversationId } : {}),
+        id: vars.pendingId, approve: vars.approve,
+        ...(vars.conversationId
+          ? { conversation_id: vars.conversationId } : {}),
       };
       return chatTurn(
-        `/api/v1/businesses/${businessId}/chat/confirm/stream`,
-        `/api/v1/businesses/${businessId}/chat/confirm`, body,
-        { replaySafe: false });
+        vars.businessId,
+        `/api/v1/businesses/${vars.businessId}/chat/confirm/stream`,
+        `/api/v1/businesses/${vars.businessId}/chat/confirm`, body);
     },
-    onSuccess: res => { setError(null); applyResponse(res); },
-    onError: e => setError({ text: errText(e), status: errStatus(e) }),
-    onSettled: () => setActivity(null),
+    onSuccess: (res, vars) => {
+      if (!isCurrent(vars.businessId)) return;
+      setError(null); applyResponse(res, vars.businessId);
+    },
+    onError: (e, vars) => {
+      if (!isCurrent(vars.businessId)) return;
+      setError({ text: errText(e), status: errStatus(e) });
+    },
+    onSettled: (_data, _e, vars) => {
+      if (isCurrent(vars.businessId)) setActivity(null);
+    },
   });
 
   const busy = send.isPending || confirm.isPending || loadConversation.isPending;
@@ -498,7 +549,7 @@ export default function Chatbot({ businessId, businessName }: {
       id: `local-${Date.now()}`, role: "user", content: text,
       created_at: new Date().toISOString(),
     }]);
-    send.mutate(text);
+    send.mutate({ text, businessId, conversationId });
   };
 
   const newChat = () => {
@@ -760,14 +811,18 @@ export default function Chatbot({ businessId, businessName }: {
                   )}
                   <div className="mt-3 flex flex-wrap gap-2">
                     <button type="button" disabled={confirm.isPending}
-                      onClick={() => confirm.mutate(true)}
+                      onClick={() => businessId && confirm.mutate({
+                        approve: true, businessId,
+                        pendingId: pending.id, conversationId })}
                       className="btn-primary inline-flex items-center gap-1.5 disabled:opacity-50">
                       {confirm.isPending
                         ? <Loader2 size={15} className="animate-spin" />
                         : <Check size={15} />} Approve and run
                     </button>
                     <button type="button" disabled={confirm.isPending}
-                      onClick={() => confirm.mutate(false)}
+                      onClick={() => businessId && confirm.mutate({
+                        approve: false, businessId,
+                        pendingId: pending.id, conversationId })}
                       className="btn-ghost inline-flex items-center gap-1.5 disabled:opacity-50">
                       <X size={15} /> Reject
                     </button>

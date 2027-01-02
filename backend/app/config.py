@@ -14,6 +14,10 @@ class Settings(BaseSettings):
     cookie_secure: bool = False
     access_token_minutes: int = 30
     refresh_token_days: int = 7
+    # Concurrent tabs can present the same refresh token while a rotation is
+    # in flight; replays of a just-rotated token inside this window are
+    # treated as that race, not theft (see routers/auth.py refresh).
+    refresh_reuse_grace_seconds: int = 60
     smtp_host: str = ""
     smtp_port: int = 1025
     smtp_from: str = "crm@localhost"
