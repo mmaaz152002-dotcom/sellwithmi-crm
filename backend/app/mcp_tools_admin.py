@@ -855,12 +855,12 @@ _reg("crm_email_connections_status", "admin", "email.accounts.manage",
 
 
 # ================================================================ LLM settings
-_LLM_GLOBAL_FIELDS = {"default_model", "task_configs",
+_LLM_GLOBAL_FIELDS = {"default_model", "fallback_model", "task_configs",
                       "budget_alert_percent"}
 _LLM_BUSINESS_FIELDS = {"enabled", "monthly_budget_microusd",
                         "auto_classify", "suggested_replies",
                         "model_overrides", "task_configs",
-                        "budget_alert_percent"}
+                        "budget_alert_percent", "fallback_model"}
 
 
 def _llm_plan(ctx, args):
@@ -896,6 +896,13 @@ def _llm_plan(ctx, args):
             raise _bad("default_model must be a string of at most "
                        "160 chars or null")
         changes["default_model"] = (value or "").strip() or None
+    if "fallback_model" in provided:
+        value = args["fallback_model"]
+        if value is not None and (not isinstance(value, str)
+                                  or len(value.strip()) > 160):
+            raise _bad("fallback_model must be a string of at most "
+                       "160 chars or null")
+        changes["fallback_model"] = (value or "").strip() or None
     if "task_configs" in provided:
         raw = _obj(args, "task_configs")
         try:
@@ -934,6 +941,7 @@ def _llm_current(ctx, plan):
     if plan["target"] == "global":
         row = ai_service.get_global_settings(ctx.db)
         return {"default_model": row.default_model,
+                "fallback_model": row.fallback_model,
                 "task_configs": ai_service.parsed_task_configs(row),
                 "budget_alert_percent": row.budget_alert_percent}
     row = ai_service.get_ai_settings(ctx.db, plan["business_id"])
@@ -943,7 +951,8 @@ def _llm_current(ctx, plan):
             "suggested_replies": row.suggested_replies,
             "model_overrides": json.loads(row.model_overrides or "{}"),
             "task_configs": ai_service.parsed_task_configs(row),
-            "budget_alert_percent": row.budget_alert_percent}
+            "budget_alert_percent": row.budget_alert_percent,
+            "fallback_model": row.fallback_model}
 
 
 def _llm_preview(ctx, args):
@@ -1006,6 +1015,12 @@ _reg("crm_llm_settings", "admin", "ai.view",
       "target": {"type": "string", "enum": ["global", "business"]},
       "default_model": _s("Global default model id (global update; "
                           "null clears)."),
+      "fallback_model": _s("Global fallback model id tried after "
+                           "primary + per-task fallback on provider/"
+                           "429/5xx/timeout/model/invalid-output "
+                           "failure, never auth/budget (global update; "
+                           "business update = per-business override; "
+                           "null clears)."),
       "task_configs": {"type": "object",
                        "description": "Per-task {model, fallback_model, "
                                       "temperature, max_tokens, "

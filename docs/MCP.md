@@ -632,7 +632,7 @@ and deactivates (existing bookings kept).
 | `crm_list_users` | R | users.manage | admin-only | Team members + per-business roles + pending invites. *"Who has finance access?"* |
 | `crm_manage_user_role` | W | users.manage | admin-only | Invite user, change role, remove membership. *"Make Sara sales in Sellwithmi only."* |
 | `crm_email_connections_status` | R/W | email.accounts.manage | admin-only | System/campaign/inbox identities: purpose, assignments, coverage, health — **never credentials/usernames**; `dns_check` + `test_connection` actions. *"Is campaign sending set up for Khutbif?"* |
-| `crm_llm_settings` | R/W | ai.view / ai.manage | admin-only | Global + per-business per-task models, budget cap/usage; OpenRouter key never shown/settable. *"What model runs classification? Raise budget to $20."* |
+| `crm_llm_settings` | R/W | ai.view / ai.manage | admin-only | Global + per-business per-task models, global fallback model (+ business override), budget cap/usage; OpenRouter key never shown/settable. *"What model runs classification? Raise budget to $20."* |
 | `crm_api_keys_status` | R | api_keys.manage | admin-only | Key metadata: prefix, scopes, expiry, last used — never the secret/hash. *"Which API keys are active?"* |
 | `crm_manage_api_key` | W | api_keys.manage | admin-only | Create/rotate/revoke; scopes capped by caller role; **new key shown exactly once** in the confirmed result. *"Revoke the old sync key."* |
 | `crm_webhooks_status` | R/W | api_keys.manage | admin-only | Webhooks + delivery summary/failures; create/update/delete/rotate-secret, new signing secret shown exactly once. *"Are webhooks delivering?"* |

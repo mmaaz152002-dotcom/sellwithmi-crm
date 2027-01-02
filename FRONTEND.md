@@ -170,6 +170,11 @@ Define once as CSS variables + Tailwind theme. Never hard-code hex in components
   priority, subtasks, comments/@mentions, time tracking. Same card/badge rules.
 - Automations: node/list builder, trigger→condition→action→delay, run log,
   test mode, pause/resume; errors visible, never silently swallowed.
+- Settings → LLM: global fallback model picker (catalog pricing) +
+  per-business override, plain-language chain explanation
+  (primary → task fallback → global fallback; never auth/budget),
+  Test fallback model button, effective chain (↳/↳↳) per task,
+  usage log shows answering model + fallback-from/reason.
 - Settings: grouped by category (business, team/roles, email accounts,
   API keys/webhooks, AI/OpenRouter model settings, billing), destructive
   actions clearly separated, unsaved-changes indicator.

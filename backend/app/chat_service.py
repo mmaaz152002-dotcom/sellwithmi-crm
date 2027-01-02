@@ -194,8 +194,18 @@ def _run_loop(db, caller, conv, usage_acc, tool_results, on_event=None) -> dict:
         messages = _history_messages(db, conv)
         result = ai_service.call_chat_tools(
             db, conv.business_id, caller.user_id, messages, definitions,
-            task="copilot")
+            task="copilot",
+            on_fallback=lambda failed, nxt, reason: _emit(on_event, {
+                "type": "status", "stage": "fallback",
+                "label": f"{failed} unavailable ({reason.replace('_', ' ')}), "
+                         f"trying fallback {nxt}…",
+                "model": nxt, "fallback_from": failed,
+                "fallback_reason": reason}))
         usage_acc["model"] = result["model"]
+        if result.get("fallback_used"):
+            usage_acc["fallback_used"] = True
+            usage_acc["fallback_from"] = result.get("fallback_from")
+            usage_acc["fallback_reason"] = result.get("fallback_reason")
         for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
             usage_acc[key] += result["usage"][key]
         usage_acc["cost_microusd"] += result["cost_microusd"]

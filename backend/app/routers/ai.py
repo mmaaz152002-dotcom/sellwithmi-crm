@@ -47,10 +47,12 @@ class SettingsPatch(BaseModel):
     model_overrides: dict[str, str] | None = None
     task_configs: dict[str, TaskConfig] | None = None
     budget_alert_percent: int | None = Field(default=None, ge=0, le=100)
+    fallback_model: str | None = Field(default=None, max_length=160)
 
 
 class GlobalSettingsPatch(BaseModel):
     default_model: str | None = Field(default=None, max_length=160)
+    fallback_model: str | None = Field(default=None, max_length=160)
     task_configs: dict[str, TaskConfig] | None = None
     budget_alert_percent: int | None = Field(default=None, ge=0, le=100)
 
@@ -108,6 +110,9 @@ def _settings_out(db, business_id):
         "budget_alert": budget["budget_alert"],
         "auto_classify": row.auto_classify,
         "suggested_replies": row.suggested_replies,
+        "fallback_model": row.fallback_model,
+        "effective_fallback_model": ai_service.resolve_task_config(
+            db, business_id, "copilot")["global_fallback_model"],
         "tasks": ai_service.task_catalog(),
         "models": {task: ai_service.model_for(db, business_id, task)
                    for task in ai_service.TASKS},
@@ -129,6 +134,7 @@ def _global_settings_out(db):
         "configured": ai_service.is_configured(),
         "key_present": ai_service.is_configured(),  # boolean only, never key
         "default_model": row.default_model,
+        "fallback_model": row.fallback_model,
         "task_configs": ai_service.parsed_task_configs(row),
         "budget_alert_percent": row.budget_alert_percent,
         "tasks": ai_service.task_catalog(),
@@ -178,6 +184,9 @@ def patch_global_settings(body: GlobalSettingsPatch,
     if "default_model" in body.model_fields_set:
         row.default_model = (body.default_model or "").strip() or None
         changed.append("default_model")
+    if "fallback_model" in body.model_fields_set:
+        row.fallback_model = (body.fallback_model or "").strip() or None
+        changed.append("fallback_model")
     if "task_configs" in body.model_fields_set:
         row.task_configs = json.dumps(_clean_task_configs(body.task_configs))
         changed.append("task_configs")
@@ -243,6 +252,9 @@ def patch_settings(business_id: str, body: SettingsPatch,
     if "budget_alert_percent" in body.model_fields_set:
         row.budget_alert_percent = body.budget_alert_percent
         changed.append("budget_alert_percent")
+    if "fallback_model" in body.model_fields_set:
+        row.fallback_model = (body.fallback_model or "").strip() or None
+        changed.append("fallback_model")
     audit(db, business_id=business_id, actor_id=m.user_id,
           action="ai.settings_update", entity_type="ai_settings",
           entity_id=row.id, details={"fields": changed})
@@ -292,7 +304,9 @@ def usage(business_id: str, limit: int = 50,
                       "completion_tokens": r.completion_tokens,
                       "total_tokens": r.total_tokens,
                       "cost_microusd": r.cost_microusd, "status": r.status,
-                      "latency_ms": r.latency_ms,
+                      "latency_ms": r.latency_ms, "error": r.error,
+                      "fallback_from": r.fallback_from,
+                      "fallback_reason": r.fallback_reason,
                       "created_at": r.created_at.isoformat()
                       if r.created_at else None} for r in rows]}
 
@@ -356,6 +370,22 @@ def test_task(business_id: str, body: TestTaskBody,
         raise HTTPException(422, f"Unknown AI task: {body.task}")
     return _run(db, lambda: ai_service.test_task(
         db, business_id, m.user_id, body.task, body.prompt))
+
+
+class TestModelBody(BaseModel):
+    model: str = Field(min_length=1, max_length=160)
+    prompt: str = Field(
+        default="Reply with one short sentence confirming you are working.",
+        max_length=4000)
+
+
+@router.post("/api/v1/businesses/{business_id}/ai/test-model")
+def test_model(business_id: str, body: TestModelBody,
+               m: Membership = Depends(require_permission("ai.manage")),
+               db: Session = Depends(get_db)):
+    """Test one exact model (e.g. global fallback), no chain."""
+    return _run(db, lambda: ai_service.test_model(
+        db, business_id, m.user_id, body.model, body.prompt))
 
 
 @router.post("/api/v1/businesses/{business_id}/ai/rejection-summary")

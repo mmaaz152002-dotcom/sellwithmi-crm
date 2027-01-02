@@ -226,10 +226,13 @@ def resolve_task_config(db, business_id, task) -> dict:
     global_row = get_global_settings(db)
     global_cfg = parsed_task_configs(global_row).get(task, {})
     business_cfg, overrides = {}, {}
+    business_fallback = None
     if business_id:
         row = get_ai_settings(db, business_id)
         business_cfg = parsed_task_configs(row).get(task, {})
         overrides = _loads_dict(row.model_overrides)
+        business_fallback = (getattr(row, "fallback_model", None)
+                             or "").strip() or None
     model, source = None, None
     legacy = overrides.get(task)
     for candidate, src in (
@@ -252,8 +255,16 @@ def resolve_task_config(db, business_id, task) -> dict:
             return global_cfg[field]
         return default
 
+    global_fallback = business_fallback or (
+        (getattr(global_row, "fallback_model", None) or "").strip() or None)
     return {"task": task, "model": model, "model_source": source,
             "fallback_model": pick("fallback_model"),
+            "global_fallback_model": global_fallback,
+            "global_fallback_source": (
+                "business_override" if business_fallback
+                else "global" if global_fallback else None),
+            "model_chain": model_chain(model, pick("fallback_model"),
+                                       global_fallback),
             "temperature": pick("temperature", DEFAULT_TEMPERATURE),
             "max_tokens": pick("max_tokens"),
             "enabled": pick("enabled", True)}
@@ -262,6 +273,78 @@ def resolve_task_config(db, business_id, task) -> dict:
 def effective_task_configs(db, business_id) -> dict:
     return {task: resolve_task_config(db, business_id, task)
             for task in TASKS}
+
+
+MAX_MODEL_ATTEMPTS = 3
+
+
+def model_chain(primary, task_fallback=None, global_fallback=None) -> list:
+    """primary -> per-task fallback -> global fallback, deduped in order,
+    bounded to MAX_MODEL_ATTEMPTS distinct models."""
+    chain = []
+    for model in (primary, task_fallback, global_fallback):
+        model = (model or "").strip() if isinstance(model, str) else model
+        if model and model not in chain:
+            chain.append(model)
+    return chain[:MAX_MODEL_ATTEMPTS]
+
+
+def _provider_status(exc) -> int | None:
+    """HTTP status from httpx errors / injected fakes, if present."""
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    if status is None:
+        status = getattr(exc, "status_code", None) or getattr(
+            exc, "status", None)
+    return status if isinstance(status, int) else None
+
+
+def classify_provider_failure(exc) -> tuple[bool, str]:
+    """(fallback_eligible, reason). Auth (401/403) and payment/budget
+    (402) failures never fall back: another model cannot fix a bad key
+    or an empty balance, and retrying would only hide the real problem.
+    429/5xx/timeout/network/model-unavailable (404) do fall back."""
+    status = _provider_status(exc)
+    name = type(exc).__name__.lower()
+    text = str(exc).lower()
+    if status in (401, 403) or "unauthorized" in text or "invalid api key" in text:
+        return False, "provider_auth"
+    if status == 402 or "insufficient" in text and "credit" in text:
+        return False, "provider_budget"
+    if status == 429 or "rate limit" in text or "rate_limit" in text:
+        return True, "provider_429"
+    if status == 404 or "model not found" in text or "no endpoints" in text \
+            or "model unavailable" in text or "not a valid model" in text:
+        return True, "model_unavailable"
+    if status in (408, 504) or "timeout" in name or "timed out" in text:
+        return True, "timeout"
+    if status is not None and status >= 500:
+        return True, "provider_5xx"
+    if status is not None and 400 <= status < 500:
+        # Other 4xx (bad request etc.): a different model may accept it.
+        return True, "provider_4xx"
+    return True, "provider_error"
+
+
+def _response_error(response):
+    """OpenRouter can return HTTP 200 with an error object; normalize it
+    to (eligible, reason, message) or None."""
+    if not isinstance(response, dict):
+        return None
+    err = response.get("error")
+    if not err:
+        return None
+    if isinstance(err, dict):
+        code = err.get("code")
+        message = str(err.get("message") or "provider error")
+    else:
+        code, message = None, str(err)
+    class _E(Exception):
+        pass
+    exc = _E(message)
+    if isinstance(code, int):
+        exc.status_code = code
+    eligible, reason = classify_provider_failure(exc)
+    return eligible, reason, message
 
 
 def model_for(db, business_id, task) -> str:
@@ -341,7 +424,7 @@ def _auth_headers():
 
 
 def _log(db, business_id, user_id, task, model, usage, status, latency_ms,
-         error=None):
+         error=None, fallback_from=None, fallback_reason=None):
     usage = usage or {}
     prompt = int(usage.get("prompt_tokens") or 0)
     completion = int(usage.get("completion_tokens") or 0)
@@ -356,7 +439,9 @@ def _log(db, business_id, user_id, task, model, usage, status, latency_ms,
                       completion_tokens=completion, total_tokens=total,
                       cost_microusd=cost_micro, status=status,
                       latency_ms=latency_ms,
-                      error=(str(error)[:300] if error else None)))
+                      error=(str(error)[:300] if error else None),
+                      fallback_from=fallback_from,
+                      fallback_reason=fallback_reason))
     db.flush()
     return cost_micro
 
@@ -383,14 +468,17 @@ def _extract_json(content: str):
 
 
 class _CallFailure(Exception):
-    """One model exhausted transport retries / repair retry."""
-    def __init__(self, kind, error):
+    """One model exhausted transport retries / repair retry.
+    fallback_eligible=False for auth/budget failures (chain stops)."""
+    def __init__(self, kind, error, reason=None, eligible=True):
         super().__init__(kind)
         self.kind, self.error = kind, error
+        self.reason = reason or kind
+        self.fallback_eligible = eligible
 
 
 def _call_model(db, business_id, user_id, task, model, config, messages,
-                schema, meta):
+                schema, meta, fallback_from=None, fallback_reason=None):
     """Initial call + one repair retry on a single model. Raises
     _CallFailure('transport'|'invalid_output') when exhausted."""
     cfg = get_settings()
@@ -412,15 +500,29 @@ def _call_model(db, business_id, user_id, task, model, config, messages,
                 break
             except Exception as exc:  # network/HTTP; never log key/prompt
                 transport_error = exc
-                if retry < cfg.ai_max_retries:
+                eligible, _reason = classify_provider_failure(exc)
+                if eligible and retry < cfg.ai_max_retries:
                     time.sleep(min(0.5 * (2 ** retry), 2.0))
+                else:
+                    break
         latency = int((time.monotonic() - started) * 1000)
         meta["latency_ms"] += latency
         if transport_error is not None:
+            eligible, reason = classify_provider_failure(transport_error)
             meta["cost_microusd"] += _log(
                 db, business_id, user_id, task, model, {}, "error", latency,
-                type(transport_error).__name__)
-            raise _CallFailure("transport", transport_error)
+                f"{reason}: {type(transport_error).__name__}")
+            raise _CallFailure("transport", transport_error,
+                               reason=reason, eligible=eligible)
+        resp_err = _response_error(response)
+        if resp_err is not None:
+            eligible, reason, message = resp_err
+            meta["cost_microusd"] += _log(
+                db, business_id, user_id, task, model,
+                response.get("usage") or {}, "error", latency,
+                f"{reason}: {message}")
+            raise _CallFailure("transport", AiError(message),
+                               reason=reason, eligible=eligible)
         usage = response.get("usage") if isinstance(response, dict) else {}
         try:
             content = response["choices"][0]["message"]["content"]
@@ -441,9 +543,11 @@ def _call_model(db, business_id, user_id, task, model, config, messages,
                      f"Reply with ONLY a JSON object matching: "
                      f"{json.dumps(schema.model_json_schema())[:3000]}"}]
                 continue
-            raise _CallFailure("invalid_output", exc)
-        meta["cost_microusd"] += _log(db, business_id, user_id, task, model,
-                                      usage, "ok", latency)
+            raise _CallFailure("invalid_output", exc,
+                               reason="invalid_output")
+        meta["cost_microusd"] += _log(
+            db, business_id, user_id, task, model, usage, "ok", latency,
+            fallback_from=fallback_from, fallback_reason=fallback_reason)
         if latency >= 10000:  # slow external call worth an admin warning
             log_warning(db, source="ai",
                         message=f"Slow AI call task={task} model={model} "
@@ -468,32 +572,50 @@ def call_ai_with_meta(db, business_id, user_id, task, user_prompt,
     messages = [{"role": "system", "content": SYSTEM_GUARD},
                 {"role": "user", "content": user_prompt}]
     meta = {"task": task, "model": config["model"], "latency_ms": 0,
-            "cost_microusd": 0, "fallback_used": False}
-    models = [config["model"]]
-    fallback = config.get("fallback_model")
-    if fallback and fallback != config["model"]:
-        models.append(fallback)
+            "cost_microusd": 0, "fallback_used": False,
+            "fallback_from": None, "fallback_reason": None,
+            "model_chain": config["model_chain"], "attempts": []}
+    models = config["model_chain"]
     failure = None
+    prev_model, prev_reason = None, None
     for index, model in enumerate(models):
         try:
-            result = _call_model(db, business_id, user_id, task, model,
-                                 config, messages, schema, meta)
+            result = _call_model(
+                db, business_id, user_id, task, model, config, messages,
+                schema, meta,
+                fallback_from=prev_model if index else None,
+                fallback_reason=prev_reason if index else None)
             meta["model"] = model
             meta["fallback_used"] = index > 0
+            meta["fallback_from"] = prev_model if index else None
+            meta["fallback_reason"] = prev_reason if index else None
+            meta["attempts"].append({"model": model, "status": "ok"})
             return result, meta
         except _CallFailure as exc:
             failure = exc
+            meta["attempts"].append({"model": model, "status": "error",
+                                     "reason": exc.reason})
+            if not exc.fallback_eligible:
+                break  # auth/budget: another model cannot fix this
             if index + 1 < len(models):
                 log_warning(db, source="ai",
-                            message=f"AI primary model failed "
+                            message=f"AI model failed "
                                     f"(task={task}, model={model}, "
-                                    f"{exc.kind}); trying fallback "
+                                    f"{exc.reason}); trying fallback "
                                     f"{models[index + 1]}",
                             business_id=business_id, user_id=user_id,
                             context={"task": task, "model": model,
                                      "fallback_model": models[index + 1],
-                                     "failure": exc.kind})
-    model = models[-1]
+                                     "failure": exc.kind,
+                                     "reason": exc.reason})
+            prev_model, prev_reason = model, exc.reason
+    model = meta["attempts"][-1]["model"] if meta["attempts"] else models[-1]
+    if failure.reason == "provider_auth":
+        raise AiError("AI provider authentication failed: check "
+                      "OPENROUTER_API_KEY in backend .env")
+    if failure.reason == "provider_budget":
+        raise AiBudgetExceeded(
+            "OpenRouter account has insufficient credits")
     if failure.kind == "transport":
         log_system_event(db, level="error", source="ai",
                          message=f"AI provider request failed "
@@ -520,14 +642,52 @@ def has_transport() -> bool:
     return _TRANSPORT is not None
 
 
+def _parse_tool_calls(message):
+    """Strict tool-call parsing: malformed calls raise ValueError so the
+    fallback chain can try another model instead of executing garbage."""
+    raw = message.get("tool_calls")
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise ValueError("tool_calls is not a list")
+    tool_calls = []
+    for call in raw:
+        if not isinstance(call, dict):
+            raise ValueError("tool call is not an object")
+        fn = call.get("function")
+        if not isinstance(fn, dict) or not str(fn.get("name") or "").strip():
+            raise ValueError("tool call missing function name")
+        raw_args = fn.get("arguments")
+        if isinstance(raw_args, str):
+            try:
+                arguments = json.loads(raw_args) if raw_args.strip() else {}
+            except ValueError:
+                raise ValueError("tool call arguments are not valid JSON")
+        elif isinstance(raw_args, dict):
+            arguments = raw_args
+        elif raw_args is None:
+            arguments = {}
+        else:
+            raise ValueError("tool call arguments invalid")
+        if not isinstance(arguments, dict):
+            raise ValueError("tool call arguments not an object")
+        tool_calls.append({
+            "id": str(call.get("id") or f"call_{len(tool_calls)}"),
+            "name": str(fn["name"]).strip(), "arguments": arguments})
+    return tool_calls
+
+
 def call_chat_tools(db, business_id, user_id, messages, tools,
-                    task="copilot"):
+                    task="copilot", on_fallback=None):
     """Tool-calling chat completion (chatbot). Same limits/budget/usage
-    logging as structured calls; payload carries `tools` and the response
-    may carry `tool_calls`. Fallback model tried once on transport
-    failure. Returns {content, tool_calls:[{id,name,arguments:dict}],
-    model, usage:{prompt_tokens,completion_tokens,total_tokens},
-    cost_microusd, latency_ms, fallback_used}. Caller commits."""
+    logging as structured calls. Model chain: primary -> per-task
+    fallback -> global fallback (deduped, bounded), tried on provider
+    error/429/5xx/timeout/model-unavailable/invalid tool-call response;
+    never on auth/budget errors. Fallback happens inside this call,
+    before any tool executes, so a streamed turn can never duplicate
+    tool side-effects. Returns {content, tool_calls, model, usage,
+    cost_microusd, latency_ms, fallback_used, fallback_from,
+    fallback_reason, model_chain, attempts}. Caller commits."""
     _check_limits(db, business_id, user_id)
     config = resolve_task_config(db, business_id, task)
     if not config["enabled"]:
@@ -535,11 +695,10 @@ def call_chat_tools(db, business_id, user_id, messages, tools,
     cfg = get_settings()
     transport = _TRANSPORT or _default_transport
     headers = _auth_headers()
-    models = [config["model"]]
-    fallback = config.get("fallback_model")
-    if fallback and fallback != config["model"]:
-        models.append(fallback)
-    last_error = None
+    models = config["model_chain"]
+    attempts = []
+    prev_model, prev_reason = None, None
+    last_error, last_reason = None, None
     for index, model in enumerate(models):
         payload = {"model": model, "messages": messages,
                    "temperature": config["temperature"]}
@@ -557,59 +716,97 @@ def call_chat_tools(db, business_id, user_id, messages, tools,
                 break
             except Exception as exc:  # never log key/prompt
                 transport_error = exc
-                if retry < cfg.ai_max_retries:
+                eligible, _r = classify_provider_failure(exc)
+                if eligible and retry < cfg.ai_max_retries:
                     time.sleep(min(0.5 * (2 ** retry), 2.0))
+                else:
+                    break
         latency = int((time.monotonic() - started) * 1000)
+        failure = None  # (reason, eligible, error)
         if transport_error is not None:
+            eligible, reason = classify_provider_failure(transport_error)
+            failure = (reason, eligible, transport_error)
             _log(db, business_id, user_id, task, model, {}, "error",
-                 latency, type(transport_error).__name__)
-            last_error = transport_error
-            continue
-        usage = response.get("usage") if isinstance(response, dict) else {}
-        try:
-            message = response["choices"][0]["message"]
-        except (KeyError, IndexError, TypeError) as exc:
-            _log(db, business_id, user_id, task, model, usage,
-                 "invalid_output", latency, type(exc).__name__)
-            raise AiError("AI returned an invalid chat response")
-        cost = _log(db, business_id, user_id, task, model, usage, "ok",
-                    latency)
-        tool_calls = []
-        for call in message.get("tool_calls") or []:
-            fn = (call or {}).get("function") or {}
-            raw_args = fn.get("arguments")
-            if isinstance(raw_args, str):
-                try:
-                    arguments = json.loads(raw_args) if raw_args else {}
-                except ValueError:
-                    arguments = {}
-            elif isinstance(raw_args, dict):
-                arguments = raw_args
+                 latency, f"{reason}: {type(transport_error).__name__}")
+        else:
+            usage = response.get("usage") if isinstance(response, dict) else {}
+            resp_err = _response_error(response)
+            if resp_err is not None:
+                eligible, reason, message = resp_err
+                failure = (reason, eligible, AiError(message))
+                _log(db, business_id, user_id, task, model, usage or {},
+                     "error", latency, f"{reason}: {message}")
             else:
-                arguments = {}
-            if not isinstance(arguments, dict):
-                arguments = {}
-            tool_calls.append({
-                "id": str(call.get("id") or f"call_{len(tool_calls)}"),
-                "name": str(fn.get("name") or ""),
-                "arguments": arguments})
-        usage = usage or {}
-        return {"content": message.get("content") or "",
-                "tool_calls": tool_calls, "model": model,
-                "usage": {
-                    "prompt_tokens": int(usage.get("prompt_tokens") or 0),
-                    "completion_tokens": int(
-                        usage.get("completion_tokens") or 0),
-                    "total_tokens": int(usage.get("total_tokens") or 0)},
-                "cost_microusd": cost, "latency_ms": latency,
-                "fallback_used": index > 0}
+                try:
+                    message = response["choices"][0]["message"]
+                    if not isinstance(message, dict):
+                        raise ValueError("message not an object")
+                    tool_calls = _parse_tool_calls(message)
+                    content = message.get("content") or ""
+                    if not tool_calls and not str(content).strip():
+                        raise ValueError("empty chat response")
+                except (KeyError, IndexError, TypeError, ValueError) as exc:
+                    reason = ("invalid_tool_call"
+                              if "tool" in str(exc) else "invalid_output")
+                    failure = (reason, True, exc)
+                    _log(db, business_id, user_id, task, model, usage or {},
+                         "invalid_output", latency,
+                         f"{reason}: {type(exc).__name__}")
+                else:
+                    cost = _log(
+                        db, business_id, user_id, task, model, usage or {},
+                        "ok", latency,
+                        fallback_from=prev_model if index else None,
+                        fallback_reason=prev_reason if index else None)
+                    attempts.append({"model": model, "status": "ok"})
+                    usage = usage or {}
+                    return {"content": content, "tool_calls": tool_calls,
+                            "model": model,
+                            "usage": {
+                                "prompt_tokens": int(usage.get("prompt_tokens") or 0),
+                                "completion_tokens": int(usage.get("completion_tokens") or 0),
+                                "total_tokens": int(usage.get("total_tokens") or 0)},
+                            "cost_microusd": cost, "latency_ms": latency,
+                            "fallback_used": index > 0,
+                            "fallback_from": prev_model if index else None,
+                            "fallback_reason": prev_reason if index else None,
+                            "model_chain": models, "attempts": attempts}
+        reason, eligible, error = failure
+        attempts.append({"model": model, "status": "error",
+                         "reason": reason})
+        last_error, last_reason = error, reason
+        if not eligible:
+            break
+        if index + 1 < len(models):
+            log_warning(db, source="ai",
+                        message=f"AI chat model failed (task={task}, "
+                                f"model={model}, {reason}); trying "
+                                f"fallback {models[index + 1]}",
+                        business_id=business_id, user_id=user_id,
+                        context={"task": task, "model": model,
+                                 "fallback_model": models[index + 1],
+                                 "reason": reason})
+            if on_fallback:
+                try:
+                    on_fallback(model, models[index + 1], reason)
+                except Exception:
+                    pass
+        prev_model, prev_reason = model, reason
+    if last_reason == "provider_auth":
+        raise AiError("AI provider authentication failed: check "
+                      "OPENROUTER_API_KEY in backend .env")
+    if last_reason == "provider_budget":
+        raise AiBudgetExceeded(
+            "OpenRouter account has insufficient credits")
     log_system_event(db, level="error", source="ai",
                      message=f"AI chat request failed (task={task}): "
                              f"{last_error}",
                      exc=last_error, business_id=business_id,
-                     user_id=user_id, context={"task": task})
+                     user_id=user_id, context={"task": task,
+                                               "attempts": attempts})
+    if last_reason in ("invalid_tool_call", "invalid_output"):
+        raise AiError("AI returned an invalid chat response")
     raise AiError("AI provider request failed")
-
 
 def call_ai(db, business_id, user_id, task, user_prompt, schema: type[BaseModel]):
     """Structured call with retry/backoff + one repair retry. Returns schema."""
@@ -998,7 +1195,43 @@ def test_task(db, business_id, user_id, task, prompt) -> dict:
     return {"task": task, "output": result.output, "model": meta["model"],
             "latency_ms": meta["latency_ms"],
             "cost_microusd": meta["cost_microusd"],
-            "fallback_used": meta["fallback_used"]}
+            "fallback_used": meta["fallback_used"],
+            "fallback_from": meta.get("fallback_from"),
+            "fallback_reason": meta.get("fallback_reason"),
+            "model_chain": meta.get("model_chain"),
+            "attempts": meta.get("attempts")}
+
+
+def test_model(db, business_id, user_id, model, prompt) -> dict:
+    """One test call against a specific model (e.g. the global fallback),
+    bypassing the chain so the result proves that exact model answers.
+    Counts toward usage/budget like a task test."""
+    model = (model or "").strip()
+    if not model or len(model) > 160:
+        raise ValueError("model is required (max 160 chars)")
+    _check_limits(db, business_id, user_id)
+    config = {"temperature": DEFAULT_TEMPERATURE, "max_tokens": 500}
+    meta = {"latency_ms": 0, "cost_microusd": 0}
+    messages = [{"role": "system", "content": SYSTEM_GUARD},
+                {"role": "user", "content":
+                 "Respond to the test prompt. Return JSON with a single "
+                 "'output' string containing your reply.\n"
+                 + untrusted("test_prompt", str(prompt)[:4000])}]
+    try:
+        result = _call_model(db, business_id, user_id, "copilot", model,
+                             config, messages, TestTaskOutput, meta)
+    except _CallFailure as exc:
+        if exc.reason == "provider_auth":
+            raise AiError("AI provider authentication failed: check "
+                          "OPENROUTER_API_KEY in backend .env")
+        if exc.reason == "provider_budget":
+            raise AiBudgetExceeded(
+                "OpenRouter account has insufficient credits")
+        raise AiError(f"Model test failed ({exc.reason})")
+    return {"model": model, "output": result.output,
+            "latency_ms": meta["latency_ms"],
+            "cost_microusd": meta["cost_microusd"],
+            "fallback_used": False}
 
 
 # ------------------------------------------------------- inbox deal summary

@@ -29,8 +29,16 @@ def fake_transport(payload, headers, timeout):
     assert headers["Authorization"] == f"Bearer {KEY}"
     CALLS.append(payload)
     model = payload["model"]
-    if model == "fail/primary":
+    if model in ("fail/primary", "fail/task-fallback"):
         raise RuntimeError("provider down")
+    if model == "auth/primary":
+        exc = RuntimeError("unauthorized")
+        exc.status_code = 401
+        raise exc
+    if model == "ratelimit/primary":
+        exc = RuntimeError("rate limit")
+        exc.status_code = 429
+        raise exc
     if model == "invalid/primary":
         content = "not json at all"
     else:
@@ -131,12 +139,13 @@ def configure():
 def reset_all():
     configure()
     client.patch("/api/v1/ai/llm-settings", json={
-        "default_model": None, "task_configs": {},
+        "default_model": None, "fallback_model": None, "task_configs": {},
         "budget_alert_percent": 80}, headers=H)
     for biz_id in (setup()["B1"], setup()["B2"]):
         client.patch(f"/api/v1/businesses/{biz_id}/ai/settings", json={
             "enabled": True, "monthly_budget_microusd": 20000000,
             "model_overrides": {}, "task_configs": {},
+            "fallback_model": None,
             "budget_alert_percent": None}, headers=H)
     CALLS.clear(); GET_CALLS.clear()
 
@@ -361,6 +370,131 @@ def test_campaign_copy_test_task_and_usage_aggregates():
     assert "budget_usage_percent" in r.json()
     assert KEY not in r.text
 
+
+
+def _personalize():
+    return client.post(f"/api/v1/businesses/{b1()}/ai/personalize", json={
+        "contact_business_id": setup()["contact"]["id"]}, headers=H)
+
+
+def test_global_fallback_chain_order_and_usage_log():
+    setup(); reset_all()
+    r = client.patch("/api/v1/ai/llm-settings", json={
+        "fallback_model": "good/global-fallback"}, headers=H)
+    assert r.status_code == 200, r.text
+    assert r.json()["fallback_model"] == "good/global-fallback"
+    client.patch(f"/api/v1/businesses/{b1()}/ai/settings", json={
+        "task_configs": {"personalize": {
+            "model": "fail/primary",
+            "fallback_model": "fail/task-fallback"}}}, headers=H)
+    CALLS.clear()
+    r = _personalize()
+    assert r.status_code == 200, r.text
+    assert [c["model"] for c in CALLS] == [
+        "fail/primary", "fail/task-fallback", "good/global-fallback"]
+    # usage log: answering model + fallback_from/reason recorded
+    r = client.get(f"/api/v1/businesses/{b1()}/ai/usage?limit=10")
+    logs = [l for l in r.json()["logs"] if l["task"] == "personalize"]
+    ok = next(l for l in logs if l["status"] == "ok")
+    assert ok["model"] == "good/global-fallback"
+    assert ok["fallback_from"] == "fail/task-fallback"
+    assert ok["fallback_reason"] == "provider_error"
+    # effective config exposes chain
+    r = client.get(f"/api/v1/businesses/{b1()}/ai/settings")
+    eff = r.json()["effective_task_configs"]["personalize"]
+    assert eff["global_fallback_model"] == "good/global-fallback"
+    assert eff["model_chain"] == [
+        "fail/primary", "fail/task-fallback", "good/global-fallback"]
+    assert r.json()["effective_fallback_model"] == "good/global-fallback"
+
+
+def test_global_fallback_dedupe_and_business_override():
+    setup(); reset_all()
+    client.patch("/api/v1/ai/llm-settings",
+                 json={"fallback_model": "good/global-fallback"}, headers=H)
+    # business override replaces global; same as task fallback -> deduped
+    r = client.patch(f"/api/v1/businesses/{b1()}/ai/settings", json={
+        "fallback_model": "good/biz-fallback",
+        "task_configs": {"personalize": {
+            "model": "ratelimit/primary",
+            "fallback_model": "good/biz-fallback"}}}, headers=H)
+    assert r.json()["fallback_model"] == "good/biz-fallback"
+    assert r.json()["effective_fallback_model"] == "good/biz-fallback"
+    CALLS.clear()
+    r = _personalize()
+    assert r.status_code == 200, r.text
+    assert [c["model"] for c in CALLS] == [
+        "ratelimit/primary", "good/biz-fallback"]  # 429 falls back, once
+    # other business still inherits the global fallback
+    r = client.get(f"/api/v1/businesses/{setup()['B2']}/ai/settings")
+    assert r.json()["effective_fallback_model"] == "good/global-fallback"
+
+
+def test_no_fallback_on_auth_error():
+    setup(); reset_all()
+    client.patch("/api/v1/ai/llm-settings",
+                 json={"fallback_model": "good/global-fallback"}, headers=H)
+    client.patch(f"/api/v1/businesses/{b1()}/ai/settings", json={
+        "task_configs": {"personalize": {
+            "model": "auth/primary",
+            "fallback_model": "good/task-fallback"}}}, headers=H)
+    CALLS.clear()
+    r = _personalize()
+    assert r.status_code == 502, r.text
+    assert "authentication" in r.text
+    assert [c["model"] for c in CALLS] == ["auth/primary"]  # chain stops
+
+
+def test_chatbot_invalid_tool_call_falls_back_to_global():
+    setup(); reset_all()
+    client.patch("/api/v1/ai/llm-settings",
+                 json={"fallback_model": "good/chat-fallback"}, headers=H)
+    client.patch(f"/api/v1/businesses/{b1()}/ai/settings", json={
+        "task_configs": {"copilot": {"model": "badtool/primary"}}},
+        headers=H)
+    seen = []
+
+    def chat_transport(payload, headers, timeout):
+        seen.append(payload["model"])
+        if payload["model"] == "badtool/primary":
+            return {"choices": [{"message": {
+                "content": "", "tool_calls": [{
+                    "id": "c1", "function": {
+                        "name": "crm_health", "arguments": "{not json"}}]}}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 5,
+                          "total_tokens": 10}}
+        return {"choices": [{"message": {"content": "fallback answer"}}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 5,
+                          "total_tokens": 10, "cost": 0.0001}}
+
+    ai.set_transport(chat_transport)
+    try:
+        db = SessionLocal()
+        out = ai.call_chat_tools(
+            db, b1(), None, [{"role": "user", "content": "hi"}], [])
+        db.commit(); db.close()
+    finally:
+        configure()
+    assert seen == ["badtool/primary", "good/chat-fallback"]
+    assert out["content"] == "fallback answer"
+    assert out["fallback_used"] is True
+    assert out["fallback_from"] == "badtool/primary"
+    assert out["fallback_reason"] == "invalid_tool_call"
+
+
+def test_test_model_endpoint_exact_model():
+    setup(); reset_all()
+    CALLS.clear()
+    r = client.post(f"/api/v1/businesses/{b1()}/ai/test-model", json={
+        "model": "good/global-fallback", "prompt": "Say hi"}, headers=H)
+    assert r.status_code == 200, r.text
+    assert r.json()["model"] == "good/global-fallback"
+    assert r.json()["output"] == "hello from good/global-fallback"
+    assert [c["model"] for c in CALLS] == ["good/global-fallback"]
+    manager = login("manager-llm@test.hu")
+    r = manager.post(f"/api/v1/businesses/{b1()}/ai/test-model",
+                     json={"model": "x/y"}, headers=H)
+    assert r.status_code == 403, r.text
 
 def test_cleanup_global_state():
     setup(); reset_all()

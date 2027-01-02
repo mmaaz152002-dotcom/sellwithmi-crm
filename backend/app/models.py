@@ -1477,6 +1477,8 @@ class AiBusinessSettings(Base):
     task_configs: Mapped[str] = mapped_column(Text, default="{}")
     # Null = inherit global budget_alert_percent.
     budget_alert_percent: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # Optional per-business override of the global fallback model.
+    fallback_model: Mapped[str | None] = mapped_column(String(160), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
 
@@ -1487,6 +1489,9 @@ class AiGlobalSettings(Base):
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
     singleton_key: Mapped[str] = mapped_column(String(20), unique=True, default="global")
     default_model: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    # Global fallback: tried after primary + per-task fallback on
+    # provider/rate/timeout/model/invalid-output failure (never auth/budget).
+    fallback_model: Mapped[str | None] = mapped_column(String(160), nullable=True)
     task_configs: Mapped[str] = mapped_column(Text, default="{}")  # JSON, see AiBusinessSettings
     budget_alert_percent: Mapped[int] = mapped_column(Integer, default=80)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
@@ -1507,6 +1512,10 @@ class AiUsageLog(Base):
     status: Mapped[str] = mapped_column(String(20), default="ok", index=True)  # ok|error|invalid_output|blocked
     latency_ms: Mapped[int] = mapped_column(Integer, default=0)
     error: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    # Set on the row that answered via fallback: which model failed first
+    # in the chain step before it, and why (provider_429, timeout, ...).
+    fallback_from: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    fallback_reason: Mapped[str | None] = mapped_column(String(40), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, index=True)
 
 class AiCache(Base):

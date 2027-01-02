@@ -128,6 +128,26 @@ Contact/Company → Deal (sales Kanban, product line items with prices)
 
 ## Current status
 
+- Global fallback model (2027-01-02, migration 0026): Settings → LLM
+  has a global fallback model (All Businesses) + optional per-business
+  override (replaces global for that business). Every AI task +
+  chatbot/copilot resolves a deduped chain primary -> per-task
+  fallback -> global fallback (max 3 models, resolve_task_config
+  model_chain). Fallback triggers on provider error/429/5xx/timeout/
+  model-unavailable/invalid output or tool call; NEVER on auth
+  (401/403) or budget/payment (402 + local budget cap) errors.
+  Chatbot fallback happens inside call_chat_tools before any tool
+  executes (SSE status stage=fallback), so streamed turns never
+  duplicate tool side-effects. Usage log rows that answered via
+  fallback carry fallback_from + fallback_reason; Settings usage list
+  + task test result show them. UI: picker with catalog pricing
+  (fixed prompt_price_per_1m_usd field), chain explanation, Test
+  fallback model button (POST businesses/{id}/ai/test-model, exact
+  model, no chain). MCP crm_llm_settings get/update fallback_model
+  (global + business). Tests: test_llm_settings +5 (chain order,
+  dedupe/business override, 429, no-fallback-on-auth, chatbot invalid
+  tool call, test-model endpoint/permissions).
+
 - Branding/logo (2027-01-02): Geráld's SellWithMI company logo recreated
   as clean vector geometry (green MI mark: pillars + inverted triangle,
   white arch caps, eyes/smile; "CRM" as small badge, company branding

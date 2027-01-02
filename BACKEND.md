@@ -455,6 +455,15 @@ from Phase 6 ai_payload with themes validated against DB counts/percents +
 cache, contact summary/next action, daily briefing from dashboard numbers,
 copilot over predefined permission-scoped data tools (no raw SQL, finance only
 with finance.view), automation AI step classify/summarize/draft logged.
+Global fallback model (migration 0026): ai_global_settings.fallback_model
++ ai_business_settings.fallback_model override; chain primary -> per-task
+fallback -> global fallback, deduped, max 3, for all 9 tasks + chatbot.
+classify_provider_failure: fallback on 429/5xx/408/504/404-model/
+network/invalid output/tool call, never 401/403 auth or 402 payment
+(local budget cap also stops before the chain). OpenRouter 200-with-
+error payloads normalized the same way. Answering usage row stores
+fallback_from/fallback_reason. Chatbot fallback is inside
+call_chat_tools pre-tool-execution (no duplicate writes on SSE turns).
 Not configured/disabled/budget/rate-limit return graceful 503/402/429 with
 setup hint; never fake AI output. Permissions ai.view/use/manage.
 

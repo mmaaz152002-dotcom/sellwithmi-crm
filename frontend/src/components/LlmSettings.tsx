@@ -40,7 +40,12 @@ type TaskConfigRaw = {
   max_tokens?: number | null;
   enabled?: boolean | null;
 };
-type EffectiveRaw = TaskConfigRaw & { source?: string | null };
+type EffectiveRaw = TaskConfigRaw & {
+  source?: string | null;
+  global_fallback_model?: string | null;
+  global_fallback_source?: string | null;
+  model_chain?: string[] | null;
+};
 type TaskDef = {
   id: string; label: string; description?: string | null;
   env_default?: string | null;
@@ -48,6 +53,7 @@ type TaskDef = {
 type GlobalSettings = {
   configured?: boolean;
   default_model?: string | null;
+  fallback_model?: string | null;
   task_configs?: Record<string, TaskConfigRaw> | null;
   budget_alert_percent?: number | null;
   tasks?: TaskDef[] | null;
@@ -60,6 +66,8 @@ type BusinessSettings = {
   suggested_replies?: boolean;
   monthly_budget_microusd?: number | null;
   month_usage_microusd?: number | null;
+  fallback_model?: string | null;
+  effective_fallback_model?: string | null;
   task_configs?: Record<string, TaskConfigRaw> | null;
   effective?: Record<string, EffectiveRaw> | null;
   budget_alert_percent?: number | null;
@@ -70,6 +78,8 @@ type BusinessSettings = {
 type ModelInfo = {
   id: string; name?: string | null; context_length?: number | null;
   prompt_price_per_1m?: number | null; completion_price_per_1m?: number | null;
+  prompt_price_per_1m_usd?: number | null;
+  completion_price_per_1m_usd?: number | null;
 };
 type TestConnectionResult = {
   configured?: boolean; ok?: boolean; label?: string | null;
@@ -79,6 +89,8 @@ type TestConnectionResult = {
 type TestTaskResult = {
   output?: string | null; model?: string | null;
   latency_ms?: number | null; cost_microusd?: number | null;
+  fallback_used?: boolean; fallback_from?: string | null;
+  fallback_reason?: string | null;
 };
 type UsageRow = {
   task?: string; model?: string; calls?: number;
@@ -87,6 +99,8 @@ type UsageRow = {
 type UsageLog = {
   id?: string; task?: string; model?: string; status?: string;
   total_tokens?: number; cost_microusd?: number; created_at?: string;
+  error?: string | null;
+  fallback_from?: string | null; fallback_reason?: string | null;
 };
 type Usage = {
   month_usage_microusd?: number | null;
@@ -101,6 +115,7 @@ type TaskDraft = {
 };
 type Draft = {
   default_model: string;
+  fallback_model: string;
   task_configs: Record<string, TaskDraft>;
   budget_alert_percent: string;
   monthly_budget_usd: string;
@@ -139,7 +154,8 @@ function draftFrom(
   const task_configs: Record<string, TaskDraft> = {};
   for (const t of tasks) task_configs[t.id] = taskDraft(configs?.[t.id]);
   return {
-    default_model: "", budget_alert_percent: "", monthly_budget_usd: "",
+    default_model: "", fallback_model: "",
+    budget_alert_percent: "", monthly_budget_usd: "",
     enabled: true, auto_classify: false, suggested_replies: false,
     ...rest, task_configs,
   };
@@ -208,7 +224,7 @@ function ModelPicker({ value, onChange, models, disabled, placeholder, ariaLabel
       {exact && (
         <p className="text-[11px] text-[#777] mt-1 truncate" title={exact.name ?? exact.id}>
           {exact.name ?? exact.id} · {fmtContext(exact.context_length)} ·{" "}
-          {fmtPrice(exact.prompt_price_per_1m)} in / {fmtPrice(exact.completion_price_per_1m)} out per 1M
+          {fmtPrice(exact.prompt_price_per_1m ?? exact.prompt_price_per_1m_usd)} in / {fmtPrice(exact.completion_price_per_1m ?? exact.completion_price_per_1m_usd)} out per 1M
         </p>
       )}
       {/* Dropdown is in-flow (not absolute) so the table's overflow-x
@@ -232,7 +248,7 @@ function ModelPicker({ value, onChange, models, disabled, placeholder, ariaLabel
               <span className="block text-[13px] font-medium truncate">{m.name ?? m.id}</span>
               <span className="block text-[11px] text-[#777] font-mono truncate">
                 {m.id} · {fmtContext(m.context_length)} ·{" "}
-                {fmtPrice(m.prompt_price_per_1m)} in / {fmtPrice(m.completion_price_per_1m)} out per 1M
+                {fmtPrice(m.prompt_price_per_1m ?? m.prompt_price_per_1m_usd)} in / {fmtPrice(m.completion_price_per_1m ?? m.completion_price_per_1m_usd)} out per 1M
               </span>
             </button>
           ))}
@@ -400,6 +416,7 @@ export default function LlmSettings({ businessId, businesses, isAll, canManage }
       if (!globalQ.data) return null;
       return draftFrom(tasks, globalQ.data.task_configs, {
         default_model: globalQ.data.default_model ?? "",
+        fallback_model: globalQ.data.fallback_model ?? "",
         budget_alert_percent: globalQ.data.budget_alert_percent != null
           ? String(globalQ.data.budget_alert_percent) : "",
       });
@@ -407,6 +424,7 @@ export default function LlmSettings({ businessId, businesses, isAll, canManage }
     if (!bizQ.data) return null;
     const cap = bizQ.data.monthly_budget_microusd;
     return draftFrom(tasks, bizQ.data.task_configs, {
+      fallback_model: bizQ.data.fallback_model ?? "",
       budget_alert_percent: bizQ.data.budget_alert_percent != null
         ? String(bizQ.data.budget_alert_percent) : "",
       monthly_budget_usd: cap != null ? String(cap / 1e6) : "",
@@ -471,6 +489,23 @@ export default function LlmSettings({ businessId, businesses, isAll, canManage }
     onError: (e, v) => setTestErrors(prev => ({ ...prev, [v.task]: errText(e) })),
   });
 
+  /* Global-fallback model test: proves that exact model answers
+     (no chain), run as the test business like the task runner. */
+  const [fallbackTest, setFallbackTest] = useState<TestTaskResult | null>(null);
+  const [fallbackTestError, setFallbackTestError] = useState("");
+  const testFallback = useMutation({
+    mutationFn: (v: { model: string; biz: string }) =>
+      api.post<TestTaskResult>(`/api/v1/businesses/${v.biz}/ai/test-model`, {
+        model: v.model,
+        prompt: "Reply with one short sentence confirming you are working.",
+      }),
+    onSuccess: (r, v) => {
+      setFallbackTest(r); setFallbackTestError("");
+      qc.invalidateQueries({ queryKey: ["llm-usage", v.biz] });
+    },
+    onError: e => { setFallbackTest(null); setFallbackTestError(errText(e)); },
+  });
+
   /* Validation + save */
   const validationErrors: string[] = useMemo(() => {
     if (!draft) return [];
@@ -522,6 +557,7 @@ export default function LlmSettings({ businessId, businesses, isAll, canManage }
       if (v.scope === "global") {
         return api.patch<GlobalSettings>("/api/v1/ai/llm-settings", {
           default_model: v.draft.default_model.trim() || null,
+          fallback_model: v.draft.fallback_model.trim() || null,
           task_configs,
           budget_alert_percent: numOrNull(v.draft.budget_alert_percent),
         });
@@ -529,6 +565,7 @@ export default function LlmSettings({ businessId, businesses, isAll, canManage }
       const capUsd = v.draft.monthly_budget_usd.trim() === ""
         ? 0 : Number(v.draft.monthly_budget_usd);
       return api.patch<BusinessSettings>(`/api/v1/businesses/${v.scope}/ai/settings`, {
+        fallback_model: v.draft.fallback_model.trim() || null,
         task_configs,
         budget_alert_percent: numOrNull(v.draft.budget_alert_percent),
         enabled: v.draft.enabled,
@@ -783,6 +820,79 @@ export default function LlmSettings({ businessId, businesses, isAll, canManage }
               </div>
             )}
 
+            <div className="mt-5 rounded-2xl border border-[#E5E7EB] bg-[#F7FAF8] p-4">
+              <div className="flex flex-wrap items-start gap-4">
+                <div className="flex-1 min-w-[260px] max-w-md">
+                  <label className="block text-[13px] font-medium mb-1.5"
+                    htmlFor="llm-global-fallback">
+                    {isGlobal ? "Global fallback model"
+                      : "Fallback model override for this business"}
+                  </label>
+                  <ModelPicker
+                    value={draft.fallback_model} models={models}
+                    disabled={readOnly} catalogState={catalogState}
+                    ariaLabel={isGlobal ? "Global fallback model"
+                      : "Business fallback model override"}
+                    placeholder={isGlobal
+                      ? "e.g. mistralai/mistral-5-flash"
+                      : globalQ.data?.fallback_model
+                        ? `Inherit global: ${globalQ.data.fallback_model}`
+                        : "No global fallback set"}
+                    onChange={v => setDraft(d => d
+                      ? { ...d, fallback_model: v } : d)} />
+                </div>
+                <div className="pt-6">
+                  <button type="button"
+                    className="btn-ghost text-sm inline-flex items-center gap-1.5"
+                    disabled={readOnly || testFallback.isPending
+                      || !draft.fallback_model.trim()
+                      || !effectiveTestBusiness}
+                    onClick={() => testFallback.mutate({
+                      model: draft.fallback_model.trim(),
+                      biz: effectiveTestBusiness,
+                    })}>
+                    {testFallback.isPending
+                      ? <Loader2 size={15} className="animate-spin" />
+                      : <FlaskConical size={15} />}
+                    Test fallback model
+                  </button>
+                </div>
+              </div>
+              <p className="text-[13px] text-[#555] mt-2 max-w-3xl">
+                Safety net for every AI task and the chatbot. Chain:{" "}
+                <strong>task model → per-task fallback →{" "}
+                {isGlobal ? "this global fallback" : "fallback"}</strong>{" "}
+                (duplicates skipped, max 3 models). It is tried when a model
+                fails with a provider error, rate limit (429), server error
+                (5xx), timeout, unavailable model, or invalid output/tool
+                call — <strong>never</strong> on auth or budget errors, which
+                another model cannot fix.
+                {!isGlobal && (draft.fallback_model.trim()
+                  ? " This business uses its own fallback instead of the global one."
+                  : globalQ.data?.fallback_model
+                    ? ` Empty = inherit the global fallback (${globalQ.data.fallback_model}).`
+                    : " Empty = no fallback unless a global one is set.")}
+                {" "}Test uses the model typed above (save to apply it) and
+                counts toward usage/budget.
+              </p>
+              {fallbackTestError && (
+                <p className="text-sm bg-[#FEE2E2] text-[#B91C1C] rounded-xl px-3 py-2 mt-2"
+                  role="alert">{fallbackTestError}</p>)}
+              {fallbackTest && !fallbackTestError && (
+                <div className="mt-2 rounded-xl border border-[#E5E7EB] bg-white px-3 py-2.5">
+                  <p className="text-xs text-[#777] tabular-nums">
+                    <span className="font-mono">{fallbackTest.model}</span>
+                    {fallbackTest.latency_ms != null
+                      && <> · {fmtInt(fallbackTest.latency_ms)} ms</>}
+                    {fallbackTest.cost_microusd != null
+                      && <> · {fmtUsdMicro(fallbackTest.cost_microusd)}</>}
+                  </p>
+                  <p className="text-sm whitespace-pre-wrap mt-1">
+                    {fallbackTest.output || "(empty output)"}</p>
+                </div>
+              )}
+            </div>
+
             <div className="overflow-x-auto mt-4 -mx-5 px-5">
               <table className="w-full min-w-[1020px] text-sm">
                 <thead>
@@ -806,6 +916,8 @@ export default function LlmSettings({ businessId, businesses, isAll, canManage }
                           model: savedGlobalCfg?.model
                             || globalQ.data?.default_model || task.env_default || null,
                           fallback_model: savedGlobalCfg?.fallback_model ?? null,
+                          global_fallback_model:
+                            globalQ.data?.fallback_model ?? null,
                           enabled: savedGlobalCfg?.enabled ?? true,
                           source: savedGlobalCfg?.model ? "task"
                             : globalQ.data?.default_model ? "global" : "env",
@@ -872,6 +984,10 @@ export default function LlmSettings({ businessId, businesses, isAll, canManage }
                           {eff?.fallback_model && (
                             <p className="font-mono text-[11px] text-[#777] break-all mt-0.5">
                               ↳ {eff.fallback_model}</p>)}
+                          {eff?.global_fallback_model && (
+                            <p className="font-mono text-[11px] text-[#777] break-all mt-0.5"
+                              title="Global fallback (last in chain)">
+                              ↳↳ {eff.global_fallback_model}</p>)}
                           <p className="mt-1 flex flex-wrap gap-1">
                             <SourceBadge source={eff?.source} />
                             {eff?.enabled === false && (
@@ -953,6 +1069,14 @@ export default function LlmSettings({ businessId, businesses, isAll, canManage }
                                   {result.latency_ms != null && <> · {fmtInt(result.latency_ms)} ms</>}
                                   {result.cost_microusd != null
                                     && <> · {fmtUsdMicro(result.cost_microusd)}</>}
+                                  {result.fallback_used && (
+                                    <span className="text-[#92400E]">
+                                      {" "}· answered via fallback
+                                      {result.fallback_from
+                                        && <> after {result.fallback_from}</>}
+                                      {result.fallback_reason
+                                        && <> ({humanize(result.fallback_reason)})</>}
+                                    </span>)}
                                 </p>
                                 <p className="text-sm whitespace-pre-wrap mt-1">
                                   {result.output || "(empty output)"}</p>
@@ -1081,7 +1205,14 @@ export default function LlmSettings({ businessId, businesses, isAll, canManage }
                         {l.task ? humanize(l.task) : "AI call"}
                         {l.model && <span className="font-mono text-[12px] text-[#777]"> · {l.model}</span>}
                         {l.status && l.status !== "ok" && l.status !== "success"
-                          && <span className="text-[#B91C1C]"> · {l.status}</span>}
+                          && <span className="text-[#B91C1C]"> · {l.status}
+                            {l.error ? ` (${l.error})` : ""}</span>}
+                        {l.fallback_from && (
+                          <span className="text-[#92400E]">
+                            {" "}· fallback after {l.fallback_from}
+                            {l.fallback_reason
+                              ? ` (${humanize(l.fallback_reason)})` : ""}
+                          </span>)}
                       </span>
                       <span className="tabular-nums text-[#555]">
                         {fmtInt(l.total_tokens)} tok · {fmtUsdMicro(l.cost_microusd)}
