@@ -176,25 +176,23 @@ function funnelBoundaries(counts: number[]): number[] {
 }
 
 /* ---------------- Pipeline funnel (continuous tapered funnel) --------
- * Hero variant: specific-business dashboard, current snapshot first.
- * Standard variant: All Businesses dashboard (lower),
- * entered-in-period first. Metrics sit in an aligned right-hand column
- * on desktop and as a compact list under the funnel on mobile; the
- * conversion chip sits on the seam between segments. Clicking a
- * segment opens the board filtered to that pipeline + stage. */
-export function FunnelSection({ period, from, to, compact = false, variant = "standard" }: {
+ * Specific-business dashboard hero only, current snapshot first. The
+ * All Businesses dashboard has no funnel and no lost counter: this
+ * component renders nothing and fetches nothing in that context (the
+ * queries below stay disabled), even if it is ever mounted there.
+ * Metrics sit in an aligned right-hand column on desktop and as a
+ * compact list under the funnel on mobile; the conversion chip sits
+ * on the seam between segments. Clicking a segment opens the board
+ * filtered to that pipeline + stage. */
+export function FunnelSection({ period, from, to }: {
   period: FunnelPeriod; from: string; to: string;
-  compact?: boolean; variant?: "hero" | "standard";
 }) {
   const { me, businessId, setBusinessId } = useAuth();
   const nav = useNavigate();
-  const hero = variant === "hero";
   const uid = useId().replace(/[^a-zA-Z0-9]/g, "");
-  const [biz, setBiz] = useState("");
   const [choice, setChoice] = useState<{ businessId: string; pipelineId: string } | null>(null);
-  const [mode, setMode] = useState<FunnelMode>(hero ? "current" : "entered");
-  const funnelBiz = businessId !== "all" ? businessId
-    : (biz || me?.memberships[0]?.business_id || "");
+  const [mode, setMode] = useState<FunnelMode>("current");
+  const funnelBiz = businessId === "all" ? "" : businessId;
 
   /* Remember the last pipeline chosen for each business (applied
      synchronously on business switch, so no default-pipeline flash). */
@@ -241,6 +239,9 @@ export function FunnelSection({ period, from, to, compact = false, variant = "st
     setBusinessId(funnelBiz);
     nav(`/pipeline?pipeline_id=${activePipeline}&stage_id=${stageId}`);
   };
+  /* All Businesses: no funnel, no lost counter, no funnel fetch. This
+     sits after every hook so switching context keeps hook order. */
+  if (businessId === "all") return null;
   const loading = pipelines.isLoading || (!!activePipeline && funnel.isLoading);
   const error = pipelines.error || funnel.error;
   const noPipeline = !pipelines.isLoading && !!pipelines.data && pipelines.data.length === 0;
@@ -288,8 +289,8 @@ export function FunnelSection({ period, from, to, compact = false, variant = "st
           </span>}
       </span>
     </>;
-    const cls = `mx-auto mt-4 flex w-full items-center gap-3 rounded-2xl
-      border border-[#FECACA] bg-[#FEF2F2] px-4 py-3 ${hero ? "max-w-[980px]" : "max-w-[900px]"}`;
+    const cls = `mx-auto mt-4 flex w-full max-w-[980px] items-center gap-3
+      rounded-2xl border border-[#FECACA] bg-[#FEF2F2] px-4 py-3`;
     return targetStage
       ? <button type="button" className={`${cls} transition-colors
           hover:bg-[#FEE2E2] focus-visible:outline-none
@@ -307,16 +308,15 @@ export function FunnelSection({ period, from, to, compact = false, variant = "st
         title={value}>{value}</div>
     </div>;
 
-  return <section className={`card ${hero ? "p-5 sm:p-6" : "p-5"}`}
-    aria-label={hero ? `${businessName} pipeline funnel` : "Pipeline funnel"}>
+  return <section className="card p-5 sm:p-6"
+    aria-label={businessName ? `${businessName} pipeline funnel` : "Pipeline funnel"}>
     <div className="flex flex-wrap items-start gap-3">
       <span className="hidden shrink-0 rounded-2xl bg-[#E3FAF5] p-2.5
         text-[#007A38] sm:flex" aria-hidden="true">
         <Filter size={20} strokeWidth={2} /></span>
       <div className="min-w-[200px] flex-1">
-        <h2 className={`font-bold tracking-tight text-[#2E2E2E] ${
-          hero ? "text-lg sm:text-xl" : "text-base"}`}>
-          {hero && businessName ? `${businessName} pipeline funnel` : "Pipeline funnel"}</h2>
+        <h2 className="text-lg font-bold tracking-tight text-[#2E2E2E] sm:text-xl">
+          {businessName ? `${businessName} pipeline funnel` : "Pipeline funnel"}</h2>
         <p className="mt-0.5 max-w-xl text-[13px] leading-snug text-[#555]">
           {mode === "current"
             ? "Leads in each stage right now. Entered, conversion and lost use the period above."
@@ -324,11 +324,6 @@ export function FunnelSection({ period, from, to, compact = false, variant = "st
           {" "}Click a stage to open it on the board.</p>
       </div>
       <div className="flex flex-wrap items-center gap-2">
-        {businessId === "all" && <select aria-label="Funnel business" className="input !w-44"
-          value={funnelBiz} onChange={e => setBiz(e.target.value)}>
-          {me?.memberships.map(m =>
-            <option key={m.business_id} value={m.business_id}>{m.business_name}</option>)}
-        </select>}
         <select aria-label="Funnel pipeline" className="input !w-48" value={activePipeline}
           disabled={!pipelines.data?.length}
           onChange={e => {
@@ -337,12 +332,12 @@ export function FunnelSection({ period, from, to, compact = false, variant = "st
           }}>
           {pipelines.data?.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
         </select>
-        {!compact && <button className="btn-ghost inline-flex items-center gap-1.5 text-sm"
+        <button className="btn-ghost inline-flex items-center gap-1.5 text-sm"
           disabled={!activePipeline}
           onClick={() => api.download(
             `/api/v1/businesses/${funnelBiz}/analytics/funnel?pipeline_id=${activePipeline}&${qs}&format=csv`,
             "funnel.csv")}>
-          <Download size={15} aria-hidden="true" /> Export CSV</button>}
+          <Download size={15} aria-hidden="true" /> Export CSV</button>
       </div>
     </div>
 
@@ -427,7 +422,7 @@ export function FunnelSection({ period, from, to, compact = false, variant = "st
           {stages.length === 1 && <p className="mb-3 text-center text-xs text-[#777]">
             Single-stage pipeline — add stages on the board to see conversion between them.</p>}
 
-          <div className={`mx-auto w-full ${hero ? "max-w-[980px]" : "max-w-[900px]"}`}>
+          <div className="mx-auto w-full max-w-[980px]">
             {stages.map((s, i) => {
               const count = countOf(s);
               const top = boundaries[i];
@@ -467,10 +462,9 @@ export function FunnelSection({ period, from, to, compact = false, variant = "st
                 style={{ zIndex: stages.length - i }}>
                 <button onClick={() => openStage(s.stage_id)} aria-label={aria}
                   title={tooltip}
-                  className={`group relative block w-full text-center
+                  className="group relative block w-full text-center
                     transition-transform duration-150 hover:-translate-y-[2px]
-                    focus-visible:outline-none ${hero
-                      ? "h-[62px] sm:h-[70px]" : "h-[56px] sm:h-[62px]"}`}>
+                    focus-visible:outline-none h-[62px] sm:h-[70px]">
                   <svg className="absolute inset-0 h-full w-full transition-[filter]
                       duration-150 group-hover:[filter:brightness(1.08)_drop-shadow(0_6px_10px_rgba(0,0,0,0.20))]
                       group-focus-visible:[filter:brightness(1.05)_drop-shadow(0_0_5px_rgba(0,177,79,0.95))]"
@@ -496,9 +490,8 @@ export function FunnelSection({ period, from, to, compact = false, variant = "st
                         <Check size={13} strokeWidth={3} /></span>}
                     <span className="min-w-0 truncate text-sm font-bold
                       drop-shadow-sm sm:text-base">{s.stage_name}</span>
-                    <span className={`shrink-0 font-extrabold tabular-nums
-                      drop-shadow-sm ${hero
-                        ? "text-2xl sm:text-[28px]" : "text-xl sm:text-2xl"}`}>
+                    <span className="shrink-0 text-2xl font-extrabold tabular-nums
+                      drop-shadow-sm sm:text-[28px]">
                       {count}</span>
                     {(top + bottom) / 2 > 58 &&
                       <span className="hidden shrink-0 text-[11px] font-semibold

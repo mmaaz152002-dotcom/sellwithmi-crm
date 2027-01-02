@@ -3,7 +3,11 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../lib/api";
 
 const SCOPES = ["contacts:read", "contacts:write", "companies:read",
-  "companies:write", "deals:read", "deals:write", "events:write", "finance:read"];
+  "companies:write", "deals:read", "deals:write", "events:write", "finance:read",
+  // MCP client scopes (docs/MCP-CLIENTS.md): bundles expand server-side
+  // to crm:<permission> scopes capped by your role; "mcp" = every tool
+  // you could use in this business. Start read-only.
+  "read-only", "sales", "full", "mcp"];
 const EVENTS = ["contact.created", "contact.updated", "contact.deleted",
   "deal.stage_changed", "deal.won", "deal.lost", "payment.succeeded",
   "payment.failed", "reply.received", "form.submitted"];
@@ -113,8 +117,13 @@ export function ApiSettingsSection({ businessId, businessName }:
         <div>
           <h2 className="font-semibold">API &amp; webhooks — {businessName || ""}</h2>
           <p className="text-sm text-[#555]">
-            Per-business API keys for contact sync. A key can only access this
-            business. Full reference: <span className="font-mono text-xs">/docs</span> (OpenAPI,
+            Per-business API keys for contact sync and MCP clients
+            (Claude/Codex — scopes <span className="font-mono text-xs">read-only</span>,{" "}
+            <span className="font-mono text-xs">sales</span>,{" "}
+            <span className="font-mono text-xs">full</span>,{" "}
+            <span className="font-mono text-xs">mcp</span>; see docs/MCP-CLIENTS.md).
+            A key can only access this business. Full reference:{" "}
+            <span className="font-mono text-xs">/docs</span> (OpenAPI,
             tag <span className="font-mono text-xs">public-api</span>).
           </p>
         </div>

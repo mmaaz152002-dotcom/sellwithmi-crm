@@ -541,7 +541,7 @@ export default function Dashboard() {
         revenue by business only makes sense across businesses, so that
         chart/share stay All-Businesses-only; finance KPIs and the
         cashflow graphs remain below the funnel. */}
-    {!isAll && <FunnelSection key="hero-funnel" variant="hero"
+    {!isAll && <FunnelSection key="hero-funnel"
       period={period} from={from} to={to} />}
     <State loading={q.isLoading} error={q.error}>
       {d && <>
@@ -622,9 +622,10 @@ export default function Dashboard() {
 
         <FinanceAnalyticsSection data={d} primaryCurrency={cur} />
 
-        {/* Non-compact: keeps the funnel CSV export Reports used to have. */}
-        {isAll && <FunnelSection key="standard-funnel" period={period}
-          from={from} to={to} />}
+        {/* No pipeline funnel (or lost counter) in All Businesses: the
+            funnel is a specific-business hero only (above). All stays
+            revenue / cashflow / KPIs / forecast / Insights, and must not
+            fetch funnel analytics. */}
         <ForecastSection />
 
         <div className="grid lg:grid-cols-3 gap-4">

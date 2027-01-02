@@ -19,7 +19,7 @@
 > total 118, catalog 118)
 > `built` (2027-01-02, migrations 0022 + 0023 idempotency; Settings →
 > MCP / chatbot UI integrated separately, master switch defaults
-> OFF). P7 `designed`. Each prompt updates its status here and in
+> OFF). P7 resources/prompts/client-docs/hardening built (8 resources + 5 prompts, stdio proxy; load record in docs/MCP.md section 8). MCP build complete (P0-P7). Each prompt updates its status here and in
 > `docs/MCP.md` (§1.2, §8) when it ships.
 
 ## How to run each prompt
@@ -746,7 +746,7 @@ commit. Separate commit + push for P6 only. Stop; do not start P7.
 
 ---
 
-## P7 — Resources + prompts, client setup docs, hardening
+## P7 — Resources + prompts, client setup docs, hardening — BUILT
 
 ```text
 You are working in the agency CRM repo. Build MCP prompt P7 (resources,
@@ -852,7 +852,7 @@ for P7 only. Stop and report MCP complete.
 | P4 | Automations | 10 | built (backend) |
 | P5 | Finance/projects/tasks/calendar | 14 | built (backend) |
 | P6 | Admin/system (default OFF) | 13 | built (backend) |
-| P7 | Resources + prompts, client docs, hardening | — | designed |
+| P7 | Resources + prompts, client docs, hardening | — (8 resources + 5 prompts) | built (backend + docs) |
 
 Total catalog tools: 2 + 43 + 20 + 16 + 10 + 14 + 13 = **118**
 (`crm_exit_reasons` / `crm_finance_categories` read in P1, write side

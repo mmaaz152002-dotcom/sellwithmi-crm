@@ -1,6 +1,6 @@
 # MCP.md — Model Context Protocol Design (Living Document)
 
-> **Status: P0 + P1 + P2 + P3 + P4 + P5 + P6 BACKEND BUILT (2027-01-02)** — registry,
+> **Status: P0–P7 COMPLETE — BACKEND BUILT (2027-01-02)** — registry,
 > `POST /mcp`, admin toggles/tiers/usage API, audit/rate limits, proof
 > tools `crm_health` + `crm_list_businesses`, **the in-CRM chatbot
 > backend** (same registry; §7.8), the **43 P1 read-only
@@ -29,8 +29,11 @@
 > a rolled-back savepoint) before executing; `dry_run` validates with
 > zero side effects; write idempotency keys replay stored responses
 > (migration 0023). Settings → MCP / chatbot UI is integrated
-> separately. P7 (resources/prompts/hardening) remains `designed`;
-> the full tool catalog is now shipped.
+> separately. **P7 shipped resources + prompts (§4–§5), client setup
+> docs ([`docs/MCP-CLIENTS.md`](MCP-CLIENTS.md)), the stdio proxy and
+> hardening/load fixes (§8); the full catalog — 118 tools + 8
+> resources + 5 prompts — is live.** Future tools follow the registry
+> + this file's living-document rule.
 >
 > **Living-document rule (mandatory):** update this file **in the same commit**
 > whenever app features or MCP tools change — new module, renamed permission,
@@ -78,9 +81,9 @@ secrets, autonomous sending without the approval tiers in §2.6.
 ### 1.2 Feature status
 
 CRM feature status is grounded in `AGENTS.md` Current status (2027-01-01).
-MCP status is `designed` for everything until the sequential prompts
-**P0–P7** in [`docs/MCP-PROMPTS.md`](MCP-PROMPTS.md) ship (§8). Each prompt
-updates the rows it touches to `built` in its own commit.
+MCP prompts **P0–P7** in [`docs/MCP-PROMPTS.md`](MCP-PROMPTS.md) have all
+shipped (§8); every row below is `built`. New features update their row in
+the same commit.
 
 | CRM module (source) | CRM status | MCP status | Prompt (`MCP-PROMPTS.md`) |
 |---|---|---|---|
@@ -100,7 +103,7 @@ updates the rows it touches to `built` in its own commit.
 | API keys/webhooks, public API (`public_api.py`) | built | built (metadata + create/rotate/revoke, secret once) | P6 |
 | Roles/permissions (`permissions.py`, `docs/PERMISSIONS.md`) | built | built (users/roles/businesses/MCP meta) | P6 |
 | Admin logs + audit log (`admin_logs.py`, `audit.py`) | built | built (search/clear/jobs) | P0 (audit/usage), P6 (tools) |
-| MCP resources + prompts (§4–§5), client setup, hardening | — | designed | P7 |
+| MCP resources + prompts (§4–§5), client setup, hardening | — | built (backend + docs) | P7 |
 
 ## 2. Architecture
 
@@ -109,11 +112,13 @@ updates the rows it touches to `built` in its own commit.
 | Transport | Endpoint / command | Audience | Notes |
 |---|---|---|---|
 | **Streamable HTTP** (primary) | `POST /mcp` on the backend (same FastAPI app, behind the existing nginx/Caddy proxy) | Hosted clients (Claude.ai connectors, remote agents) | Stateless JSON-RPC per MCP spec; SSE only if server-initiated notifications are added later. TLS required in prod; never expose on plain HTTP except localhost dev. |
-| **stdio** (local) | `python -m app.mcp_stdio` (planned entrypoint) | Local clients (Claude Desktop, Codex, Cursor) on the owner's PC | Thin proxy: reads `CRM_MCP_URL` + a per-business API key from env, forwards to the HTTP endpoint. No direct DB access from stdio — one code path, one auth/audit path. |
+| **stdio** (local) | `python -m app.mcp_stdio` (built P7, `backend/app/mcp_stdio.py`) | Local clients (Claude Desktop, Codex, Cursor) on the owner's PC | Thin proxy: reads `CRM_MCP_URL` + a per-business API key from env, forwards to the HTTP endpoint. No direct DB access from stdio — one code path, one auth/audit path. |
 
 Both transports call the same tool implementations in-process (HTTP) — tool
-logic lives in `backend/app/mcp/` (planned), each tool delegating to existing
-service functions, not re-implementing business rules.
+logic lives in `backend/app/mcp_registry.py` + `mcp_tools_*.py` +
+`mcp_resources.py`, each tool delegating to existing service functions, not
+re-implementing business rules. The stdio proxy is one key = one business
+per instance (run one per business); it holds no DB access.
 
 ### 2.2 Authentication
 
@@ -628,7 +633,24 @@ approve-after-pause for any tool with arguments; it is now
 
 ## 4. Resources
 
+**Built (P7, 2027-01-02, `backend/app/mcp_resources.py`).**
 Read-only, scope-filtered like tools; `business_id` in the URI.
+`resources/list` returns concrete URIs per authorized business (plus
+`crm://me/permissions`); `resources/templates/list` returns the URI
+templates below; `resources/read` returns one JSON document
+(`application/json`), list fields capped at 200 with `total` +
+`truncated`. Each resource maps to a catalog group (schema→contacts,
+pipelines/products→deals, templates/brand-kit→email,
+finance-categories→finance, automation-triggers→automations,
+me/permissions→reporting but group-toggle-exempt so it stays
+reachable for troubleshooting) and registers a toggle key
+`resource:<slug>` in the same settings table — disabled group or
+resource = unlisted + read rejected `tool_disabled`; reads are
+rate-limited (read budget), audited and usage-logged with the
+prefixed name. Cross-business URIs are `not_found` (no existence
+leak); API keys only ever see their bound business. Templates are an
+index (shared + caller's own private; no bodies/design), brand kit
+carries no credentials/signatures, products strip external price ids.
 
 | URI pattern | Scope | Contents |
 |---|---|---|
@@ -643,8 +665,16 @@ Read-only, scope-filtered like tools; `business_id` in the URI.
 
 ## 5. Prompts
 
+**Built (P7, 2027-01-02, `backend/app/mcp_resources.py`).**
 Server-provided prompt templates; each expands to tool calls the client runs
 under the caller's scopes/tiers — prompts grant nothing by themselves.
+`prompts/list` is scope/permission/toggle-filtered (toggle key
+`prompt:<name>`, group per domain); `prompts/get` validates arguments
+(required/unknown/length, bound-key business isolation) and returns
+one user message. If a tool the prompt expands to is disabled or out
+of scope for the credential, the expansion names it as unavailable
+and instructs the client to skip it rather than invent numbers.
+Gets are rate-limited, audited and usage-logged like resources.
 
 | Prompt | Args | Flow |
 |---|---|---|
@@ -816,7 +846,11 @@ success/error. Shows:
 - Empty states are honest: MCP off / no calls yet says so, with the master
   switch state — never placeholder numbers.
 
-Usage rows are the audit rows (§7.6) aggregated — one record per call,
+Resource/prompt calls appear in the same usage data with a `kind`
+field (`tool` | `resource` | `prompt`, P7) and prefixed names
+(`resource:schema`, `prompt:weekly_report`) so they are
+distinguishable from tool calls in by-tool aggregates and the recent
+log. Usage rows are the audit rows (§7.6) aggregated — one record per call,
 written whether the call succeeded, failed, was rejected as disabled, or
 was rate-limited. Retention follows the admin-logs retention setting
 (default 90 days) for the call log detail; daily aggregates may be kept
@@ -922,18 +956,59 @@ every prompt, not nice-to-haves.
 | **P4** Automations | Create/edit funnel, conditions, validate, dry-run/simulate, publish/pause, enroll, stats | §3.6 writes (10) | built (backend) |
 | **P5** Finance/projects | Finance writes, projects/tasks/calendar/booking (products shipped in P2) | §3.7 writes (8) + §3.8 writes (6) = 14 (+ categories write side) | built (backend) |
 | **P6** Admin/system | Businesses/users/roles/email health/LLM config/logs/API keys/webhooks/jobs/MCP meta — admin-only, **default OFF** (§7.2) | §3.9 (9) + §3.10 remainder (4) = 13 | built (backend) |
-| **P7** Resources/prompts + hardening | Resources (§4), prompts (§5), client setup docs (Claude/Codex/ChatGPT), load/hardening tests | — (resources/prompts) | designed |
+| **P7** Resources/prompts + hardening | Resources (§4), prompts (§5), client setup docs (Claude/Codex/ChatGPT), load/hardening tests | — (8 resources + 5 prompts) | built (backend + docs) |
 
 Tool count check: 2 + 43 + 20 + 16 + 10 + 14 + 13 = **118**, the full §3
 catalog (`crm_exit_reasons` and `crm_finance_categories` ship read in P1,
 write side in P2/P5 respectively — counted once, in P1; P6 added
 `crm_mcp_settings`).
 
+### P7 hardening + load record (2027-01-02)
+
+Fixes landed: (1) confirmation tokens are **single-use** — the nonce
+is consumed in the execution savepoint (reserved idempotency-table
+row), replay/concurrent duplicate → `confirmation_expired`, handler
+failure rolls consumption back; (2) `POST /mcp` body capped at
+10 MB (`413`, declared + actual length; largest legit call is a
+5 MB ledger import as base64); (3) malformed JSON-RPC (non-object
+payload/params, non-string method/tool name, bad id) returns
+structured errors, unknown methods/tools are structured, and any
+unexpected exception returns generic `internal_error` with no
+details; `GET /mcp` → `405` (stateless, no SSE); (4) rate limiter is
+lock-guarded with bounded bucket memory, resources/prompts share the
+read budget; (5) listing preloads settings/toggle rows once per
+request (was ~3 queries × 118 tools); (6) API-key auth commits its
+usage update immediately instead of holding a write/row lock for the
+whole tool execution; (7) the endpoint's blocking DB dispatch runs
+in the threadpool instead of on the event loop. Fuzz/secret/
+injection suites are in `backend/tests/test_mcp_p7.py` (template
+bodies, signatures, SMTP/webhook secrets and external ids never
+appear in resource/prompt/usage/audit output; prompt args are
+redacted in logs).
+
+Load (measured, `scripts/mcp_load_test.py`, single uvicorn worker,
+SQLite, near-empty DB, read-only key — production Postgres numbers
+will differ): tools/list + resources/read mix, 100 requests @
+concurrency 10 → 57 req/s, p50 56 ms, p95 889 ms, 0 errors;
+50 @ 5 → p50 42 ms, p95 276 ms, 0 errors; `crm_dashboard_summary`
+30 @ 5 → p50 118 ms, p95 420 ms, 0 errors. Before fixes (5)+(6)+(7)
+the same 100 @ 10 run timed out past 120 s with SQLite
+`database is locked` errors and 37% transport failures. Remaining
+p95 tail is SQLite single-writer contention on per-call usage/audit
+writes; deferred honestly: audit/usage write batching and a Postgres
+load run at realistic data volume.
+
 ## 9. Open questions
 
 
 1. OAuth provider: build on CRM auth (consent UI work) vs API-keys-only v1?
    Which hosted client is the first target?
+   **Resolved for v1 (P7, 2027-01-02): API-keys-only.** Claude Desktop
+   (stdio proxy) and Codex (HTTP + bearer env var, or stdio) are the
+   supported clients (`docs/MCP-CLIENTS.md`). Claude.ai/ChatGPT hosted
+   connectors expect OAuth and are documented as unverified/likely
+   blocked until an OAuth authorization server is built — deferred,
+   not faked.
 2. ~~Should `crm_create_automation_from_description` use the CRM's
    OpenRouter per-task model or return a structured brief?~~
    **Resolved (P4, 2027-01-02): server-side generation** on the
@@ -943,12 +1018,35 @@ write side in P2/P5 respectively — counted once, in P1; P6 added
 3. Confirmation UX in clients that don't render previews well — is a
    text-only preview + token acceptable, or do we need an approval link back
    into the CRM UI (push notification)?
+   **Resolved for v1 (P7): text preview + single-use token** (chatbot
+   keeps its in-UI confirm pause). An approval-link/push flow is a
+   future enhancement if a client proves unable to show previews.
 4. Per-tool vs per-scope rate limits for bulk/reporting under real usage?
+   **Deferred (P7):** class limits (read/write/send/bulk) + per-tool
+   bulk caps stand; revisit with real usage data from Settings → MCP.
 5. Should stdio proxy support multiple businesses (one key each) in one
    client config, or stay one-business-per-server-instance?
+   **Resolved (P7): one business per proxy instance** (one key);
+   multi-business = multiple named server entries in the client
+   config. Keeps the isolation story identical to HTTP.
 6. Data-residency/PII: any fields (notes, email bodies) that should be
    excluded from MCP entirely, even with scope?
+   **Resolved as shipped (P1–P7):** minimal-PII stripping stands
+   (note bodies counts-only, template/campaign bodies stripped in
+   list/resource views, thread bodies truncated + `untrusted_content`,
+   secrets never returned except the P6 one-time exception). No
+   further exclusions adopted; revisit if a client/data policy demands.
 7. Versioning: tool-name/schema changes — semver the server, deprecate with
    aliases for one release?
+   **Resolved (P7): server `serverInfo.version` is semver (1.0.0 at
+   P7 completion).** Tool names are stable identifiers: renaming or
+   removing a tool/resource/prompt requires keeping the old name as a
+   deprecated alias for at least one minor release and noting it here;
+   additive schema changes are minor, breaking ones major. (Alias
+   mechanism itself is built when the first rename happens — no dead
+   code now.)
 8. Webhook/event subscription over MCP (server notifications) — needed, or
    do existing outgoing webhooks cover it?
+   **Deferred (P7):** existing outgoing webhooks cover events; MCP
+   stays stateless request/response (no SSE/notifications) until a
+   concrete client need appears.

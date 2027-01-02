@@ -119,7 +119,9 @@ Define once as CSS variables + Tailwind theme. Never hard-code hex in components
 
 - Dashboard: global + per-business; KPI cards (revenue, MRR, pipeline,
   outstanding), revenue chart, revenue-by-business, cold-email activity,
-  Needs Attention, AI Briefing. **Funnel chart is required:** per pipeline,
+  Needs Attention, AI Briefing. **Funnel chart is required on the
+  specific-business dashboard only** (never All Businesses, which also
+  has no lost counter and fetches no funnel analytics): per pipeline,
   each stage shows deal/contact count, conversion % to next, lost exits,
   avg days, MRR; clicking a stage opens that stage's deals. Lost-reason panel
   with AI summary (numbers from API, AI text clearly labeled). Implemented
@@ -555,11 +557,15 @@ state until hidden; never persisted in frontend storage.
 ## Per-business dashboard funnel (2027-01-01)
 
 - Specific-business dashboard: pipeline funnel is the hero directly under
-  the header/period picker (`components/PipelineFunnel.tsx`, variant
-  `hero`). Collected-revenue-by-business chart + revenue-share donut are
+  the header/period picker (`components/PipelineFunnel.tsx`).
+  Collected-revenue-by-business chart + revenue-share donut are
   All-Businesses-only; finance KPI cards and FinanceAnalytics cashflow
-  graphs stay below the funnel. All Businesses keeps revenue hero + the
-  standard funnel (with CSV export) lower down; no separate Reports page.
+  graphs stay below the funnel. **All Businesses has no pipeline funnel
+  and no lost counter** (2027-01-02): it is revenue/KPIs, collected-by-
+  business + share, FinanceAnalytics cashflow, forecast, top customers/
+  upcoming/activity/tasks/AI briefing and Insights only, and must not
+  fetch funnel analytics (`FunnelSection` also renders/fetches nothing
+  in All context if ever mounted there). No separate Reports page.
 - True funnel: one continuous connected shape — centered SVG trapezoid
   segments with shared boundary widths (each segment's top width equals
   the previous segment's bottom width, white seams, no gaps or detached
@@ -589,9 +595,10 @@ state until hidden; never persisted in frontend storage.
 - Pipeline selector: that business's pipelines, default/first preselected,
   last choice remembered per business in localStorage
   (`crm-funnel-pipeline:<business_id>`; a deleted pipeline falls back to
-  default/first). All-Businesses funnel also has a business selector.
-- Toggle Current snapshot (hero default) vs Entered in period (standard
-  default); the dashboard period picker drives entered/conversion/lost
+  default/first). No business selector: the funnel only exists inside a
+  specific business. CSV export stays on the specific-business funnel.
+- Toggle Current snapshot (default) vs Entered in period; the dashboard
+  period picker drives entered/conversion/lost
   in both modes. Empty states: no pipeline (create prompt), no stages,
   zero leads (desaturated coloured bands + Add leads), entered-zero hint to switch to
   snapshot, single-stage note. No chart library for the funnel (CSS/SVG).
@@ -669,9 +676,10 @@ state until hidden; never persisted in frontend storage.
   behind a finance.view note when finance figures are redacted — plus
   the full lost-reason breakdown (CSV export, all exit notes; needs
   deals.view) and the AI rejection summary for the Insights period.
-  The All-Businesses funnel is non-compact again so its CSV export
-  survives; forecast stays on the dashboard. No duplicate compact
-  lost/AI cards elsewhere on the dashboard.
+  Forecast stays on the dashboard; the pipeline funnel + lost counter
+  are specific-business only (see funnel section), while the Insights
+  lost-reason breakdown above stays in both contexts. No duplicate
+  compact lost/AI cards elsewhere on the dashboard.
 
 ## Scalability hardening (2027-01-01)
 

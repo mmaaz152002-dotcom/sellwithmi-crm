@@ -1431,3 +1431,38 @@ Management permission api_keys.manage (owner/admin only).
   Latent chatbot bug fixed: `PendingConfirmation.args` collided with
   `BaseException.args` (dict -> tuple of keys); renamed `tool_args`,
   approve-after-pause with arguments works again.
+
+## MCP P7 resources/prompts + hardening (2027-01-02, no migration)
+
+- `app/mcp_resources.py`: 8 resources (schema/pipelines/products/
+  templates/brand-kit/finance-categories/automation-triggers per
+  business + `crm://me/permissions`) and 5 prompts (weekly_report/
+  build_automation/clean_contacts/campaign_plan/pipeline_review).
+  Same auth path as tools: scope + role permission + master/channel/
+  group/resource toggles (toggle keys `resource:<slug>` /
+  `prompt:<name>` in `mcp_tool_settings`, no schema change), business
+  isolation (cross-business URI = `not_found`), read rate budget,
+  audit + usage rows with prefixed names (`kind` in usage API).
+  Admin API (`GET/PATCH /api/v1/mcp/tools`) and `crm_mcp_settings`
+  list/toggle them; tier is always auto (expanded tools keep theirs).
+  Prompt expansions name unavailable tools instead of inventing data;
+  campaign_plan stops before launch, build_automation asks before
+  publish. Resource lists cap at 200 items + total/truncated; no
+  bodies/signatures/secrets/external ids.
+- Client setup: `docs/MCP-CLIENTS.md` (Claude Desktop via stdio
+  proxy `app/mcp_stdio.py` - stdlib, env `CRM_MCP_URL` +
+  `CRM_MCP_API_KEY`, one key/business per instance, no DB; Codex
+  HTTP bearer env var or stdio; Claude.ai/ChatGPT hosted connectors
+  documented unverified - no OAuth server yet). Settings API-key UI
+  now offers the MCP scope bundles (`read-only`/`sales`/`full`/`mcp`).
+- Hardening: confirmation tokens single-use (nonce consumed in the
+  execution savepoint via a reserved idempotency row; replay ->
+  `confirmation_expired`); `POST /mcp` body cap 10 MB (413);
+  malformed JSON-RPC -> structured errors, unexpected exceptions ->
+  generic `internal_error`, `GET /mcp` -> 405; rate limiter locked +
+  bounded; listing preloads settings rows once per request
+  (`mcp_service.settings_cache`, request-scoped only); API-key auth
+  commits its usage update immediately (no write/row lock held during
+  tool execution); endpoint DB dispatch runs in the threadpool, not
+  on the event loop. Load script `scripts/mcp_load_test.py`;
+  measured numbers + deferred items in docs/MCP.md section 8.

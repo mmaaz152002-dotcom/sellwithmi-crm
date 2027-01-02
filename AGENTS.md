@@ -27,8 +27,11 @@ FluentCRM + FluentBoards, with AI.
   invoices, payments, LTV, MRR), cold-email sequences + unified inbox +
   campaigns, automations, projects/tasks, AI (OpenRouter), per-business API
   contact sync, user roles/permissions, PWA.
-- Dashboard must include a funnel chart (count/conversion/lost/avg-days/MRR
-  per pipeline stage) and lost-reason analysis with AI summary.
+- Specific-business dashboard must include a funnel chart (count/
+  conversion/lost/avg-days/MRR per pipeline stage) + lost counter; the
+  All Businesses dashboard has neither and fetches no funnel analytics
+  (revenue/cashflow/KPIs/forecast/Insights). Lost-reason analysis with
+  AI summary lives in Dashboard Insights (both contexts).
 - Design reference: approved UI mockups (agency dashboard, pipeline Kanban,
   contact finance, cold-email inbox), Sellwithmi colors — charcoal `#2E2E2E`,
   green `#00B14F`, off-white `#F7F7F7`, mint `#E3FAF5`. Tokens in `FRONTEND.md`.
@@ -106,7 +109,7 @@ Contact/Company → Deal (sales Kanban, product line items with prices)
 
 - `backend/app/` — FastAPI app: `main.py`, `config.py`, `db.py`, `models.py`,
   `permissions.py`, `security.py`, `schemas.py`, `deps.py`, `audit.py`,
-  `mcp_registry.py`/`mcp_service.py`/`mcp_tools_read.py`/`mcp_tools_write.py`/`mcp_tools_email.py`/`mcp_tools_automations.py`/`mcp_tools_finance_projects.py`/`mcp_tools_admin.py`/`chat_service.py` (MCP + chatbot, one registry), `routers/mcp.py`, `routers/auth.py`, `routers/admin_logs.py` (+ `system_log_service.py` capture/redaction/retention),
+  `mcp_registry.py`/`mcp_service.py`/`mcp_tools_read.py`/`mcp_tools_write.py`/`mcp_tools_email.py`/`mcp_tools_automations.py`/`mcp_tools_finance_projects.py`/`mcp_tools_admin.py`/`mcp_resources.py` (resources+prompts)/`mcp_stdio.py` (stdio proxy)/`chat_service.py` (MCP + chatbot, one registry), `routers/mcp.py`, `routers/auth.py`, `routers/admin_logs.py` (+ `system_log_service.py` capture/redaction/retention),
   `routers/businesses.py`, `routers/contacts.py`, `routers/deals.py`,
   `routers/finance.py` (+ `finance_ledger.py` ledger/categories/analytics aggregates, `finance_import.py` CSV/XLSX parser), `routers/analytics.py`, `routers/email.py`, `routers/email_connections.py` (+ `email_connections_service.py`), `routers/inbox.py`, `routers/automations.py`, `routers/projects.py`, `email_service.py`, `inbox_service.py`, `automation_service.py`, `project_service.py` (templates/tasks/recurring/overdue scan), `bootstrap.py` (manual), `reset_fresh.py` (manual wipe), `worker.py` (email queue + replies + mailbox sync + automations + overdue tasks)
 - `backend/alembic/` migrations; `backend/tests/` pytest suite
@@ -116,13 +119,66 @@ Contact/Company → Deal (sales Kanban, product line items with prices)
 - `docs/` — spec, sequential prompts, color theme, `ui/` mockups,
   `PERMISSIONS.md`, `ARCHITECTURE.md`, `DECISIONS.md`, `PROGRESS.md`,
   `MCP.md` (living MCP + chatbot design/status tracker — update its status
-  table in the same commit whenever app features or MCP tools change) and
+  table in the same commit whenever app features or MCP tools change),
+  `MCP-CLIENTS.md` (Claude/Codex/ChatGPT setup) and
   `MCP-PROMPTS.md` (sequential P0–P7 build prompts; one tool registry powers
   external MCP clients and the in-CRM chatbot)
 - `docker-compose.yml`, `.env.example`, `README.md`
 - `AGENTS.md`, `BACKEND.md`, `FRONTEND.md` — instruction files (repo root)
 
 ## Current status
+
+- All Businesses dashboard: funnel removed (2027-01-02, frontend only,
+  not pushed, no migration/backend change): the standard All-Businesses
+  `FunnelSection` (business+pipeline selectors, funnel + Lost counter,
+  funnel CSV) is gone from `pages/Dashboard.tsx`; All is KPIs, collected
+  revenue by business + share, FinanceAnalytics cashflow, forecast, top
+  customers/upcoming/activity/tasks/AI briefing and Insights (incl.
+  lost-reason breakdown + AI rejection summary). Analytics audit: All
+  fetches only dashboard/forecast/lost-reasons (Insights) — no
+  pipelines/funnel fetch. `components/PipelineFunnel.tsx` is now
+  specific-business-only (dead standard variant/compact/business
+  selector removed; hero rendering, current-snapshot default, pipeline
+  memory, CSV export and Lost counter unchanged) and renders/fetches
+  nothing if mounted in All context (queries disabled, returns null
+  after hooks). Verified: frontend build passes (strict TS), node
+  tests 31 passed. Next: parent pushes; Gerald verify All dashboard has
+  no funnel/lost counter and a specific business still shows both.
+
+- MCP P7 resources/prompts + client docs + hardening (2027-01-02,
+  backend + docs + small frontend, not pushed, no migration):
+  **MCP build complete (P0-P7)** - 118 tools + 8 resources + 5
+  prompts. Resources (`backend/app/mcp_resources.py`): schema/
+  pipelines/products/templates/brand-kit/finance-categories/
+  automation-triggers per business + `crm://me/permissions`;
+  prompts: weekly_report/build_automation/clean_contacts/
+  campaign_plan/pipeline_review. Same auth as tools (scope + role +
+  master/channel/group/resource toggles via `resource:`/`prompt:`
+  keys in mcp_tool_settings; admin API + crm_mcp_settings list/
+  toggle them; usage rows tagged kind=resource/prompt; cross-
+  business URI = not_found; campaign_plan stops before launch,
+  build_automation asks before publish, unavailable tools named).
+  Client docs `docs/MCP-CLIENTS.md`: Claude Desktop via stdio proxy
+  (`backend/app/mcp_stdio.py`, one key/business per instance),
+  Codex HTTP bearer env var or stdio; Claude.ai/ChatGPT hosted
+  connectors unverified (no OAuth server yet, documented honestly).
+  Settings API-key UI now offers MCP scope bundles (read-only/
+  sales/full/mcp). Hardening: confirmation tokens single-use
+  (replay -> confirmation_expired), POST /mcp 10 MB body cap (413),
+  malformed JSON-RPC structured errors + generic internal_error,
+  GET /mcp 405, locked/bounded rate limiter, listing settings
+  preload (was ~3 queries x 118 tools), API-key auth commits usage
+  update immediately (no lock held during execution), endpoint DB
+  dispatch in threadpool (was blocking the event loop). Load
+  (`scripts/mcp_load_test.py`, single uvicorn/SQLite): mix 100@10
+  57 req/s p50 56ms p95 889ms 0 errors (before fixes: >120s timeout,
+  database-locked + 37% transport errors); dashboard 30@5 p50 118ms
+  p95 420ms. Deferred: OAuth, audit/usage write batching, Postgres
+  load at volume (docs/MCP.md section 8/9). Tests:
+  `backend/tests/test_mcp_p7.py` (11); full backend pytest 325
+  passed; frontend build passes. Next: parent pushes; Gerald
+  manual verify with a real client + read-only key (weekly_report
+  vs dashboard, disable Reporting group, check Usage).
 
 - MCP P6 admin/system tools (2027-01-02, backend only, not pushed,
   no migration, no frontend): 13 tools in
