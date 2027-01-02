@@ -1,3 +1,4 @@
+import { SkeletonBlock } from "./PageLoading";
 import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -530,9 +531,11 @@ export default function Chatbot({ businessId, businessName }: {
       </button>
       <div className="mt-3 min-h-0 flex-1 space-y-1 overflow-y-auto">
         {conversations.isPending ? (
-          <p className="flex items-center gap-2 px-2 py-3 text-sm text-[#777]">
-            <Loader2 size={15} className="animate-spin" /> Loading history…
-          </p>
+          <div className="space-y-2 px-1 py-2" role="status" aria-busy="true"
+              aria-label="Loading history">
+            {[0, 1, 2, 3].map(i =>
+              <SkeletonBlock key={i} className="h-10 w-full" />)}
+          </div>
         ) : conversations.isError ? (
           <div className="rounded-xl bg-[#FEE2E2] px-3 py-2.5 text-[13px] text-[#B91C1C]">
             {errText(conversations.error)}
@@ -616,9 +619,12 @@ export default function Chatbot({ businessId, businessName }: {
         <div ref={threadRef} className="min-h-0 flex-1 overflow-y-auto px-4 py-4"
           aria-live="polite" aria-label="Chat messages">
           {loadConversation.isPending ? (
-            <p className="flex items-center gap-2 text-sm text-[#777]">
-              <Loader2 size={15} className="animate-spin" /> Loading conversation…
-            </p>
+            <div className="space-y-3" role="status" aria-busy="true"
+                aria-label="Loading conversation">
+              <SkeletonBlock className="h-14 w-2/3 rounded-2xl" />
+              <SkeletonBlock className="h-14 w-1/2 rounded-2xl ml-auto" />
+              <SkeletonBlock className="h-20 w-3/4 rounded-2xl" />
+            </div>
           ) : messages.length === 0 && !activity ? (
             <div className="mx-auto max-w-lg pt-6 text-center">
               <span className="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-[#E3FAF5] text-[#00B14F]">

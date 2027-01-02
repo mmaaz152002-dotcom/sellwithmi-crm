@@ -1,5 +1,6 @@
 import { NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
-import { useEffect, useRef, useState } from "react";
+import { Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { useIsFetching } from "@tanstack/react-query";
 import { LayoutDashboard, Users, KanbanSquare, Inbox, Mail, FolderKanban, Zap,
          Wallet, Package, Settings, Search, Plus, LogOut, Sparkles,
          CalendarDays, Moon, Sun, Download, RefreshCw, Ellipsis, Bot,
@@ -13,6 +14,7 @@ import {
 import { InboxUnreadBadge, NotificationsBell } from "./NotificationsBell";
 import { CopilotDrawer } from "./Ai";
 import CommandPalette from "./CommandPalette";
+import { PageSkeleton, skeletonVariantForPath } from "./PageLoading";
 import { applyUpdate, canInstall, hasUpdate, onPwaChange, promptInstall } from "../lib/pwa";
 
 /* Nav structure/context/permission rules live in lib/navigation.ts;
@@ -26,6 +28,64 @@ const NAV_ICONS: Record<NavItemId, LucideIcon> = {
   automations: Zap, projects: FolderKanban, finance: Wallet,
   chat: Bot, settings: Settings,
 };
+
+/* Warm the lazy route chunk on nav hover/focus/touch so the click
+ * rarely suspends at all. Same modules main.tsx lazy-loads, so Vite
+ * serves the already-fetched chunk. */
+const ROUTE_PREFETCH: Record<string, () => Promise<unknown>> = {
+  "/": () => import("../pages/Dashboard"),
+  "/calendar": () => import("../pages/Calendar"),
+  "/contacts": () => import("../pages/Contacts"),
+  "/pipeline": () => import("../pages/Pipeline"),
+  "/inbox": () => import("../pages/Inbox"),
+  "/products": () => import("../pages/Pipeline"),
+  "/email": () => import("../pages/Email"),
+  "/automations": () => import("../pages/Automations"),
+  "/projects": () => import("../pages/Projects"),
+  "/finance": () => import("../pages/Finance"),
+  "/chat": () => import("./Chatbot"),
+  "/settings": () => import("../pages/Settings"),
+};
+const prefetched = new Set<string>();
+function prefetchRoute(path: string) {
+  if (prefetched.has(path)) return;
+  prefetched.add(path);
+  ROUTE_PREFETCH[path]?.().catch(() => prefetched.delete(path));
+}
+const prefetchProps = (path: string) => ({
+  onMouseEnter: () => prefetchRoute(path),
+  onFocus: () => prefetchRoute(path),
+  onTouchStart: () => prefetchRoute(path),
+});
+
+/* Thin green progress bar while a route chunk or page data loads.
+ * Delayed 120ms so fast/cached navigation shows nothing at all. */
+function TopProgressBar({ active }: { active: boolean }) {
+  const [visible, setVisible] = useState(false);
+  useEffect(() => {
+    if (!active) { setVisible(false); return; }
+    const t = setTimeout(() => setVisible(true), 120);
+    return () => clearTimeout(t);
+  }, [active]);
+  if (!visible) return null;
+  return <div className="fixed top-0 inset-x-0 z-50 h-[3px] overflow-hidden"
+      role="progressbar" aria-label="Loading page">
+    <div className="top-progress-bar h-full w-1/3 bg-[#00B14F] rounded-r-full" />
+  </div>;
+}
+
+/* Suspense fallback INSIDE the Shell: sidebar/header stay mounted,
+ * only the content area shows a layout-shaped skeleton. */
+function RouteFallback({ pathname, onActive }: {
+  pathname: string; onActive: (active: boolean) => void;
+}) {
+  useEffect(() => {
+    onActive(true);
+    return () => onActive(false);
+  }, [onActive]);
+  return <PageSkeleton variant={skeletonVariantForPath(pathname)}
+    label="Loading page" />;
+}
 
 export function useDarkMode() {
   const [dark, setDark] = useState(() =>
@@ -48,6 +108,10 @@ export default function Shell() {
   const [palette, setPalette] = useState(false);
   const [more, setMore] = useState(false);
   const [notice, setNotice] = useState("");
+  const [routeLoading, setRouteLoading] = useState(false);
+  const fetching = useIsFetching();
+  const setRouteActive = useCallback(
+    (active: boolean) => setRouteLoading(active), []);
   const [, setTick] = useState(0);
   const { dark, toggle } = useDarkMode();
   useEffect(() => onPwaChange(() => setTick((t) => t + 1)), []);
@@ -133,6 +197,7 @@ export default function Shell() {
 
   return (
     <div className="min-h-screen md:flex">
+      <TopProgressBar active={routeLoading || fetching > 0} />
       <aside className="hidden md:flex w-60 shrink-0 flex-col bg-[#2E2E2E] text-[#E8E8E8] p-4 sticky top-0 h-screen overflow-y-auto">
         <div className="text-xl font-bold px-2">SellWith<span className="text-[#00B14F]">MI</span>
           <span className="block text-xs font-medium text-[#A3A3A3] tracking-widest">CRM</span></div>
@@ -146,7 +211,7 @@ export default function Shell() {
               <div className="space-y-1">
                 {items.map((item) => {
                   const Icon = NAV_ICONS[item.id] ?? Sparkles;
-                  return <NavLink key={item.id} to={item.path}
+                  return <NavLink key={item.id} to={item.path} {...prefetchProps(item.path)}
                     end={item.path === "/"}
                     className={({ isActive }) =>
                       `flex items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-medium ${isActive ? "bg-[#00B14F] text-white" : "hover:bg-[#3D3D3D]"}`}>
@@ -194,13 +259,22 @@ export default function Shell() {
                 onClick={() => nav("/contacts")}>
                 <Plus size={16} aria-hidden /> New Contact</button>}
         </header>
-        <main className="p-4 md:p-6 max-w-[1500px] mx-auto"><Outlet /></main>
+        <main className="p-4 md:p-6 max-w-[1500px] mx-auto">
+          <Suspense fallback={<RouteFallback pathname={location.pathname}
+              onActive={setRouteActive} />}>
+            {/* key=pathname (not search) so filter/query changes do
+                not remount or re-animate the page. */}
+            <div key={location.pathname} className="page-enter">
+              <Outlet />
+            </div>
+          </Suspense>
+        </main>
       </div>
       <nav className="md:hidden fixed bottom-0 inset-x-0 bg-[#2E2E2E] text-[#E8E8E8] grid grid-cols-5 py-2 z-20"
            aria-label="Mobile">
         {mobile.map((item) => {
           const Icon = NAV_ICONS[item.id] ?? Sparkles;
-          return <NavLink key={item.id} to={item.path} end={item.path === "/"}
+          return <NavLink key={item.id} to={item.path} {...prefetchProps(item.path)} end={item.path === "/"}
             className={({ isActive }) =>
               `flex flex-col items-center gap-0.5 text-[11px] py-1 ${isActive ? "text-[#00B14F]" : ""}`}>
             <Icon size={20} aria-hidden />{item.label}</NavLink>;
@@ -222,7 +296,7 @@ export default function Shell() {
               <div className="grid grid-cols-3 gap-2">
                 {items.map((item) => {
                   const Icon = NAV_ICONS[item.id] ?? Sparkles;
-                  return <NavLink key={item.id} to={item.path}
+                  return <NavLink key={item.id} to={item.path} {...prefetchProps(item.path)}
                     end={item.path === "/"} onClick={() => setMore(false)}
                     className={({ isActive }) =>
                       `flex flex-col items-center gap-1 rounded-xl px-2 py-3 text-xs ${isActive ? "bg-[#00B14F] text-white" : "hover:bg-[#3D3D3D]"}`}>

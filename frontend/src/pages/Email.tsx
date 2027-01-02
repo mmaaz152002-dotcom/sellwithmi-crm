@@ -1,3 +1,4 @@
+import { TableSkeleton } from "../components/PageLoading";
 import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Mail, Pause, Play, Plus, Send, ShieldCheck, Trash2, X } from "lucide-react";
@@ -211,7 +212,7 @@ function Sequences({ businessId }: { businessId: string }) {
       <button className="btn-primary text-sm flex items-center gap-1 shrink-0"
         onClick={() => setEditing("new")}><Plus size={16} /> New sequence</button></div>
     {msg && <div className="card p-3 mb-3 text-sm text-[#B91C1C]">{msg}</div>}
-    {sequences.isLoading ? <div className="card p-8 text-center text-sm text-[#777]">Loading…</div>
+    {sequences.isLoading ? <TableSkeleton label="Loading sequences" />
     : !sequences.data?.length ? <div className="card p-10 text-center text-sm text-[#555]">
         No sequences yet.</div>
     : <div className="space-y-3">{sequences.data.map(s =>
@@ -437,7 +438,7 @@ function Accounts({ businessId }: { businessId: string }) {
               </li>)}</ul>}
     </div>
     {accounts.isLoading
-      ? <div className="card p-8 text-center text-sm text-[#777]">Loading…</div>
+      ? <TableSkeleton label="Loading" />
       : !accounts.data?.length
         ? <div className="card p-10 text-center text-sm text-[#555]">
             No legacy sending accounts for this business. Add a connection
@@ -562,7 +563,7 @@ function AnalyticsTab({ businessId }: { businessId: string }) {
   const queue = useEmail<{ stats: Record<string, number>;
     jobs: { id: string; type: string; status: string; run_at: string;
       attempts: number; last_error?: string }[] }>(businessId, "queue", "queue");
-  if (data.isLoading) return <div className="card p-8 text-center text-sm text-[#777]">Loading…</div>;
+  if (data.isLoading) return <TableSkeleton label="Loading" />;
   if (data.error || !data.data) return <div className="card p-8 text-center text-sm text-[#B91C1C]">
     {(data.error as Error)?.message || "Analytics unavailable"}</div>;
   const t = data.data.totals;

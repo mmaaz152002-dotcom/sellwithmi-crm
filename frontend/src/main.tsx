@@ -7,6 +7,7 @@ import { AuthProvider, useAuth } from "./lib/auth";
 import { registerPwa } from "./lib/pwa";
 import Shell from "./components/Shell";
 import NavGuard from "./components/NavGuard";
+import { PageSkeleton } from "./components/PageLoading";
 
 const Dashboard = lazy(() => import("./pages/Dashboard"));
 const Settings = lazy(() => import("./pages/Settings"));
@@ -43,16 +44,6 @@ function ChatPage() {
       businessName={membership?.business_name} /></div>;
 }
 
-export function Skeleton({ label = "Loading" }: { label?: string }) {
-  return <div aria-label={label} className="space-y-3">
-    <div className="h-8 w-56 rounded-xl bg-[#F0F2F1] animate-pulse" />
-    <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-3">
-      {[1, 2, 3, 4].map((i) =>
-        <div key={i} className="h-28 rounded-[20px] bg-[#F0F2F1] animate-pulse" />)}
-    </div>
-    <div className="h-64 rounded-[20px] bg-[#F0F2F1] animate-pulse" />
-  </div>;
-}
 
 class ErrorBoundary extends React.Component<
   { children: React.ReactNode }, { error: Error | null }> {
@@ -90,18 +81,38 @@ function ReportsRedirect() {
     navigate("/#insights", { replace: true,
       state: { notice: "Reports now lives in Dashboard Insights." } });
   }, [navigate]);
-  return <Skeleton label="Opening Dashboard Insights" />;
+  return <PageSkeleton variant="dashboard" label="Opening Dashboard Insights" />;
+}
+
+/* Public (no-Shell) lazy routes get their own Suspense boundary.
+ * Protected routes suspend inside the Shell (see Shell.tsx) so the
+ * sidebar/header never unmount during navigation. */
+function publicPage(element: React.ReactNode) {
+  return <Suspense fallback={
+    <main className="min-h-screen p-6 max-w-3xl mx-auto w-full">
+      <PageSkeleton variant="settings" label="Loading" />
+    </main>}>{element}</Suspense>;
 }
 
 function Protected() {
   const { me, loading } = useAuth();
   if (loading) return <main className="min-h-screen p-6 max-w-5xl mx-auto">
-    <Skeleton label="Loading your workspace" /></main>;
+    <PageSkeleton variant="dashboard" label="Loading your workspace" /></main>;
   if (!me) return <Navigate to="/login" replace />;
   return <Shell />;
 }
 
-const qc = new QueryClient();
+/* staleTime: revisiting a page within 30s renders cached content
+ * instantly (no loading flash); mutations still invalidate, and
+ * explicit refetch/polling is unaffected. Previous content stays
+ * visible during background refetches (pages key skeletons on
+ * isLoading, which is false once data exists). */
+const qc = new QueryClient({
+  defaultOptions: { queries: {
+    staleTime: 30_000, gcTime: 10 * 60_000, retry: 1,
+    refetchOnWindowFocus: false,
+  } },
+});
 registerPwa();
 createRoot(document.getElementById("root")!).render(
   <React.StrictMode>
@@ -109,16 +120,14 @@ createRoot(document.getElementById("root")!).render(
       <QueryClientProvider client={qc}>
         <BrowserRouter>
           <AuthProvider>
-            <Suspense fallback={<main className="min-h-screen p-6 max-w-5xl mx-auto">
-              <Skeleton /></main>}>
-              <Routes>
-                <Route path="/login" element={<Login />} />
-                <Route path="/register" element={<Register />} />
-                <Route path="/forgot-password" element={<Forgot />} />
-                <Route path="/reset-password" element={<Reset />} />
-                <Route path="/accept-invite" element={<AcceptInvite />} />
-                <Route path="/book/:slug" element={<BookingPublicPage />} />
-                <Route path="/book/manage/:token" element={<BookingManagePage />} />
+            <Routes>
+                <Route path="/login" element={publicPage(<Login />)} />
+                <Route path="/register" element={publicPage(<Register />)} />
+                <Route path="/forgot-password" element={publicPage(<Forgot />)} />
+                <Route path="/reset-password" element={publicPage(<Reset />)} />
+                <Route path="/accept-invite" element={publicPage(<AcceptInvite />)} />
+                <Route path="/book/:slug" element={publicPage(<BookingPublicPage />)} />
+                <Route path="/book/manage/:token" element={publicPage(<BookingManagePage />)} />
                 <Route element={<Protected />}>
                   {/* NavGuard: hidden-in-this-context nav routes get a
                       friendly select-business / no-permission state on
@@ -140,8 +149,7 @@ createRoot(document.getElementById("root")!).render(
                   <Route path="/settings" element={<NavGuard><Settings /></NavGuard>} />
                   <Route path="*" element={<NotFound />} />
                 </Route>
-              </Routes>
-            </Suspense>
+            </Routes>
           </AuthProvider>
         </BrowserRouter>
       </QueryClientProvider>

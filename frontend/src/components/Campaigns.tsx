@@ -1,3 +1,4 @@
+import { CardGridSkeleton, TableSkeleton, SkeletonBlock } from "./PageLoading";
 import { useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -650,7 +651,7 @@ function CampaignWizard({ businessId, initial, accounts, lists, tags, segments,
 
     {step === 3 && <div className="space-y-4">
       {review.isLoading || !r
-        ? <p className="text-sm text-[#777]">Running pre-launch checks…</p>
+        ? <div className="grid lg:grid-cols-2 gap-3" role="status" aria-busy="true" aria-label="Running pre-launch checks">{[0,1,2,3].map(i => <SkeletonBlock key={i} className="h-16 w-full" />)}</div>
         : <>
           <div className="grid lg:grid-cols-2 gap-3">
             {r.items.map(item =>
@@ -811,7 +812,7 @@ function CampaignDetail({ businessId, campaignId, onBack, actions }: {
     retry: false,
   });
   if (report.isLoading)
-    return <div className="card p-8 text-center text-sm text-[#777]">Loading report…</div>;
+    return <CardGridSkeleton label="Loading report" />;
   if (report.error || !report.data)
     return <div className="card p-8 text-center text-sm text-[#B91C1C]">
       {(report.error as Error)?.message || "Report unavailable"}
@@ -952,7 +953,7 @@ function CampaignDetail({ businessId, campaignId, onBack, actions }: {
         </select>
       </div>
       {recipients.isLoading
-        ? <p className="text-sm text-[#777]">Loading recipients…</p>
+        ? <TableSkeleton rows={4} label="Loading recipients" />
         : !recipients.data?.items.length
           ? <p className="text-sm text-[#777]">No recipients match.</p>
           : <div className="overflow-x-auto"><table className="w-full text-sm">
@@ -1147,7 +1148,7 @@ export function CampaignsTab({ businessId }: { businessId: string }) {
     </div>
     {msg && <div className="card p-3 mb-3 text-sm text-[#B91C1C]">{msg}</div>}
     {campaigns.isLoading
-      ? <div className="card p-8 text-center text-sm text-[#777]">Loading…</div>
+      ? <TableSkeleton label="Loading campaigns" />
       : campaigns.error
         ? <div className="card p-8 text-center text-sm text-[#B91C1C]">
             {(campaigns.error as Error).message}</div>

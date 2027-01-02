@@ -1,3 +1,4 @@
+import { CardGridSkeleton, TableSkeleton } from "../components/PageLoading";
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Copy, Pause, Play, Plus, Trash2, X, Zap } from "lucide-react";
@@ -131,7 +132,7 @@ function AutomationList({ businessId, onEdit }: { businessId: string;
     mutationFn: (a: Automation) => api.del(`/api/v1/businesses/${businessId}/automations/${a.id}`),
     onSuccess: () => { setToggleErr(""); invalidate(); },
     onError: (e) => setToggleErr(e instanceof Error ? e.message : "Delete failed") });
-  if (list.isLoading) return <p className="mt-6 text-sm">Loading automations…</p>;
+  if (list.isLoading) return <div className="mt-6"><TableSkeleton label="Loading automations" /></div>;
   if (list.error) return <p className="mt-6 text-sm text-[#B91C1C]">{String(list.error)}</p>;
   return <div className="mt-5">
     <button className="btn-primary flex items-center gap-1" onClick={() => onEdit("new")}>
@@ -182,7 +183,7 @@ function Templates({ businessId, onCloned }: { businessId: string;
     mutationFn: (key: string) =>
       api.post<Automation>(`/api/v1/businesses/${businessId}/automations/templates/${key}/clone`),
     onSuccess: (a) => { qc.invalidateQueries({ queryKey: ["automations"] }); onCloned(a); } });
-  if (meta.isLoading) return <p className="mt-6 text-sm">Loading templates…</p>;
+  if (meta.isLoading) return <div className="mt-6"><CardGridSkeleton cards={8} label="Loading templates" /></div>;
   if (meta.error) return <p className="mt-6 text-sm text-[#B91C1C]">
     Could not load templates. Reload the page to retry.</p>;
   if (!meta.data?.templates.length) return <div className="card p-8 text-center mt-5">
@@ -204,7 +205,7 @@ function Templates({ businessId, onCloned }: { businessId: string;
 function Runs({ businessId }: { businessId: string }) {
   const runs = useAuto<Run[]>(businessId, "runs", "automation-runs?limit=100");
   const [open, setOpen] = useState<string | null>(null);
-  if (runs.isLoading) return <p className="mt-6 text-sm">Loading runs…</p>;
+  if (runs.isLoading) return <div className="mt-6"><TableSkeleton label="Loading runs" /></div>;
   if (runs.error) return <p className="mt-6 text-sm text-[#B91C1C]">
     Could not load run history. Reload the page to retry.</p>;
   if (!runs.data?.length) return <div className="card p-8 text-center mt-5">

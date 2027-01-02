@@ -128,6 +128,23 @@ Contact/Company → Deal (sales Kanban, product line items with prices)
 
 ## Current status
 
+- Navigation white-flash fix + transitions (2027-01-02, frontend
+  only): root cause was the top-level Suspense in main.tsx wrapping
+  the whole Shell, so a lazy route chunk unmounted sidebar/header
+  and flashed the fallback; pages also showed plain "Loading…" text.
+  Now Suspense lives inside Shell (content area only, layout-shaped
+  PageSkeleton per route via lib/pageSkeleton.ts), public routes have
+  their own boundary, nav hover/focus/touch prefetches route chunks,
+  thin green top progress bar (120ms delay) during route/data load,
+  180ms fade+6px page-enter (key=pathname, reduced-motion safe),
+  QueryClient staleTime 30s so revisits render cached content and
+  refetches keep previous content. All page-level loading text
+  standardized to shared components/PageLoading.tsx skeletons
+  (dashboard/table/board/cards/detail/settings/chat + table rows).
+  Verified: frontend build, node tests 44 (incl. page-loading).
+  Gerald: redeploy + hard refresh, navigate Dashboard/Contacts/
+  Pipeline/Settings — shell stays, no white flash.
+
 - Chatbot money + live-status chat UI (2027-01-02): money presented to
   models is annotated (`app/money_format.py`): every int *_minor in MCP
   tool results/previews, chatbot tool messages and copilot/briefing

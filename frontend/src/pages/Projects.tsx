@@ -1,3 +1,4 @@
+import { BoardSkeleton, CardGridSkeleton, TableSkeleton, SkeletonBlock } from "../components/PageLoading";
 import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowDown, ArrowUp, CalendarDays, Check, ChevronLeft, ChevronRight,
@@ -183,7 +184,7 @@ function ProjectList({ businessId, onOpen, onTask }: { businessId: string;
       {all && <span className="text-xs text-[#777]">Select a business to create
         projects and tasks.</span>}
     </div>
-    {projects.isLoading && <div className="card p-6 text-sm text-[#777]">Loading projects…</div>}
+    {projects.isLoading && <CardGridSkeleton cards={8} label="Loading projects" />}
     {projects.error && <div className="card p-6 text-sm text-[#B91C1C]">{errMsg(projects.error)}</div>}
     {!projects.isLoading && !rows.length &&
       <div className="card p-10 text-center">
@@ -394,7 +395,7 @@ function ProjectBoard({ businessId, projectId, onBack, onTask }: { businessId: s
     mutationFn: (body: Record<string, unknown>) =>
       api.patch(`/api/v1/businesses/${businessId}/projects/${projectId}`, body),
     onSuccess: () => invalidateProjects(qc) });
-  if (board.isLoading) return <div className="card p-6 mt-4 text-sm text-[#777]">Loading board…</div>;
+  if (board.isLoading) return <div className="mt-4"><BoardSkeleton label="Loading board" /></div>;
   if (board.error || !board.data)
     return <div className="card p-6 mt-4 text-sm text-[#B91C1C]">{errMsg(board.error)}</div>;
   const p = board.data.project;
@@ -580,7 +581,7 @@ function MyTasks({ onTask }: { onTask: (bid: string, id: string) => void }) {
           className={status === s ? "btn-primary text-sm capitalize" : "btn-ghost text-sm capitalize"}>
           {s ? s.replaceAll("_", " ") : "All"}</button>)}
     </div>
-    {tasks.isLoading && <div className="card p-6 text-sm text-[#777]">Loading your tasks…</div>}
+    {tasks.isLoading && <TableSkeleton label="Loading your tasks" />}
     {tasks.error && <div className="card p-6 text-sm text-[#B91C1C]">{errMsg(tasks.error)}</div>}
     {!tasks.isLoading && !tasks.data?.length &&
       <div className="card p-10 text-center text-sm text-[#555]">
@@ -676,7 +677,7 @@ function Templates({ businessId, onOpen }: { businessId: string;
         due_at: due ? new Date(due).toISOString() : undefined }),
     onSuccess: p => { setUsing(null); invalidateProjects(qc); onOpen(p.id); } });
   return <div className="mt-4">
-    {templates.isLoading && <div className="card p-6 text-sm text-[#777]">Loading templates…</div>}
+    {templates.isLoading && <CardGridSkeleton cards={8} label="Loading templates" />}
     {templates.error && <div className="card p-6 text-sm text-[#B91C1C]">{errMsg(templates.error)}</div>}
     <div className="grid sm:grid-cols-2 xl:grid-cols-3 gap-4">
       {templates.data?.map(t => <div key={t.id} className="card p-5">
@@ -804,7 +805,7 @@ export function TaskDrawer({ businessId, taskId, onClose, onOpenTask }: {
       {error && <div className="bg-[#FEE2E2] text-[#B91C1C] rounded-2xl p-3 text-sm mb-4">
         {errMsg(error)}</div>}
       {msg && <div className="bg-[#E3FAF5] text-[#007A38] rounded-2xl p-3 text-sm mb-4">{msg}</div>}
-      {task.isLoading && <div className="text-sm text-[#777]">Loading task…</div>}
+      {task.isLoading && <div className="space-y-2" role="status" aria-busy="true" aria-label="Loading task"><SkeletonBlock className="h-4 w-2/3" /><SkeletonBlock className="h-4 w-1/2" /><SkeletonBlock className="h-20 w-full" /></div>}
       {t && <div className="space-y-6">
         <div className="flex flex-wrap gap-2 items-center">
           <Badge s={t.status} />
@@ -1026,7 +1027,7 @@ export function ContactProjects({ businessId, contactId }: { businessId: string;
   const data = useQuery({ queryKey: ["projects", "contact", businessId, contactId],
     queryFn: () => api.get<{ projects: Project[]; tasks: Task[] }>(
       `/api/v1/businesses/${businessId}/contacts/${contactId}/projects`) });
-  if (data.isLoading) return <div className="card p-6 text-sm text-[#777]">Loading projects…</div>;
+  if (data.isLoading) return <CardGridSkeleton label="Loading projects" />;
   if (data.error) return <div className="card p-6 text-sm text-[#B91C1C]">{errMsg(data.error)}</div>;
   const { projects, tasks } = data.data || { projects: [], tasks: [] };
   return <div className="space-y-4">

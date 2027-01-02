@@ -1,3 +1,4 @@
+import { BoardSkeleton, CardGridSkeleton, TableSkeleton, SkeletonBlock } from "../components/PageLoading";
 import { useEffect, useMemo, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -208,7 +209,7 @@ function DealDrawer({ businessId, dealId, pipeline, onClose }: { businessId: str
         <button onClick={onClose} aria-label="Close" className="p-1 hover:bg-[#F0F2F1] rounded-full"><X size={20} /></button>
       </div>
       <ErrorBox error={deal.error || patch.error || move.error} />
-      {deal.isLoading && <div className="text-sm text-[#777]">Loading deal…</div>}
+      {deal.isLoading && <div className="space-y-2" role="status" aria-busy="true" aria-label="Loading deal"><SkeletonBlock className="h-4 w-2/3" /><SkeletonBlock className="h-4 w-1/2" /><SkeletonBlock className="h-20 w-full" /></div>}
       {d && <div className="space-y-5">
         <div className="flex flex-wrap gap-2 items-center">
           <span className={`px-2.5 py-1 rounded-full text-xs font-semibold ${statusBadge(d.status)}`}>{d.status}</span>
@@ -615,7 +616,7 @@ export default function PipelinePage() {
       </div>
     </div>
     {pipelines.isLoading || board.isLoading
-      ? <div className="card p-10 text-center text-sm text-[#777]">Loading pipeline…</div>
+      ? <BoardSkeleton label="Loading pipeline" />
       : !pipeline
       ? <div className="card p-10 text-center text-sm text-[#555]">
           No pipeline for this business yet.
@@ -698,7 +699,7 @@ export function ContactDeals({ businessId, contactId }: { businessId: string; co
         onClick={() => setShowCreate(true)}><Plus size={15} /> New deal</button>
     </div>
     <ErrorBox error={deals.error} />
-    {deals.isLoading ? <div className="card p-6 text-center text-sm text-[#777]">Loading deals…</div>
+    {deals.isLoading ? <TableSkeleton label="Loading deals" />
       : !deals.data?.length ? <div className="card p-8 text-center text-sm text-[#555]">
           No deals for this contact yet.</div>
       : <div className="card divide-y divide-[#F0F2F1]">{deals.data.map(d =>
@@ -747,7 +748,7 @@ export function ProductsPage() {
         onClick={() => setShowCreate(true)}><Plus size={16} /> New product</button>
     </div>
     <ErrorBox error={products.error || archive.error} />
-    {products.isLoading ? <div className="card p-10 text-center text-sm text-[#777]">Loading products…</div>
+    {products.isLoading ? <CardGridSkeleton cards={8} label="Loading products" />
       : !products.data?.length ? <div className="card p-10 text-center text-sm text-[#555]">
           No products yet. Add your first plan or service.</div>
       : <div className="card overflow-x-auto"><table className="w-full text-sm">

@@ -1,3 +1,4 @@
+import { CardGridSkeleton, TableSkeletonRows } from "../components/PageLoading";
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Download, Pause, Play, Plus, RefreshCw, Trash2, X } from "lucide-react";
@@ -136,8 +137,7 @@ export function ContactFinance({ businessId, contactId }: {
   const q = useQuery({ queryKey: ["finance", "contact", businessId, contactId],
     queryFn: () => api.get<ContactFinanceData>(
       `/api/v1/businesses/${businessId}/contacts/${contactId}/finance`) });
-  if (q.isLoading) return <div className="card p-8 text-center text-sm text-[#777]">
-    Loading finance…</div>;
+  if (q.isLoading) return <CardGridSkeleton label="Loading finance" />;
   if (q.error || !q.data) return <div className="card p-8 text-center text-sm text-[#555]">
     {q.error instanceof Error && q.error.message.includes("finance.view")
       ? "You don't have finance permission for this business."
@@ -321,7 +321,7 @@ export default function FinancePage() {
     </div>
     <ErrorBox error={summary.error || act.error} />
     {summary.isLoading || !s
-      ? <div className="card p-8 text-center text-sm text-[#777]">Loading finance…</div>
+      ? <CardGridSkeleton label="Loading finance" />
       : <>
         <div className="grid grid-cols-2 xl:grid-cols-4 gap-4">
           <Kpi label="MRR" value={money(s.mrr_minor, s.primary_currency)}
@@ -364,7 +364,7 @@ export default function FinancePage() {
         onSheetDirtyChange={setLedgerSheetDirty} />}
 
     {tab === "subscriptions" && <div className="card overflow-x-auto">
-      {subs.isLoading ? <EmptyRow text="Loading subscriptions…" />
+      {subs.isLoading ? <TableSkeletonRows label="Loading subscriptions" />
       : !subs.data?.length ? <EmptyRow text="No subscriptions yet. Win a deal or create one." />
       : <table className="w-full text-sm min-w-[760px]">
         <thead><tr className="text-left text-xs text-[#777]">
@@ -410,7 +410,7 @@ export default function FinancePage() {
     </div>}
 
     {tab === "invoices" && <div className="card overflow-x-auto">
-      {invoices.isLoading ? <EmptyRow text="Loading invoices…" />
+      {invoices.isLoading ? <TableSkeletonRows label="Loading invoices" />
       : !invoices.data?.length ? <EmptyRow text="No invoices yet." />
       : <table className="w-full text-sm min-w-[760px]">
         <thead><tr className="text-left text-xs text-[#777]">
@@ -449,7 +449,7 @@ export default function FinancePage() {
     </div>}
 
     {tab === "payments" && <div className="card overflow-x-auto">
-      {payments.isLoading ? <EmptyRow text="Loading payments…" />
+      {payments.isLoading ? <TableSkeletonRows label="Loading payments" />
       : !payments.data?.length ? <EmptyRow text="No payments yet." />
       : <table className="w-full text-sm min-w-[760px]">
         <thead><tr className="text-left text-xs text-[#777]">
@@ -480,7 +480,7 @@ export default function FinancePage() {
     </div>}
 
     {tab === "expenses" && <div className="card overflow-x-auto">
-      {expenses.isLoading ? <EmptyRow text="Loading expenses…" />
+      {expenses.isLoading ? <TableSkeletonRows label="Loading expenses" />
       : !expenses.data?.length ? <EmptyRow text="No expenses yet." />
       : <table className="w-full text-sm min-w-[700px]">
         <thead><tr className="text-left text-xs text-[#777]">

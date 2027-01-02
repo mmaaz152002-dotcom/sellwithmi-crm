@@ -187,6 +187,19 @@ key chart data.
 - Motion: 100ms fast / 150ms standard / 200ms overlay, ease-out, opacity/
   transform only, respect prefers-reduced-motion. No bounce, parallax,
   floating decoration, or page-load animation storms.
+- Navigation never flashes white (2027-01-02): the Shell (sidebar/
+  header) stays mounted across routes — lazy-route Suspense boundaries
+  live inside the content area (public routes have their own), never
+  around the Shell. Content shows a layout-shaped `PageSkeleton`
+  (components/PageLoading.tsx, variant per route from
+  lib/pageSkeleton.ts) while a chunk/first data load is pending;
+  page-level "Loading…" text/spinner-only states are not allowed.
+  Nav hover/focus/touch prefetches the route chunk; a thin green top
+  progress bar appears only if loading exceeds ~120ms; page enter is
+  180ms fade + 6px rise keyed by pathname (query/filter changes do
+  not re-animate). QueryClient staleTime 30s: revisits render cached
+  content instantly, background refetches keep previous content
+  (skeletons key on isLoading, false once data exists).
 
 ## 9. Code, state, API, security, performance
 

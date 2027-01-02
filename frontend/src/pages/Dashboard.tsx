@@ -1,3 +1,4 @@
+import { SkeletonBlock } from "../components/PageLoading";
 import { useEffect, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useLocation, useNavigate } from "react-router-dom";
@@ -50,7 +51,12 @@ function Kpi({ label, value, note }: { label: string; value: string; note?: stri
 function State({ loading, error, empty, children }: {
   loading: boolean; error: unknown; empty?: string; children: React.ReactNode;
 }) {
-  if (loading) return <div className="py-10 text-center text-sm text-[#777]">Loading…</div>;
+  if (loading) return <div className="space-y-3 py-2" role="status"
+      aria-busy="true" aria-label="Loading">
+      <SkeletonBlock className="h-4 w-40" />
+      <SkeletonBlock className="h-40 w-full" />
+      <SkeletonBlock className="h-4 w-56" />
+    </div>;
   if (error) return <div className="py-10 text-center text-sm text-[#B91C1C]">
     {error instanceof Error ? error.message : "Could not load data."}</div>;
   if (empty) return <div className="py-10 text-center text-sm text-[#777]">{empty}</div>;

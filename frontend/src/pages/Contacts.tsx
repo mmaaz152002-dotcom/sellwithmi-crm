@@ -1,3 +1,4 @@
+import { PageSkeleton, TableSkeleton, SkeletonBlock } from "../components/PageLoading";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -340,7 +341,7 @@ function Management({ businessId, tab }: { businessId: string; tab: string }) {
       <button className="btn-primary flex items-center gap-1" disabled={!name || create.isPending} onClick={() => create.mutate()}>
         <Plus size={16} /> Create</button>
     </div>
-    {loading ? <div className="card p-8 text-center text-sm text-[#777]">Loading…</div>
+    {loading ? <TableSkeleton label="Loading" />
     : !rows.length ? <div className="card p-8 text-center text-sm text-[#777]">Nothing here yet. Create the first one above.</div>
     : <div className="card divide-y divide-[#E5E7EB]">{rows.map(r =>
         <div key={r.id} className="flex items-center gap-3 px-4 py-3">
@@ -501,7 +502,7 @@ export default function Contacts() {
         onClear={clearSelection}
         onSelectAllMatching={() => setSelectAllMatching(true)}
         onResult={onBulkResult} />}
-      {contacts.isLoading ? <div className="card p-8 text-center text-sm text-[#777]">Loading contacts…</div>
+      {contacts.isLoading ? <TableSkeleton label="Loading contacts" />
       : !contactRows.length ? <div className="card p-10 text-center">
           <div className="font-semibold mb-1">No contacts found</div>
           <p className="text-sm text-[#555] mb-4">{search || lifecycle ? "Try clearing filters." : "Create your first contact or import a CSV."}</p>
@@ -599,7 +600,7 @@ export function ContactProfile() {
     onSuccess: () => { setNote(""); qc.invalidateQueries({ queryKey: ["notes"] }); } });
   const del = useMutation({ mutationFn: () => api.del(`/api/v1/businesses/${businessId}/contacts/${id}`),
     onSuccess: () => { qc.invalidateQueries({ queryKey: ["contacts"] }); nav("/contacts"); } });
-  if (contact.isLoading) return <div className="card p-8 text-center text-sm text-[#777]">Loading contact…</div>;
+  if (contact.isLoading) return <PageSkeleton variant="detail" label="Loading contact" />;
   if (contact.error || !contact.data) return <ErrorBox error={contact.error || new Error("Contact not found")} />;
   const c = contact.data;
   const tabs = [["overview", "Overview"], ["finance", "Finance"], ["deals", "Deals"], ["projects", "Projects"], ["timeline", "Timeline"], ["notes", "Notes"]];
@@ -642,7 +643,7 @@ export function ContactProfile() {
     {tab === "finance" && <ContactFinance businessId={businessId} contactId={c.id} />}
     {tab === "projects" && <ContactProjects businessId={businessId} contactId={c.id} />}
     {tab === "timeline" && <div className="card divide-y divide-[#F0F2F1]">
-      {timeline.isLoading ? <div className="p-6 text-sm text-[#777]">Loading…</div>
+      {timeline.isLoading ? <div className="p-6 space-y-3" role="status" aria-busy="true" aria-label="Loading timeline"><SkeletonBlock className="h-4 w-2/3" /><SkeletonBlock className="h-4 w-1/2" /><SkeletonBlock className="h-4 w-3/5" /></div>
        : !timeline.data?.length ? <div className="p-6 text-sm text-[#777]">No activity yet.</div>
        : timeline.data.map(e => <div key={e.id} className="px-4 py-3 flex gap-3 text-sm">
            <span className="w-2 h-2 rounded-full bg-[#00B14F] mt-1.5 shrink-0" />
@@ -670,7 +671,7 @@ export function CompanyProfile() {
   const nav = useNavigate();
   const company = useQuery({ queryKey: ["company", businessId, id],
     queryFn: () => api.get<Company & { contacts: Contact[] }>(`/api/v1/businesses/${businessId}/companies/${id}`) });
-  if (company.isLoading) return <div className="card p-8 text-center text-sm text-[#777]">Loading company…</div>;
+  if (company.isLoading) return <PageSkeleton variant="detail" label="Loading company" />;
   if (company.error || !company.data) return <ErrorBox error={company.error || new Error("Company not found")} />;
   const c = company.data;
   return <div>
@@ -696,7 +697,7 @@ function AllCompanies() {
   const [pageSize, setPageSize] = useState<PageSize>(25);
   const q = useQuery({ queryKey: ["companies", "all", page, pageSize],
     queryFn: () => api.get<Paginated<Company>>(`/api/v1/companies?page=${page}&page_size=${pageSize}`) });
-  if (q.isLoading) return <div className="card p-8 text-center text-sm text-[#777]">Loading companies…</div>;
+  if (q.isLoading) return <TableSkeleton label="Loading companies" />;
   if (q.error) return <ErrorBox error={q.error} />;
   if (!q.data?.items.length) return <div className="card p-8 text-center text-sm text-[#777]">No companies yet. Select a business to create one.</div>;
   return <div>

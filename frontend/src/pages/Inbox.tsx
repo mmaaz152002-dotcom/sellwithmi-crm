@@ -1,3 +1,4 @@
+import { SkeletonBlock } from "../components/PageLoading";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate, useSearchParams } from "react-router-dom";
@@ -1275,7 +1276,7 @@ function Mailboxes({ businessId, isAdmin, onClose, setNotice, invalidate }: {
         : "Inboxes are set up by an Owner/Admin in Settings → Email. " +
           "You only see the inbox assigned to you — never any passwords."} />
       {isAdmin ? <>
-        {boxes.isLoading && <p className="text-sm text-[#555]">Loading mailboxes…</p>}
+        {boxes.isLoading && <div className="space-y-2" role="status" aria-busy="true" aria-label="Loading mailboxes"><SkeletonBlock className="h-10 w-full" /><SkeletonBlock className="h-10 w-full" /></div>}
         {boxes.isError && <p className="text-sm text-[#B91C1C]">
           Could not load mailboxes. {(boxes.error as Error).message}</p>}
         {(boxes.data ?? []).map(m =>
