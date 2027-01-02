@@ -1209,7 +1209,9 @@ def _search_conversations(ctx, args):
                    {"customers", "newsletters", "notifications", "all"}),
         mailbox_id=_str(args, "mailbox_id", 64),
         assigned_user_id=assigned, search=_str(args, "search", 200),
-        include_archived=(filter_name == "archived"))
+        starred=_bool(args, "starred") if "starred" in args else None,
+        include_archived=(filter_name == "archived"
+                          or bool(args.get("starred"))))
 
     def serialize(rows):
         return [_strip(c, "suggested_reply", "snippet")
@@ -1256,7 +1258,7 @@ def _get_conversation(ctx, args):
 
 _reg("crm_search_conversations", "inbox", "inbox.view",
      "Filter conversations (unread/needs-reply/classification/category/"
-     "view/mailbox/assigned/mine/search), one business or all; mailbox "
+     "view/mailbox/assigned/mine/starred/search), one business or all; mailbox "
      "access + per-user unread enforced. Categories: customer_lead, "
      "support, billing, newsletter, notification, spam_like.",
      {**_PAGE, "search": _s("Subject/participant text."),
@@ -1270,6 +1272,9 @@ _reg("crm_search_conversations", "inbox", "inbox.view",
       "view": {"type": "string",
                "enum": ["customers", "newsletters", "notifications", "all"]},
       "mailbox_id": _s("Mailbox id (omni inbox segregation)."),
+      "starred": {"type": "boolean",
+                  "description": "Only threads starred by the caller "
+                                 "(per-user star)."},
       "assigned_user_id": _s("Assignee user id.")},
      _search_conversations)
 _reg("crm_get_conversation", "inbox", "inbox.view",

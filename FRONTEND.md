@@ -98,6 +98,16 @@ Define once as CSS variables + Tailwind theme. Never hard-code hex in components
 
 ## 5. Components
 
+- Density (2027-01-02): compact is the default — shared buttons 32px,
+  13px text, 15px icons, inputs 36px, tighter card padding/rows/headers
+  via `html[data-density]` in index.css. Comfortable (38px buttons,
+  40px inputs) is a per-user toggle in the header (Rows icon), persisted
+  per user in `lib/uiPrefs.ts` (localStorage `crm-ui-prefs:<userId>`).
+  Coarse pointers keep >=40px buttons / 44px inputs in both densities.
+  Sidebar collapses to icons-only (64px, tooltips, persisted per user);
+  long secondary sections use `components/Collapsible.tsx`
+  (settings groups, dashboard Insights, contact details, inbox
+  mailbox/status filters) with collapse state remembered per user.
 - Buttons: heights 32/36/44, padding 12/16/20. Variants: primary (green),
   secondary (charcoal or white+border), ghost, destructive (red, rare).
   One dominant primary action per section. Clear labels ("Create contact",
@@ -161,7 +171,11 @@ Define once as CSS variables + Tailwind theme. Never hard-code hex in components
   archive/star/labels, internal notes, reply/forward/compose with templates,
   sending-account picker and scheduled send; one-click move-stage/create
   deal/next-action/tag/list/start-stop sequence/mark won-lost (exit reason)/
-  suppress-unsubscribe; mailbox settings + sync now; unread badge in nav and
+  suppress-unsubscribe; mailbox settings + sync now; star/important is
+  per user (my star on a shared mailbox is mine only): star toggle in
+  thread list + thread header, Starred view with count, bulk star, `S`
+  keyboard shortcut, auto-star rules (category/sender) in Segmentation
+  settings; unread badge in nav and
   notifications bell. AI panel shows heuristic classification and clearly
   AI panel: classification+confidence, AI classify, tone picker, suggested reply generate/regenerate/insert into composer (human edits/sends).
   **Never render unsanitized email HTML**: backend-sanitized HTML only, in a

@@ -15,6 +15,7 @@ import NotificationSettings from "../components/NotificationSettings";
 import SecuritySettings from "../components/SecuritySettings";
 import EmailConnections from "../components/EmailConnections";
 import AdminLogs from "../components/AdminLogs";
+import { CollapsibleSection } from "../components/Collapsible";
 
 
 /* Settings matrix (see lib/navigation.ts):
@@ -131,7 +132,7 @@ export default function Settings() {
       : <>
     {msg && <p className="text-sm bg-[#E3FAF5] rounded-xl px-4 py-3">{msg}</p>}
     <div className="grid lg:grid-cols-2 gap-4">
-      <section className="card p-5"><h2 className="font-semibold">Profile</h2>
+      <CollapsibleSection id="settings-profile" title="Profile" className="card p-4">
         <dl className="mt-3 space-y-2 text-sm">
           <div className="flex justify-between gap-3">
             <dt className="text-[#777]">Name</dt>
@@ -144,8 +145,8 @@ export default function Settings() {
             <dd className="capitalize text-[#007A38] font-semibold">
               {membership.role}</dd></div>}
         </dl>
-      </section>
-      <section className="card p-5"><h2 className="font-semibold">Businesses</h2>
+      </CollapsibleSection>
+      <CollapsibleSection id="settings-businesses" title="Businesses" className="card p-4">
         <ul className="mt-3 space-y-2">{businesses.map((b) =>
           <li key={b.id} className="flex justify-between text-sm">
             <span className="font-medium">{b.name}{" "}
@@ -159,9 +160,9 @@ export default function Settings() {
             onChange={(e) => setName(e.target.value)} required />
           <button className="btn-primary shrink-0" disabled={create.isPending}>
             Add</button></form>}
-      </section>
-      {isAll && memberships.length > 0 && <section className="card p-5">
-        <h2 className="font-semibold">Per-business settings</h2>
+      </CollapsibleSection>
+      {isAll && memberships.length > 0 &&
+      <CollapsibleSection id="settings-per-business" title="Per-business settings" className="card p-4">
         <p className="text-sm text-[#555] mt-2">
           AI, API keys/webhooks and the audit log belong to one.
           Users and roles live under All Businesses → Settings → Users.
@@ -171,14 +172,15 @@ export default function Settings() {
             className="btn-ghost" onClick={() => setBusinessId(m.business_id)}>
             {m.business_name}</button>)}
         </div>
-      </section>}
+      </CollapsibleSection>}
     </div>
     <SecuritySettings />
     <NotificationSettings />
     {!isAll && can("api_keys.manage") &&
       <ApiSettingsSection businessId={activeId} businessName={active?.name} />}
-    {!isAll && can("audit.view") && <section className="card p-5">
-      <h2 className="font-semibold">Audit log {active ? `— ${active.name}` : ""}</h2>
+    {!isAll && can("audit.view") &&
+    <CollapsibleSection id="settings-audit" defaultCollapsed
+      title={`Audit log${active ? ` — ${active.name}` : ""}`} className="card p-4">
       {audit.length === 0
         ? <p className="text-sm text-[#777] mt-2">No audit entries yet.</p>
         : <ul className="mt-3 space-y-1.5 text-sm">{audit.slice(0, 20).map((a: any) =>
@@ -187,7 +189,7 @@ export default function Settings() {
                 {new Date(a.created_at).toLocaleString()}</span>
               <span className="font-medium">{a.action}</span>
               <span className="text-[#777]">{a.entity_type}</span></li>)}</ul>}
-    </section>}
+    </CollapsibleSection>}
     </>}
   </div>;
 }

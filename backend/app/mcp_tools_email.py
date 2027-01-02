@@ -1809,7 +1809,9 @@ def _triage_conversation(ctx, args):
     if conv.status == "snoozed" and not conv.snoozed_until:
         conv.snoozed_until = now() + timedelta(days=1)
     if args.get("is_starred") is not None:
-        conv.is_starred = bool(args["is_starred"])
+        # Per-user star: the caller's star only (0029).
+        from .inbox_segmentation import set_star
+        set_star(ctx.db, conv, _actor(ctx), bool(args["is_starred"]))
     if args.get("needs_reply") is not None:
         conv.needs_reply = bool(args["needs_reply"])
     if args.get("unread") is not None:
@@ -1849,7 +1851,10 @@ def _triage_conversation(ctx, args):
           entity_type="conversation", entity_id=conv.id,
           details={"via": ctx.source})
     ctx.db.flush()
-    return _conversation_out(ctx.db, conv, note_id=note_id)
+    from .routers.inbox import conversation_dict
+    out = conversation_dict(ctx.db, conv, user=_user(ctx))
+    out.pop("snippet", None); out.pop("suggested_reply", None)
+    return {**out, "note_id": note_id}
 
 
 def _classify_preview(ctx, args):
@@ -2581,7 +2586,7 @@ _reg("crm_triage_conversation", "inbox", "write", "inbox.edit", "auto",
       "assign_to_me": _b("Assign to the caller."),
       "status": _s("open|archived|snoozed."),
       "snoozed_until": _s("ISO datetime to snooze until."),
-      "is_starred": _b("Star/unstar."),
+      "is_starred": _b("Star/unstar for the caller (per-user)."),
       "needs_reply": _b("Needs-reply flag."),
       "unread": _b("Mark unread/read."),
       "labels": _arr("Replace labels."),

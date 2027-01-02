@@ -1631,3 +1631,20 @@ Management permission api_keys.manage (owner/admin only).
   (immediate on ingest when 0 days; worker sweep otherwise). Backfill
   endpoint batches with AI cost guard (confirm required >50 with AI).
 - MCP `crm_search_conversations` accepts category/view/mailbox_id.
+
+## Star / important emails (2027-01-02, migration 0029)
+
+- Per-user star on `conversation_user_states.is_starred/starred_at`;
+  `conversations.is_starred` is legacy and no longer read. PATCH
+  conversation `is_starred` sets only the caller's star.
+- List filters: `filter=starred` or `starred=true/false` (combinable
+  with search/view/mailbox); page payload carries `starred_count`
+  (caller's). Starred view includes archived threads.
+- Bulk: `POST /api/v1/inbox/conversations/bulk-star`
+  {items:[{business_id, conversation_id}], starred} — inbox.edit +
+  mailbox access per item, inaccessible items skipped, counts returned.
+- Auto-star rules in `inbox_settings.auto_star_categories/senders`
+  (Segmentation settings): matching inbound mail (after segmentation)
+  is starred for every user with mailbox access; saving rules applies
+  them to existing matching threads. Never unstars.
+- MCP `crm_search_conversations` accepts `starred` (caller's star).

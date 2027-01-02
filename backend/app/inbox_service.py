@@ -365,6 +365,8 @@ def process_inbound(db: Session, business_id: str, data: dict,
     from .inbox_segmentation import segment_conversation
     seg = segment_conversation(db, conv, data, cb, matched_send=bool(send))
     category = seg["category"]
+    from .inbox_segmentation import apply_auto_star
+    apply_auto_star(db, conv, data.get("from_email"))
     _settings = _inbox_settings(db, business_id)
     if category == "newsletter" and \
             _settings.auto_archive_newsletters_days == 0:

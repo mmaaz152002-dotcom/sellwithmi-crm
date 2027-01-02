@@ -4,6 +4,7 @@ import { useIsFetching } from "@tanstack/react-query";
 import { LayoutDashboard, Users, KanbanSquare, Inbox, Mail, FolderKanban, Zap,
          Wallet, Package, Settings, Search, Plus, LogOut, Sparkles,
          CalendarDays, Moon, Sun, Download, RefreshCw, Ellipsis, Bot,
+         PanelLeftClose, PanelLeftOpen, Rows2, Rows3,
          type LucideIcon } from "lucide-react";
 import { useAuth } from "../lib/auth";
 import { api } from "../lib/api";
@@ -14,7 +15,8 @@ import {
 import { InboxUnreadBadge, NotificationsBell } from "./NotificationsBell";
 import { CopilotDrawer } from "./Ai";
 import CommandPalette from "./CommandPalette";
-import { LogoInline } from "./Logo";
+import { LogoIcon, LogoInline } from "./Logo";
+import { applyDensity, useUiPrefs } from "../lib/uiPrefs";
 import { PageSkeleton, skeletonVariantForPath } from "./PageLoading";
 import { applyUpdate, canInstall, hasUpdate, onPwaChange, promptInstall } from "../lib/pwa";
 
@@ -115,6 +117,9 @@ export default function Shell() {
     (active: boolean) => setRouteLoading(active), []);
   const [, setTick] = useState(0);
   const { dark, toggle } = useDarkMode();
+  const { prefs, update: updatePrefs } = useUiPrefs(me?.user.id);
+  const sidebarCollapsed = prefs.sidebarCollapsed;
+  useEffect(() => { applyDensity(prefs.density); }, [prefs.density]);
   useEffect(() => onPwaChange(() => setTick((t) => t + 1)), []);
   useEffect(() => {
     if (!notice) return;
@@ -199,23 +204,28 @@ export default function Shell() {
   return (
     <div className="min-h-screen md:flex">
       <TopProgressBar active={routeLoading || fetching > 0} />
-      <aside className="hidden md:flex w-60 shrink-0 flex-col bg-[#2E2E2E] text-[#E8E8E8] p-4 sticky top-0 h-screen overflow-y-auto">
-        <div className="px-2"><LogoInline variant="dark" /></div>
-        {switcher("mt-5 w-full rounded-xl bg-[#3D3D3D] border border-white/10 px-3 py-2.5 text-sm font-semibold",
+      <aside className={`hidden md:flex shrink-0 flex-col bg-[#2E2E2E] text-[#E8E8E8] sticky top-0 h-screen overflow-y-auto transition-[width] duration-150 ${sidebarCollapsed ? "w-16 p-2" : "w-60 p-4"}`}>
+        <div className={`flex items-center ${sidebarCollapsed ? "justify-center" : "px-2"}`}>
+          {sidebarCollapsed ? <LogoIcon /> : <LogoInline variant="dark" />}
+        </div>
+        {!sidebarCollapsed &&
+          switcher("mt-5 w-full rounded-xl bg-[#3D3D3D] border border-white/10 px-3 py-2 text-sm font-semibold",
                   "Business switcher")}
         <nav className="mt-4 flex-1" aria-label="Main">
           {grouped.map(({ group, items }) => (
-            <div key={group} className="mb-3">
-              <p className="px-3 pb-1 text-[11px] font-semibold uppercase
-                            tracking-widest text-[#8A8A8A]">{group}</p>
-              <div className="space-y-1">
+            <div key={group} className="mb-2">
+              {!sidebarCollapsed && <p className="px-3 pb-1 text-[11px] font-semibold uppercase
+                            tracking-widest text-[#8A8A8A]">{group}</p>}
+              <div className="space-y-0.5">
                 {items.map((item) => {
                   const Icon = NAV_ICONS[item.id] ?? Sparkles;
                   return <NavLink key={item.id} to={item.path} {...prefetchProps(item.path)}
-                    end={item.path === "/"}
+                    end={item.path === "/"} title={sidebarCollapsed ? item.label : undefined}
+                    aria-label={sidebarCollapsed ? item.label : undefined}
                     className={({ isActive }) =>
-                      `flex items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-medium ${isActive ? "bg-[#00B14F] text-white" : "hover:bg-[#3D3D3D]"}`}>
-                    <Icon size={18} aria-hidden />{item.label}
+                      `flex items-center rounded-xl text-sm font-medium ${sidebarCollapsed ? "justify-center px-0 py-2.5" : "gap-3 px-3 py-2"} ${isActive ? "bg-[#00B14F] text-white" : "hover:bg-[#3D3D3D]"}`}>
+                    <Icon size={18} aria-hidden />
+                    {!sidebarCollapsed && item.label}
                     {item.id === "inbox" && <InboxUnreadBadge />}
                   </NavLink>;
                 })}
@@ -223,15 +233,26 @@ export default function Shell() {
             </div>))}
         </nav>
         <div className="border-t border-white/10 pt-3 px-2">
-          <div className="text-sm font-semibold">{me?.user.name}</div>
-          <div className="text-xs text-[#A3A3A3] truncate">{me?.user.email}</div>
-          <button onClick={logout}
-            className="mt-2 flex items-center gap-2 text-sm hover:text-white">
-            <LogOut size={16} aria-hidden /> Log out</button>
+          {!sidebarCollapsed && <>
+            <div className="text-sm font-semibold">{me?.user.name}</div>
+            <div className="text-xs text-[#A3A3A3] truncate">{me?.user.email}</div>
+          </>}
+          <button onClick={logout} title={sidebarCollapsed ? "Log out" : undefined}
+            aria-label="Log out"
+            className={`mt-2 flex items-center gap-2 text-sm hover:text-white ${sidebarCollapsed ? "justify-center w-full" : ""}`}>
+            <LogOut size={16} aria-hidden />{!sidebarCollapsed && "Log out"}</button>
+          <button onClick={() => updatePrefs({ sidebarCollapsed: !sidebarCollapsed })}
+            aria-label={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+            aria-expanded={!sidebarCollapsed}
+            title={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+            className={`mt-2 flex items-center gap-2 text-sm text-[#A3A3A3] hover:text-white ${sidebarCollapsed ? "justify-center w-full" : ""}`}>
+            {sidebarCollapsed ? <PanelLeftOpen size={16} aria-hidden />
+              : <><PanelLeftClose size={16} aria-hidden /> Collapse</>}
+          </button>
         </div>
       </aside>
       <div className="flex-1 min-w-0 pb-20 md:pb-0">
-        <header className="sticky top-0 z-10 bg-[#F7F7F7]/90 backdrop-blur border-b border-[#E5E7EB] px-4 md:px-6 py-3 flex items-center gap-2 sm:gap-3">
+        <header className="sticky top-0 z-10 bg-[#F7F7F7]/90 backdrop-blur border-b border-[#E5E7EB] px-4 md:px-5 py-2 flex items-center gap-2 sm:gap-3">
           {switcher("md:hidden rounded-xl border px-2 py-2 text-sm font-semibold bg-white max-w-[140px]",
                     "Business switcher mobile")}
           <button onClick={() => setPalette(true)} aria-label="Open global search"
@@ -246,6 +267,16 @@ export default function Shell() {
           {showCopilot && <button className="btn-ghost flex items-center gap-1 text-sm"
             onClick={() => setCopilot(true)}>
             <Sparkles size={16} aria-hidden /> AI</button>}
+          <button aria-label={prefs.density === "compact"
+              ? "Switch to comfortable density" : "Switch to compact density"}
+            aria-pressed={prefs.density === "compact"}
+            title={prefs.density === "compact" ? "Density: compact" : "Density: comfortable"}
+            className="btn-ghost !px-2.5"
+            onClick={() => updatePrefs({ density:
+              prefs.density === "compact" ? "comfortable" : "compact" })}>
+            {prefs.density === "compact"
+              ? <Rows3 size={16} aria-hidden /> : <Rows2 size={16} aria-hidden />}
+          </button>
           <button aria-label={dark ? "Switch to light mode" : "Switch to dark mode"}
             aria-pressed={dark} className="btn-ghost !px-2.5" onClick={toggle}>
             {dark ? <Sun size={16} aria-hidden /> : <Moon size={16} aria-hidden />}</button>
@@ -259,7 +290,7 @@ export default function Shell() {
                 onClick={() => nav("/contacts")}>
                 <Plus size={16} aria-hidden /> New Contact</button>}
         </header>
-        <main className="p-4 md:p-6 max-w-[1500px] mx-auto">
+        <main className="p-3 md:p-5 max-w-[1500px] mx-auto">
           <Suspense fallback={<RouteFallback pathname={location.pathname}
               onActive={setRouteActive} />}>
             {/* key=pathname (not search) so filter/query changes do

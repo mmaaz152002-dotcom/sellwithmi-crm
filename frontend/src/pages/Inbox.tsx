@@ -5,7 +5,7 @@ import { useNavigate, useSearchParams } from "react-router-dom";
 import {
   AlertTriangle, Archive, ArrowLeft, Bell, CalendarClock, Check,
   CheckCircle2, ExternalLink, Inbox as InboxIcon, Link2, Loader2, Mail,
-  Plus, Reply, Search, Send, Settings2, Sparkles, SquareKanban, Star, Tag,
+  ChevronDown, Plus, Reply, Search, Send, Settings2, Sparkles, SquareKanban, Star, Tag,
   Trash2, X,
 } from "lucide-react";
 import { api, type ApiError, type Paginated } from "../lib/api";
@@ -14,6 +14,7 @@ import { DealForm as SharedDealForm, isoOrUndefined, lineItemsPayload,
   normalizeDealOptions, type DealFormValues } from "../components/DealForm";
 import { useAuth } from "../lib/auth";
 import { EmailSettingsBanner } from "../components/EmailConnections";
+import { useUiPrefs } from "../lib/uiPrefs";
 import { AvailableIdentity, useAvailableIdentities } from "../lib/email";
 import {
   EmailPreviewPanel, RenderedTemplate, SaveAsTemplateModal, TemplatePicker,
@@ -163,6 +164,10 @@ export default function InboxPage() {
   const [params] = useSearchParams();
   const [filter, setFilter] = useState("all");
   const [view, setView] = useState("customers");
+  const [starredOnly, setStarredOnly] = useState(false);
+  const [bulkIds, setBulkIds] = useState<string[]>([]);
+  const { isCollapsed, toggleSection } = useUiPrefs(me?.user.id);
+  const filtersCollapsed = isCollapsed("inbox-filters");
   const [mailboxId, setMailboxId] = useState("");
   const [showSegmentation, setShowSegmentation] = useState(false);
   const [search, setSearch] = useState("");
@@ -179,18 +184,20 @@ export default function InboxPage() {
     const q = new URLSearchParams();
     if (["unread", "needs_reply", "mine", "archived"].includes(filter)) q.set("filter", filter);
     if (["interested", "question", "not_interested"].includes(filter)) q.set("classification", filter);
-    q.set("view", view);
+    q.set("view", starredOnly ? "all" : view);
+    if (starredOnly) q.set("starred", "true");
     if (mailboxId) q.set("mailbox_id", mailboxId);
     if (search) q.set("search", search);
     q.set("page", String(page)); q.set("page_size", String(pageSize));
     return isAll ? `/api/v1/inbox/conversations?${q}`
       : `/api/v1/businesses/${businessId}/inbox/conversations?${q}`;
-  }, [businessId, isAll, filter, view, mailboxId, search, page, pageSize]);
-  useEffect(() => { setPage(1); }, [businessId, filter, view, mailboxId, search]);
+  }, [businessId, isAll, filter, view, starredOnly, mailboxId, search, page, pageSize]);
+  useEffect(() => { setPage(1); setBulkIds([]); }, [businessId, filter, view, starredOnly, mailboxId, search]);
   const list = useQuery({
     queryKey: ["inbox-list", listPath],
     queryFn: () => api.get<Paginated<Conversation> & {
       conversations: Conversation[]; unread_count: number;
+      starred_count: number;
       mailboxes: OmniMailbox[]; category_counts: Record<string, number> }>(listPath),
   });
   const conversations = list.data?.conversations ?? [];
@@ -219,6 +226,38 @@ export default function InboxPage() {
     qc.invalidateQueries({ queryKey: ["inbox-detail"] });
     qc.invalidateQueries({ queryKey: ["inbox-unread"] });
   };
+  const toggleStar = useMutation({
+    mutationFn: (c: Conversation) => api.patch(
+      `/api/v1/businesses/${c.business_id}/inbox/conversations/${c.id}`,
+      { is_starred: !c.is_starred }),
+    onSuccess: invalidate,
+    onError: e => setNotice(e instanceof Error ? e.message : "Star failed"),
+  });
+  const bulkStar = useMutation({
+    mutationFn: (starred: boolean) => api.post<{ updated: number }>(
+      "/api/v1/inbox/conversations/bulk-star", {
+        starred,
+        items: conversations.filter(c => bulkIds.includes(c.id))
+          .map(c => ({ business_id: c.business_id, conversation_id: c.id })),
+      }),
+    onSuccess: r => { setBulkIds([]); invalidate();
+      setNotice(`${r.updated} thread${r.updated === 1 ? "" : "s"} updated.`); },
+    onError: e => setNotice(e instanceof Error ? e.message : "Bulk star failed"),
+  });
+  /* Keyboard: "s" stars/unstars the open thread (not while typing). */
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey || e.key.toLowerCase() !== "s") return;
+      const el = e.target as HTMLElement | null;
+      if (el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA"
+          || el.tagName === "SELECT" || el.isContentEditable)) return;
+      const current = detail.data ?? selected;
+      if (current) { e.preventDefault(); toggleStar.mutate(current); }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [detail.data?.id, detail.data?.is_starred, selected?.id, selected?.is_starred]);
 
   return <div>
     <div className="flex flex-wrap items-center gap-3 mb-4">
@@ -242,9 +281,9 @@ export default function InboxPage() {
       Could not load conversations. {(list.error as Error).message}
       <button className="btn-ghost ml-3" onClick={() => list.refetch()}>Retry</button></div>}
 
-    <div className="grid gap-4 xl:grid-cols-[340px_minmax(0,1fr)_320px] lg:grid-cols-[320px_minmax(0,1fr)]">
+    <div className="grid gap-3 min-w-0 xl:grid-cols-[340px_minmax(0,1fr)_320px] lg:grid-cols-[320px_minmax(0,1fr)]">
       {/* Thread list */}
-      <section className={`card p-3 h-fit lg:sticky lg:top-24 ${selectedId ? "hidden lg:block" : ""}`}
+      <section className={`card p-3 h-fit min-w-0 lg:sticky lg:top-24 ${selectedId ? "hidden lg:block" : ""}`}
         aria-label="Threads">
         <div className="flex items-center gap-2 px-1 pb-2">
           <h2 className="font-semibold flex-1">Threads
@@ -252,9 +291,9 @@ export default function InboxPage() {
         </div>
         <div className="flex flex-wrap gap-1.5 mb-2" role="tablist" aria-label="Inbox views">
           {VIEWS.map(([id, label]) =>
-            <button key={id} role="tab" aria-selected={view === id}
-              onClick={() => { setView(id); setSelectedId(null); }}
-              className={`px-3 py-1.5 rounded-full text-[13px] font-bold ${view === id
+            <button key={id} role="tab" aria-selected={!starredOnly && view === id}
+              onClick={() => { setView(id); setStarredOnly(false); setSelectedId(null); }}
+              className={`px-2.5 py-1 rounded-full text-[13px] font-bold ${!starredOnly && view === id
                 ? "bg-[#00B14F] text-white" : "bg-[#E3FAF5] text-[#007A38]"}`}>{label}
               {list.data?.category_counts && id !== "all" &&
                 <span className="ml-1 opacity-80">{
@@ -268,7 +307,25 @@ export default function InboxPage() {
                       : (list.data.category_counts.notification ?? 0) +
                         (list.data.category_counts.spam_like ?? 0)}</span>}
             </button>)}
+          <button role="tab" aria-selected={starredOnly}
+            onClick={() => { setStarredOnly(!starredOnly); setSelectedId(null); }}
+            className={`px-2.5 py-1 rounded-full text-[13px] font-bold flex items-center gap-1 ${starredOnly
+              ? "bg-[#F59E0B] text-white" : "bg-[#FEF3C7] text-[#92400E]"}`}>
+            <Star size={13} aria-hidden className={starredOnly ? "fill-white" : "fill-[#F59E0B] text-[#F59E0B]"} />
+            Starred
+            <span className="opacity-80">{list.data?.starred_count ?? 0}</span>
+          </button>
+          <button type="button" aria-expanded={!filtersCollapsed}
+            aria-label={filtersCollapsed ? "Expand inbox filters" : "Collapse inbox filters"}
+            title="Mailbox + status filters"
+            className="ml-auto px-2 py-1 rounded-full text-[13px] font-semibold bg-white border border-[#E5E7EB] flex items-center gap-1"
+            onClick={() => toggleSection("inbox-filters")}>
+            Filters
+            <ChevronDown size={14} aria-hidden
+              className={`transition-transform ${filtersCollapsed ? "-rotate-90" : ""}`} />
+          </button>
         </div>
+        {!filtersCollapsed && <>
         {(list.data?.mailboxes?.length ?? 0) > 0 &&
           <div className="flex flex-wrap gap-1.5 mb-3" aria-label="Mailboxes">
             <button onClick={() => { setMailboxId(""); setSelectedId(null); }}
@@ -295,8 +352,9 @@ export default function InboxPage() {
               className={`px-3 py-1.5 rounded-full text-[13px] font-semibold ${filter === id
                 ? "bg-[#2E2E2E] text-white" : "bg-white border border-[#E5E7EB]"}`}>{label}</button>)}
         </div>
-        <div className="relative mb-3">
-          <Search size={16} className="absolute left-3 top-3 text-[#777]" />
+        </>}
+        <div className="relative mb-2">
+          <Search size={15} className="absolute left-3 top-2.5 text-[#777]" />
           <input className="input !pl-9" placeholder="Search threads…" value={search}
             onChange={e => setSearch(e.target.value)} aria-label="Search threads" />
         </div>
@@ -308,13 +366,33 @@ export default function InboxPage() {
             <p className="font-semibold mt-2">No conversations</p>
             <p className="text-sm text-[#555] mt-1">Replies to campaigns and sequences
               will appear here. Connect a mailbox or wait for the first reply.</p></div>}
-        <div className="space-y-1.5 max-h-[70dvh] overflow-y-auto">
+        {conversations.length > 0 && <div className="flex items-center gap-2 mb-1.5 px-1 text-[13px]">
+          <label className="flex items-center gap-1.5 cursor-pointer font-semibold">
+            <input type="checkbox" className="accent-[#00B14F]"
+              aria-label="Select all threads on this page"
+              checked={bulkIds.length === conversations.length}
+              onChange={e => setBulkIds(e.target.checked
+                ? conversations.map(c => c.id) : [])} />
+            {bulkIds.length ? `${bulkIds.length} selected` : "Select"}
+          </label>
+          {bulkIds.length > 0 && <>
+            <button className="btn-ghost !px-2.5" disabled={bulkStar.isPending}
+              onClick={() => bulkStar.mutate(true)}>
+              <Star size={13} aria-hidden /> Star</button>
+            <button className="btn-ghost !px-2.5" disabled={bulkStar.isPending}
+              onClick={() => bulkStar.mutate(false)}>Unstar</button>
+            <button className="font-semibold text-[#007A38]"
+              onClick={() => setBulkIds([])}>Clear</button>
+          </>}
+        </div>}
+        <div className="space-y-1 max-h-[70dvh] overflow-y-auto">
           {conversations.map(c =>
-            <button key={c.id} onClick={() => setSelectedId(c.id)}
-              className={`w-full text-left rounded-2xl p-3 border ${selected?.id === c.id
+            <div key={c.id} className={`relative rounded-2xl border ${selected?.id === c.id
                 ? "bg-[#E3FAF5] border-[#BDEED3]" : "border-transparent hover:bg-[#F7FAF8]"}`}>
+            <button onClick={() => setSelectedId(c.id)}
+              className="w-full text-left rounded-2xl p-2.5 pr-9">
               <div className="flex items-start gap-2.5">
-                <span className="w-10 h-10 shrink-0 rounded-full bg-[#2E2E2E] text-white grid place-items-center text-sm font-bold">
+                <span className="w-9 h-9 shrink-0 rounded-full bg-[#2E2E2E] text-white grid place-items-center text-[13px] font-bold">
                   {initials(c.contact_name)}</span>
                 <span className="flex-1 min-w-0">
                   <span className="flex items-center gap-1.5">
@@ -338,11 +416,27 @@ export default function InboxPage() {
                     {c.assigned_name &&
                       <span className="px-2.5 py-1 rounded-full text-xs font-semibold bg-[#DBEAFE] text-[#1D4ED8]">
                         {c.assigned_name}</span>}
-                    {c.needs_reply && <span className="px-2.5 py-1 rounded-full text-xs font-semibold bg-[#FEF3C7] text-[#92400E]">Needs reply</span>}
+                    {c.needs_reply && <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-[#FEF3C7] text-[#92400E]">Needs reply</span>}
                   </span>
                 </span>
               </div>
-            </button>)}
+            </button>
+            <input type="checkbox" className="absolute left-2 bottom-2 accent-[#00B14F]"
+              aria-label={`Select thread ${c.subject}`}
+              checked={bulkIds.includes(c.id)}
+              onChange={e => setBulkIds(e.target.checked
+                ? [...bulkIds, c.id] : bulkIds.filter(id => id !== c.id))} />
+            <button type="button"
+              aria-label={c.is_starred ? `Unstar ${c.subject}` : `Star ${c.subject}`}
+              aria-pressed={c.is_starred}
+              title={c.is_starred ? "Starred (important) — click to unstar"
+                : "Star as important"}
+              className="absolute right-1.5 top-1.5 p-1.5 rounded-full hover:bg-[#FEF3C7]"
+              onClick={() => toggleStar.mutate(c)}>
+              <Star size={16} aria-hidden
+                className={c.is_starred ? "fill-[#F59E0B] text-[#F59E0B]" : "text-[#B9B9B9]"} />
+            </button>
+            </div>)}
         </div>
         {list.data && <Pagination page={page} pageSize={pageSize}
           total={list.data.total} label="threads" fetching={list.isFetching}
@@ -503,7 +597,11 @@ function Thread({ detail, onBack, invalidate, setNotice,
         </div>
       </div>
       <div className="flex gap-1">
-        <button aria-label="Star" className="p-2 rounded-full hover:bg-[#F0F2F1]"
+        <button aria-label={detail.is_starred ? "Unstar thread" : "Star thread"}
+          aria-pressed={detail.is_starred}
+          title={detail.is_starred ? "Starred (important) — S to unstar"
+            : "Star as important — S"}
+          className="p-1.5 rounded-full hover:bg-[#FEF3C7]"
           onClick={() => patch.mutate({ is_starred: !detail.is_starred })}>
           <Star size={18} className={detail.is_starred ? "fill-[#F59E0B] text-[#F59E0B]" : "text-[#555]"} /></button>
         <button aria-label="Snooze one day" className="p-2 rounded-full hover:bg-[#F0F2F1]"
@@ -1435,7 +1533,8 @@ function SegmentationSettings({ memberships, defaultBusiness, onClose,
   const settings = useQuery({
     queryKey: ["inbox-settings", businessId],
     queryFn: () => api.get<{ notify_categories: string[];
-      auto_archive_newsletters_days: number | null; ai_segmentation: boolean }>(
+      auto_archive_newsletters_days: number | null; ai_segmentation: boolean;
+      auto_star_categories: string[]; auto_star_senders: string[] }>(
       `/api/v1/businesses/${businessId}/inbox/settings`),
     enabled: Boolean(businessId),
   });
@@ -1467,6 +1566,8 @@ function SegmentationSettings({ memberships, defaultBusiness, onClose,
     } finally { setRunning(false); }
   };
   const notify = settings.data?.notify_categories ?? ["customer_lead", "support"];
+  const autoStar = settings.data?.auto_star_categories ?? [];
+  const [sendersText, setSendersText] = useState<string | null>(null);
   return <Modal title="Inbox segmentation" onClose={onClose}>
     <div className="space-y-4 text-sm">
       <Field label="Business">
@@ -1503,6 +1604,33 @@ function SegmentationSettings({ memberships, defaultBusiness, onClose,
             <option value="30">After 30 days</option>
             <option value="90">After 90 days</option>
           </select></Field>
+        <div>
+          <div className="font-semibold text-[#555] mb-1.5">
+            Auto-star important mail</div>
+          <div className="flex flex-wrap gap-2">
+            {CATEGORIES.map(([id, label]) =>
+              <label key={id} className="flex items-center gap-1.5 px-2.5 py-1 rounded-full border border-[#E5E7EB] cursor-pointer">
+                <input type="checkbox" className="accent-[#F59E0B]"
+                  checked={autoStar.includes(id)}
+                  onChange={e => save.mutate({ auto_star_categories: e.target.checked
+                    ? [...autoStar, id] : autoStar.filter(c => c !== id) })} />
+                <Star size={12} aria-hidden className="fill-[#F59E0B] text-[#F59E0B]" />
+                {label}</label>)}
+          </div>
+          <p className="text-xs text-[#777] mt-1">
+            Matching mail is starred for everyone with mailbox access,
+            including existing threads. Your own stars stay personal.</p>
+          <div className="flex gap-2 mt-2">
+            <input className="input flex-1" aria-label="Auto-star senders"
+              placeholder="Auto-star senders, comma separated (vip@example.com)"
+              value={sendersText ?? (settings.data.auto_star_senders ?? []).join(", ")}
+              onChange={e => setSendersText(e.target.value)} />
+            <button className="btn-ghost" disabled={save.isPending}
+              onClick={() => save.mutate({ auto_star_senders:
+                (sendersText ?? "").split(",").map(s => s.trim()).filter(Boolean) })}>
+              Save senders</button>
+          </div>
+        </div>
         <label className="flex items-center gap-2 cursor-pointer">
           <input type="checkbox" className="accent-[#00B14F]"
             checked={settings.data.ai_segmentation}

@@ -12,6 +12,7 @@ import { ContactProjects } from "./Projects";
 import { ContactAiSummary } from "../components/Ai";
 import { CompanyCombobox, MultiCreateSelect } from "../components/ContactPickers";
 import ContactBulkBar, { type BulkReport, type BulkSelection } from "../components/ContactBulkBar";
+import { CollapsibleSection } from "../components/Collapsible";
 
 export type Contact = {
   id: string; contact_id: string; business_id: string; business_name: string; name: string;
@@ -627,7 +628,9 @@ export function ContactProfile() {
     <div className="flex gap-1 mb-4 overflow-x-auto">{tabs.map(([id2, label]) =>
       <button key={id2} onClick={() => setTab(id2)}
         className={`px-4 py-2 rounded-full text-sm font-semibold ${tab === id2 ? "bg-[#2E2E2E] text-white" : "bg-white border border-[#E5E7EB]"}`}>{label}</button>)}</div>
-    {tab === "overview" && <div className="card p-5 grid sm:grid-cols-2 lg:grid-cols-3 gap-4 text-sm">
+    {tab === "overview" &&
+    <CollapsibleSection id="contact-details" title="Contact details" className="card p-4">
+      <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-3 text-sm">
       {[["Business", c.business_name], ["Email", c.email], ["Phone", c.phone], ["WhatsApp", c.whatsapp],
         ["Job title", c.job_title], ["Company", c.company_name], ["Company role", c.company_role],
         ["City", c.city], ["Country", c.country], ["Lead score", c.lead_score], ["Email status", c.email_status],
@@ -635,7 +638,8 @@ export function ContactProfile() {
         ...Object.entries(c.custom_fields).map(([k, v]) => [k, v == null ? null : String(v)] as [string, string | null]),
       ].map(([k, v]) => <div key={String(k)}><div className="text-xs text-[#777] font-semibold uppercase tracking-wide">{k}</div>
         <div className="font-medium mt-0.5">{v ?? "—"}</div></div>)}
-    </div>}
+      </div>
+    </CollapsibleSection>}
     {tab === "overview" && <EmailStatusCard businessId={businessId} contactId={c.id} />}
     {tab === "overview" && <ContactAiSummary businessId={businessId} contactId={c.id} />}
     {tab === "overview" && <EnrollAutomation businessId={businessId} contactId={c.id} />}

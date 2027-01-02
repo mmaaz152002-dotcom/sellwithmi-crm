@@ -1457,3 +1457,11 @@ Contact/Company → Deal (sales Kanban, product line items with prices)
   notification/spam_like via rules first + classify LLM when uncertain,
   correction sender rules, notify filtering, newsletter auto-archive,
   backfill with cost guard. MCP conversation search category/view/mailbox.
+- 2027-01-02 — Compact UX + star important (migration 0029): compact
+  density default (32px shared buttons, tighter cards/rows/headers),
+  Comfortable toggle, collapsible icon sidebar, collapsible sections
+  (settings/dashboard Insights/contact details/inbox filters), all
+  persisted per user (lib/uiPrefs); per-user star on shared mailboxes
+  (list + header toggle, Starred view + count, bulk star, S shortcut,
+  search-combinable), auto-star category/sender rules in Segmentation
+  settings applied to new + existing mail, MCP starred filter.

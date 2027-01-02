@@ -12,7 +12,9 @@ from datetime import timedelta
 from sqlalchemy.orm import Session
 
 from .email_service import now
-from .models import (Conversation, Deal, InboxSenderRule, InboxSettings)
+from .models import (Conversation, ConversationUserState, Deal,
+                     EmailIdentityAssignment, InboxSenderRule, InboxSettings,
+                     Mailbox, Membership)
 
 CATEGORIES = ("customer_lead", "support", "billing", "newsletter",
               "notification", "spam_like")
@@ -173,3 +175,72 @@ def archive_old_newsletters(db: Session) -> int:
     if total:
         db.flush()
     return total
+
+
+def _json_list(raw) -> list:
+    try:
+        value = json.loads(raw or "[]")
+    except ValueError:
+        return []
+    return value if isinstance(value, list) else []
+
+
+def auto_star_config(db: Session, business_id: str) -> tuple[list, list]:
+    row = db.query(InboxSettings).filter_by(business_id=business_id).first()
+    if row is None:
+        return [], []
+    cats = [c for c in _json_list(row.auto_star_categories) if c in CATEGORIES]
+    senders = [str(s).lower() for s in _json_list(row.auto_star_senders) if s]
+    return cats, senders
+
+
+def _mailbox_user_ids(db: Session, conv: Conversation) -> list[str]:
+    """Users who can see this thread: mailbox assignees, else business
+    members with inbox.view (mailbox-less / unmigrated mailbox)."""
+    mailbox = db.get(Mailbox, conv.mailbox_id) if conv.mailbox_id else None
+    if mailbox is not None and mailbox.email_identity_id:
+        ids = [a.user_id for a in db.query(EmailIdentityAssignment).filter_by(
+            identity_id=mailbox.email_identity_id,
+            business_id=conv.business_id, can_inbox=True).all() if a.user_id]
+        if ids:
+            return sorted(set(ids))
+    from .permissions import has_permission
+    return sorted({m.user_id for m in db.query(Membership).filter_by(
+        business_id=conv.business_id).all()
+        if has_permission(m.role, "inbox.view")})
+
+
+def set_star(db: Session, conv: Conversation, user_id: str,
+             starred: bool) -> ConversationUserState:
+    st = db.query(ConversationUserState).filter_by(
+        conversation_id=conv.id, user_id=user_id).first()
+    if st is None:
+        st = ConversationUserState(conversation_id=conv.id, user_id=user_id,
+                                   read_tracked=False)
+        db.add(st)
+    st.is_starred = bool(starred)
+    st.starred_at = now() if starred else None
+    db.flush()
+    return st
+
+
+def apply_auto_star(db: Session, conv: Conversation,
+                    sender: str | None = None) -> int:
+    """Star for every user with mailbox access when the thread's category
+    or sender matches the business auto-star rules. Never unstars.
+    Returns how many user stars were set. Caller commits."""
+    cats, senders = auto_star_config(db, conv.business_id)
+    if not cats and not senders:
+        return 0
+    sender = (sender or conv.participant_email or "").lower()
+    if conv.category not in cats and sender not in senders:
+        return 0
+    count = 0
+    for user_id in _mailbox_user_ids(db, conv):
+        st = db.query(ConversationUserState).filter_by(
+            conversation_id=conv.id, user_id=user_id).first()
+        if st is not None and st.is_starred:
+            continue
+        set_star(db, conv, user_id, True)
+        count += 1
+    return count

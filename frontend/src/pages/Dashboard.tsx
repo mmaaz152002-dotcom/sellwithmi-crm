@@ -12,6 +12,7 @@ import { money, signedMoney } from "../lib/money";
 import { AiBriefingCard, AiRejectionCard } from "../components/Ai";
 import { hasPermission } from "../lib/navigation";
 import { FunnelSection, funnelPeriodQs, type FunnelPeriod } from "../components/PipelineFunnel";
+import { CollapsibleSection } from "../components/Collapsible";
 
 type Period = FunnelPeriod;
 const BIZ_COLORS = ["#00B14F", "#2E2E2E", "#3B82F6", "#F59E0B", "#8B5CF6", "#EC4899"];
@@ -444,19 +445,12 @@ function InsightsSection() {
       (d.revenue_by_product_all_time || []).map((r: any) => [
         r.name, money(r.amount_minor, r.currency), ""])],
   ] : [];
-  return <section id="insights" aria-label="Insights"
-    className="space-y-4 scroll-mt-24">
-    <div className="flex flex-wrap items-end gap-3">
-      <div className="flex-1 min-w-[220px]">
-        <h2 className="text-lg font-semibold">Insights</h2>
-        <p className="text-xs text-[#777]">
-          Revenue breakdowns, lost reasons and AI rejection analysis from
-          real CRM history. The period selector here drives this section;
-          product revenue is all time.</p>
-      </div>
-      <PeriodPicker period={period} setPeriod={setPeriod} from={from}
-        setFrom={setFrom} to={to} setTo={setTo} />
-    </div>
+  return <div id="insights" className="scroll-mt-24">
+  <CollapsibleSection id="dashboard-insights" title="Insights"
+    subtitle="Revenue breakdowns, lost reasons and AI rejection analysis"
+    className="space-y-4"
+    headerRight={<PeriodPicker period={period} setPeriod={setPeriod}
+      from={from} setFrom={setFrom} to={to} setTo={setTo} />}>
     <section className="card p-5" aria-label="Revenue breakdowns">
       <State loading={q.isLoading} error={q.error}>
         {d && (d.finance_access === false
@@ -485,7 +479,8 @@ function InsightsSection() {
         </>
       : <p className="text-sm text-[#777]">
           Lost-reason analysis needs the deals.view permission.</p>}
-  </section>;
+  </CollapsibleSection>
+  </div>;
 }
 
 /* ---------------- Dashboard ---------------- */

@@ -1261,6 +1261,13 @@ class ConversationUserState(Base):
     conversation_id: Mapped[str] = mapped_column(ForeignKey("conversations.id", ondelete="CASCADE"), index=True)
     user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
     last_read_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # False = row exists only for the star; unread falls back to the
+    # legacy global count until the user actually reads/marks unread.
+    read_tracked: Mapped[bool] = mapped_column(Boolean, default=True)
+    # Per-user star/important (0029): my star on a shared mailbox is mine
+    # only. conversations.is_starred is legacy/global, no longer read.
+    is_starred: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+    starred_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
 
@@ -1287,6 +1294,10 @@ class InboxSettings(Base):
     notify_categories: Mapped[str] = mapped_column(Text, default='["customer_lead", "support"]')
     auto_archive_newsletters_days: Mapped[int | None] = mapped_column(Integer, nullable=True)  # null=off, 0=immediate
     ai_segmentation: Mapped[bool] = mapped_column(Boolean, default=True)
+    # Auto-star rules (0029): JSON lists; matching inbound mail is starred
+    # for every user with access to the mailbox.
+    auto_star_categories: Mapped[str] = mapped_column(Text, default="[]")
+    auto_star_senders: Mapped[str] = mapped_column(Text, default="[]")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
 
