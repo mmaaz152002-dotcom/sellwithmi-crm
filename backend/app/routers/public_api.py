@@ -39,6 +39,7 @@ from .deals import (DealIn, ExitIn, LineItemIn, apply_exit, apply_won,
                     build_line_items, get_deal, get_pipeline, get_stage,
                     record_history, serialize_deal, serialize_deals, set_deal_tags)
 from .finance import serialize_subscription
+from ..deal_payments import reverse_deal_payment
 
 router = APIRouter(tags=["public-api"])
 
@@ -1228,6 +1229,9 @@ def public_move_deal(deal_id: str, body: DealMoveApiIn, request: Request,
         exit_payload.exit_type = "lost"
         apply_exit(db, deal, exit_payload, None, from_stage=current)
     elif deal.status in ("won", "lost", "disqualified", "archived"):
+        if deal.status == "won":
+            reverse_deal_payment(db, deal, None,
+                                 reason="Deal moved out of Won")
         deal.status = "open"; deal.won_at = None
     audit_api(db, key, "api.deal.move", "deal", deal.id,
               {"to_stage": target.name})

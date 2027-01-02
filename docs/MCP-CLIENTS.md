@@ -1,6 +1,6 @@
 # MCP-CLIENTS.md — Connect Claude / Codex / ChatGPT to the CRM
 
-The CRM exposes one MCP endpoint with **118 tools, 8 resources and
+The CRM exposes one MCP endpoint with **124 tools, 8 resources and
 5 prompts** (design: [`docs/MCP.md`](MCP.md)). This guide is the
 copy-paste setup. Replace `https://crm.example.com` with your CRM's
 public URL everywhere (the Easypanel/hosted URL you log in to); the

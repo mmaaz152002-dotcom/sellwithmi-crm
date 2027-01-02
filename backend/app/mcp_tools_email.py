@@ -1,5 +1,6 @@
 """MCP P3: email / inbox / campaigns / sequences tools (docs/MCP.md
-section 3.4-3.5, docs/MCP-PROMPTS.md P3) - 16 tools.
+section 3.4-3.5, docs/MCP-PROMPTS.md P3) - 16 tools, plus the
+5 Smart Links tools (2027-01-02, section 3.4).
 
 Thin adapter rule: handlers reuse the existing router/service logic
 (email _apply_campaign/_apply_sequence/_apply_template_fields/
@@ -2150,6 +2151,275 @@ def _suppress_contact(ctx, args):
     return {"business_id": business_id, "action": action, **result}
 
 
+
+# ------------------------------------------------------------ smart links
+# Thin adapter over routers/smart_links.py + smart_link_service (same
+# validation, slug clash, webhook-secret masking, audit as REST);
+# handlers flush only, mcp_service owns the transaction.
+def _smart_link_out(ctx, link, stats=None):
+    from .routers.smart_links import serialize
+    from .smart_link_service import stats_summary
+    if stats is None:
+        stats = stats_summary(ctx.db, [link.id]).get(link.id)
+    return serialize(link, stats)
+
+
+def _get_smart_link(ctx, business_id, args):
+    from .models import SmartLink
+    link_id = _str(args, "smart_link_id", 64) or _str(args, "link_id", 64)
+    slug = _str(args, "slug", 120)
+    if not link_id and not slug:
+        raise _bad("smart_link_id or slug is required")
+    q = ctx.db.query(SmartLink).filter(
+        SmartLink.business_id == business_id,
+        SmartLink.deleted_at.is_(None))
+    link = q.filter(SmartLink.id == link_id).first() if link_id \
+        else q.filter(SmartLink.slug == slug.strip().lower()).first()
+    if not link:
+        raise _not_found("Smart link")
+    return link
+
+
+def _list_smart_links(ctx, args):
+    from sqlalchemy import func, or_
+    from .models import SmartLink
+    from .smart_link_service import stats_summary
+    business_id = _bid(ctx)
+    limit = args.get("limit", 50)
+    if isinstance(limit, bool) or not isinstance(limit, int) \
+            or not 1 <= limit <= 200:
+        raise _bad("limit must be an integer 1-200")
+    q = ctx.db.query(SmartLink).filter(
+        SmartLink.business_id == business_id,
+        SmartLink.deleted_at.is_(None))
+    if args.get("is_active") is not None:
+        if not isinstance(args["is_active"], bool):
+            raise _bad("is_active must be a boolean")
+        q = q.filter(SmartLink.is_active.is_(args["is_active"]))
+    search = _str(args, "search", 200)
+    if search:
+        like = f"%{search.strip().lower()}%"
+        q = q.filter(or_(func.lower(SmartLink.name).like(like),
+                         func.lower(SmartLink.slug).like(like),
+                         func.lower(SmartLink.destination_url).like(like)))
+    total = q.count()
+    rows = q.order_by(SmartLink.created_at.desc(),
+                      SmartLink.id.desc()).limit(limit).all()
+    stats = stats_summary(ctx.db, [r.id for r in rows])
+    return {"business_id": business_id,
+            "items": [_smart_link_out(ctx, r, stats.get(r.id))
+                      for r in rows],
+            "total": total}
+
+
+def _smart_link_stats(ctx, args):
+    from .smart_link_service import link_stats
+    business_id = _bid(ctx)
+    link = _get_smart_link(ctx, business_id, args)
+    recent_limit = args.get("recent_limit", 50)
+    if isinstance(recent_limit, bool) \
+            or not isinstance(recent_limit, int) \
+            or not 1 <= recent_limit <= 200:
+        raise _bad("recent_limit must be an integer 1-200")
+    return {"business_id": business_id,
+            **link_stats(ctx.db, link, recent_limit=recent_limit),
+            "slug": link.slug, "name": link.name}
+
+
+def _slugify(name):
+    import unicodedata
+    text = unicodedata.normalize("NFKD", name or "")
+    text = "".join(c for c in text if not unicodedata.combining(c))
+    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:80] \
+        .rstrip("-")
+
+
+def _smart_link_actions_arg(args):
+    actions = args.get("actions")
+    if actions is None:
+        return None
+    if not isinstance(actions, list) \
+            or any(not isinstance(a, dict) for a in actions):
+        raise _bad("actions must be a list of {type, config} objects")
+    return actions
+
+
+def _create_smart_link_parse(ctx, args):
+    from .routers.smart_links import SmartLinkIn, _validate
+    business_id = _bid(ctx)
+    name = _str(args, "name", 200, required=True)
+    slug = _str(args, "slug", 120) or _slugify(name)
+    body = _parse(SmartLinkIn, {
+        "name": name, "slug": slug,
+        "destination_url": _str(args, "destination_url", 2000,
+                                required=True),
+        "actions": _smart_link_actions_arg(args) or [],
+        "is_active": args.get("is_active", True)})
+    slug, destination_url, actions = _validate(
+        ctx.db, business_id, slug=body.slug,
+        destination_url=body.destination_url, actions=body.actions)
+    return business_id, body, slug, destination_url, actions
+
+
+def _smart_link_preview_out(business_id, *, name, slug, destination_url,
+                            actions, is_active):
+    from .smart_link_service import base_url
+    return {"business_id": business_id, "name": name, "slug": slug,
+            "destination_url": destination_url, "is_active": is_active,
+            "public_url": f"{base_url()}/s/{slug}",
+            "placeholder": "{{smart_link:" + slug + "}}",
+            "actions": [{"type": a["type"],
+                         "config": {k: ("***" if k == "secret" and v
+                                         else v)
+                                    for k, v in
+                                    (a.get("config") or {}).items()}}
+                        for a in actions]}
+
+
+def _create_smart_link_preview(ctx, args):
+    business_id, body, slug, destination_url, actions = \
+        _create_smart_link_parse(ctx, args)
+    return _smart_link_preview_out(
+        business_id, name=body.name.strip(), slug=slug,
+        destination_url=destination_url, actions=actions,
+        is_active=body.is_active)
+
+
+def _create_smart_link(ctx, args):
+    from sqlalchemy.exc import IntegrityError
+    from .models import SmartLink
+    business_id, body, slug, destination_url, actions = \
+        _create_smart_link_parse(ctx, args)
+    link = SmartLink(business_id=business_id, name=body.name.strip(),
+                     slug=slug, destination_url=destination_url,
+                     actions=json.dumps(actions),
+                     is_active=body.is_active,
+                     created_by_user_id=_actor(ctx))
+    ctx.db.add(link)
+    try:
+        ctx.db.flush()
+    except IntegrityError:
+        ctx.db.rollback()
+        raise _bad(f"Slug '{slug}' is already used in this business",
+                   status=409)
+    audit(ctx.db, business_id=business_id, actor_id=_actor(ctx),
+          action="smart_link.created", entity_type="smart_link",
+          entity_id=link.id,
+          details={"slug": slug, "name": link.name, "via": ctx.source})
+    ctx.db.flush()
+    return {"business_id": business_id, "created": True,
+            **_smart_link_out(ctx, link)}
+
+
+def _update_smart_link_parse(ctx, args):
+    from .routers.smart_links import SmartLinkPatch, _validate
+    from .smart_link_service import parse_actions
+    business_id = _bid(ctx)
+    link = _get_smart_link(ctx, business_id, args)
+    data = {k: args[k] for k in
+            ("name", "slug", "destination_url", "is_active")
+            if k in args and args[k] is not None}
+    if "actions" in args and args["actions"] is not None:
+        data["actions"] = _smart_link_actions_arg(args)
+    if not data:
+        raise _bad("Nothing to update: give name, slug, "
+                   "destination_url, actions or is_active")
+    body = _parse(SmartLinkPatch, data)
+    if body.actions is not None:
+        # Webhook secrets are write-only: "***" keeps the stored secret
+        # (same index-matched restore as the REST PATCH).
+        existing = parse_actions(link)
+        for i, action in enumerate(body.actions):
+            cfg = action.get("config") or {}
+            if action.get("type") == "webhook" \
+                    and cfg.get("secret") == "***" \
+                    and i < len(existing) \
+                    and existing[i].get("type") == "webhook":
+                cfg["secret"] = (existing[i].get("config")
+                                 or {}).get("secret")
+            cfg.pop("has_secret", None)
+    slug, destination_url, actions = _validate(
+        ctx.db, business_id,
+        slug=body.slug if body.slug is not None else link.slug,
+        destination_url=(body.destination_url
+                         if body.destination_url is not None
+                         else link.destination_url),
+        actions=body.actions if body.actions is not None
+        else parse_actions(link),
+        exclude_id=link.id)
+    return business_id, link, body, slug, destination_url, actions
+
+
+def _update_smart_link_preview(ctx, args):
+    business_id, link, body, slug, destination_url, actions = \
+        _update_smart_link_parse(ctx, args)
+    return {"smart_link_id": link.id,
+            **_smart_link_preview_out(
+                business_id,
+                name=(body.name.strip() if body.name is not None
+                      else link.name),
+                slug=slug, destination_url=destination_url,
+                actions=actions,
+                is_active=(body.is_active if body.is_active is not None
+                           else link.is_active))}
+
+
+def _update_smart_link(ctx, args):
+    from sqlalchemy.exc import IntegrityError
+    business_id, link, body, slug, destination_url, actions = \
+        _update_smart_link_parse(ctx, args)
+    if body.name is not None:
+        link.name = body.name.strip()
+    link.slug, link.destination_url = slug, destination_url
+    link.actions = json.dumps(actions)
+    if body.is_active is not None:
+        link.is_active = body.is_active
+    try:
+        ctx.db.flush()
+    except IntegrityError:
+        ctx.db.rollback()
+        raise _bad(f"Slug '{slug}' is already used in this business",
+                   status=409)
+    audit(ctx.db, business_id=business_id, actor_id=_actor(ctx),
+          action="smart_link.updated", entity_type="smart_link",
+          entity_id=link.id,
+          details={"slug": slug, "via": ctx.source})
+    ctx.db.flush()
+    return {"business_id": business_id, "updated": True,
+            **_smart_link_out(ctx, link)}
+
+
+def _delete_smart_link_preview(ctx, args):
+    from .smart_link_service import parse_actions, stats_summary
+    business_id = _bid(ctx)
+    link = _get_smart_link(ctx, business_id, args)
+    stats = stats_summary(ctx.db, [link.id]).get(link.id) or {}
+    return {"business_id": business_id, "smart_link_id": link.id,
+            "name": link.name, "slug": link.slug,
+            "destination_url": link.destination_url,
+            "is_active": link.is_active,
+            "actions": [a.get("type") for a in parse_actions(link)],
+            "total_clicks": stats.get("total_clicks", 0),
+            "soft_delete": True,
+            "note": "Emails already sent with this link will stop "
+                    "working (404); click history is kept."}
+
+
+def _delete_smart_link(ctx, args):
+    from .models import now as _now
+    business_id = _bid(ctx)
+    link = _get_smart_link(ctx, business_id, args)
+    link.deleted_at = _now()
+    link.is_active = False
+    audit(ctx.db, business_id=business_id, actor_id=_actor(ctx),
+          action="smart_link.deleted", entity_type="smart_link",
+          entity_id=link.id,
+          details={"slug": link.slug, "via": ctx.source})
+    ctx.db.flush()
+    return {"business_id": business_id, "deleted": True,
+            "id": link.id, "slug": link.slug}
+
+
 # ------------------------------------------------------------ registration
 _reg("crm_create_campaign_draft", "email", "write", "email.edit", "auto",
      "Create a campaign draft (never sends): audience lists/tags/"
@@ -2369,3 +2639,74 @@ _reg("crm_suppress_contact", "inbox", "write", "inbox.edit", "confirm",
       "reason": _s("manual|unsubscribe|bounce|complaint."),
       "details": _s("Suppression details.")},
      _suppress_contact, preview=_suppress_preview)
+
+_SMART_LINK_ACTIONS = _arr(
+    "Click actions [{type, config}] (max 20). Types: add_tag/"
+    "remove_tag {tag_id|tag_name}, add_list/remove_list "
+    "{list_id|list_name} (add_* may name a new tag/list, created on "
+    "first click), start/stop_automation {automation_id|"
+    "automation_name}, start/stop_sequence {sequence_id|"
+    "sequence_name} (stop with neither stops all), move_deal_stage "
+    "{stage_id|stage_name, pipeline_id|pipeline_name, title, "
+    "owner_user_id, create_if_missing}, create_deal {pipeline_id|"
+    "pipeline_name, stage_id|stage_name, title, owner_user_id}, "
+    "set_custom_field {custom_field_id|key, value}, set_lifecycle "
+    "{lifecycle_stage: lead|mql|sql|opportunity|customer|churned|"
+    "partner}, notify_owner {title, body, user_id}, create_task "
+    "{title, description, due_in_days, priority, assignee_user_id}, "
+    "webhook {url, secret}. Refs must exist in this business; Lost "
+    "stages are rejected. Webhook secret is write-only (returned as "
+    "'***'; send '***' on update to keep it).",
+    {"type": "object", "additionalProperties": True})
+_SMART_LINK_ID = {
+    "smart_link_id": _s("Smart link id (or give slug)."),
+    "slug": _s("Smart link slug in this business (or give "
+               "smart_link_id).")}
+_reg("crm_list_smart_links", "email", "read", "email.view", "auto",
+     "Smart Links in this business: name, slug, destination, click "
+     "actions, active flag, public_url, {{smart_link:slug}} "
+     "placeholder and click stats (total/human/unique/last). Insert "
+     "the placeholder (or the block-editor Smart link picker) in "
+     "campaign/sequence/automation emails; each recipient gets a "
+     "signed URL and a human click runs the actions for that contact.",
+     {"search": _s("Filter by name/slug/destination."),
+      "is_active": _b("Only active (true) or paused (false) links."),
+      "limit": _i("Max items 1-200 (default 50).")},
+     _list_smart_links)
+_reg("crm_get_smart_link_stats", "email", "read", "email.view", "auto",
+     "Click stats for one smart link: total/human/bot/unique/"
+     "invalid-token, by source, by device (human), and recent clicks "
+     "(contact, source, device, bot/deduped flags, actions executed).",
+     {**_SMART_LINK_ID,
+      "recent_limit": _i("Recent clicks to return 1-200 (default 50).")},
+     _smart_link_stats)
+_reg("crm_create_smart_link", "email", "write", "email.edit", "auto",
+     "Create a smart link: destination URL + click actions (tag/list/"
+     "automation/sequence/deal/custom field/lifecycle/notify/task/"
+     "webhook). Slug auto-derived from name when omitted; unique per "
+     "business. Returns public_url + placeholder for emails.",
+     {"name": _s("Link name."),
+      "slug": _s("URL slug /s/<slug> (default: slugified name; "
+                 "3-80 chars, lowercase/hyphens)."),
+      "destination_url": _s("Where clicks land (http(s), no "
+                            "credentials)."),
+      "actions": _SMART_LINK_ACTIONS,
+      "is_active": _b("Active immediately (default true).")},
+     _create_smart_link, preview=_create_smart_link_preview,
+     required=("name", "destination_url"))
+_reg("crm_update_smart_link", "email", "write", "email.edit", "auto",
+     "Edit a smart link (partial: name/slug/destination/actions/"
+     "is_active; actions replace the whole list when given). "
+     "Renaming the slug breaks placeholders in already-sent emails.",
+     {**_SMART_LINK_ID,
+      "name": _s("New name."), "slug": _s("New slug."),
+      "destination_url": _s("New destination URL."),
+      "actions": _SMART_LINK_ACTIONS,
+      "is_active": _b("Activate (true) or pause (false).")},
+     _update_smart_link, preview=_update_smart_link_preview)
+_reg("crm_delete_smart_link", "email", "write", "email.edit", "confirm",
+     "Soft-delete a smart link (confirm; preview shows click totals "
+     "and actions). Already-sent emails with it stop working (404); "
+     "click history is kept and the slug stays reserved.",
+     dict(_SMART_LINK_ID),
+     _delete_smart_link, preview=_delete_smart_link_preview)

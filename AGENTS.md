@@ -110,7 +110,7 @@ Contact/Company → Deal (sales Kanban, product line items with prices)
 - `backend/app/` — FastAPI app: `main.py`, `config.py`, `db.py`, `models.py`,
   `permissions.py`, `security.py`, `schemas.py`, `deps.py`, `audit.py`,
   `mcp_registry.py`/`mcp_service.py`/`mcp_tools_read.py`/`mcp_tools_write.py`/`mcp_tools_email.py`/`mcp_tools_automations.py`/`mcp_tools_finance_projects.py`/`mcp_tools_admin.py`/`mcp_resources.py` (resources+prompts)/`mcp_stdio.py` (stdio proxy)/`chat_service.py` (MCP + chatbot, one registry), `routers/mcp.py`, `routers/auth.py`, `routers/admin_logs.py` (+ `system_log_service.py` capture/redaction/retention),
-  `routers/businesses.py`, `routers/contacts.py`, `routers/deals.py`,
+  `routers/businesses.py`, `routers/contacts.py`, `routers/deals.py` (+ `deal_payments.py` won-deal payment service),
   `routers/finance.py` (+ `finance_ledger.py` ledger/categories/analytics aggregates, `finance_import.py` CSV/XLSX parser), `routers/analytics.py`, `routers/email.py`, `routers/email_connections.py` (+ `email_connections_service.py`), `routers/inbox.py`, `routers/automations.py`, `routers/projects.py`, `email_service.py`, `inbox_service.py`, `automation_service.py`, `project_service.py` (templates/tasks/recurring/overdue scan), `bootstrap.py` (manual), `reset_fresh.py` (manual wipe), `worker.py` (email queue + replies + mailbox sync + automations + overdue tasks)
 - `backend/alembic/` migrations; `backend/tests/` pytest suite
 - `frontend/src/` — `main.tsx`, `components/Shell.tsx` (+NavGuard, `lib/navigation.ts` nav matrix), `pages/` (Dashboard (+Insights/funnel/lost/forecast),
@@ -127,6 +127,144 @@ Contact/Company → Deal (sales Kanban, product line items with prices)
 - `AGENTS.md`, `BACKEND.md`, `FRONTEND.md` — instruction files (repo root)
 
 ## Current status
+
+- Smart Links frontend + MCP (2027-01-02, not pushed): backend had
+  landed earlier (routers/smart_links.py, smart_link_service.py,
+  migration 0025 — /s/<slug> signed per-contact URLs, bot/invalid
+  clicks redirect with no actions, {{smart_link:slug}} +
+  href="smartlink:slug" send-time substitution). Now: Email ->
+  Smart Links tab (single business only, hidden in All Businesses
+  like campaigns/sequences; components/SmartLinks.tsx +
+  lib/smartLinks.ts) with search, clicks/human/unique/last-clicked,
+  active pause/activate, create/edit form (slug auto from name,
+  actions builder with real tag/list/automation/sequence/pipeline/
+  stage/custom-field/member pickers, webhook secret write-only
+  "***" keep/remove), inline delete confirm, copy placeholder +
+  public URL, per-link stats (total/human/bot/unique/invalid, by
+  source/device, recent clicks with contact/source/device/bot/
+  deduped/actions executed), empty/loading/error+retry states.
+  Block-editor Smart link picker in button/image/product link
+  fields + rich-text link panel sets href to the
+  {{smart_link:slug}} placeholder (the form the design compiler +
+  canvas sanitizer accept; smartlink: would be stripped/rejected);
+  design_checks treats it as ok, not placeholder; editor API
+  unchanged (automation embed untouched). MCP +5 tools (124 total):
+  crm_list_smart_links + crm_get_smart_link_stats (email.view),
+  crm_create/update_smart_link (email.edit auto),
+  crm_delete_smart_link (email.edit confirm floor) in
+  mcp_tools_email.py over the REST router/service; docs/MCP.md
+  catalog/counts + MCP-CLIENTS/MCP-PROMPTS stale 118 fixed.
+  crm_create_deal into a Won stage now accepts payment_* (REST
+  DealIn parity; paid/partial on open stage rejected, preview
+  shows due/paid/outstanding). Verified: backend MCP suites
+  112 passed (incl. new tests/test_mcp_smart_links.py 4),
+  test_smart_links.py 10 passed alone (stateful suites collide on
+  a shared DB — known pattern), frontend npm test 65 passed
+  (incl. scripts/smart-links.test.mjs 5), build passes; live
+  click-through (SQLite bootstrap + seeded link + signed human/bot
+  clicks, vite + headless Chromium): Smart Links tab 18/19 (the
+  1 fail is pre-existing shell mobile overflow, identical on
+  Campaigns), editor picker 7/7 (button + text link href =
+  placeholder). Gerald: redeploy (migration 0025), Email ->
+  Smart Links, insert via template/campaign editor Smart link
+  picker.
+
+- Email tab UI/UX overhaul (2027-01-02, not pushed): template editor,
+  campaign wizard and cold-sequence editor are full-screen portaled
+  workspaces (sticky header back/name/visibility/autosave/Send test/
+  Save/Save & close; left block palette, center canvas, right inspector
+  Block/Email settings/context tab; Edit|Preview desktop/mobile in
+  place; Checks drawer; Raw HTML/Starters/Brand kit/Saved blocks/
+  Import/Media/History in a More overflow menu). Same EmailBlockEditor
+  reused in campaign/sequence/template/automation-panel (embed API
+  unchanged, verified live) and lite footer/signature. Audit fixes:
+  canvas HTML sanitized client-side (sanitizeCanvasHtml, stored-XSS via
+  another user's design JSON), campaign saveDraft single-flight queue
+  (no duplicate drafts/launches, pending-disable), review-step error +
+  Retry (was infinite skeleton), scheduled_at timezone conversion both
+  ways + backend email iso() emits UTC offset (naive was parsed local),
+  pace fields and preheader can be cleared, list actions pending-
+  disabled, error+retry states across Email tabs, stale compile
+  responses dropped, autosave single-flight. Verified locally (SQLite +
+  vite + headless Chromium, fake OpenRouter + SMTP sink): templates
+  18/19 (1 QA-data flake), campaigns 15/15, sequences/footer/tabs/tools
+  23/24 (All-Businesses guard is the intended select-business state),
+  review-error/media/automation-embed/mobile 14/14; frontend npm test
+  60 passed, build passes; backend email suites pass on a fresh DB
+  (foundation+block-editor+templates/footer 22, phase7 10, paced 15,
+  inbox 10 — suites are stateful, slug collisions on a reused DB).
+  Backend touched: routers/email.py iso() only. Gerald: redeploy, open
+  Email -> Templates -> Edit (full-screen workspace), campaign wizard
+  Content step, Cold sequences -> Edit.
+
+- Auth refresh race fix (2027-01-02, not pushed): expired access
+  token no longer surfaces as "Not authenticated" mid-session.
+  Frontend lib/api.ts refreshes single-flight on 401 "Not
+  authenticated" and retries the request once (parallel requests
+  share one refresh; a request sent before the refresh finished
+  retries without rotating again; credential 401s — login/2FA/
+  password-reset — never refresh; only a rejected refresh token
+  clears the session via setAuthFailureHandler, transient refresh
+  failures keep the user signed in). Chatbot SSE raw fetch does the
+  same refresh+retry once, never replays a turn via the plain
+  endpoint after any SSE event/tool activity (no duplicate tools/
+  approvals), and drops in-flight send/confirm responses after a
+  business switch. Backend routers/auth.py: presenting the same
+  refresh token within the reuse grace window (parallel tabs/
+  rotation race) succeeds without nuking the session; reuse after
+  the grace window is still theft (sessions revoked); logout
+  revocation is never grace-resurrected. Tests:
+  backend/tests/test_auth_refresh_race.py (6),
+  frontend/scripts/auth-refresh.test.mjs (7, in npm test).
+
+- Projects bugfix sweep (2027-01-02, not pushed): silent-fail
+  validation and cascade bugs fixed — blank names/colors/currencies
+  and huge/negative money rejected 422 (frontend lib/projectForms.ts
+  validates before submit with inline errors, scripts/projects.test.mjs
+  in npm test), PATCH explicit nulls 422 not 500, start<=due checked,
+  project create defaults owner to creator and PATCH members keeps
+  owner a member, delete task/project cascades subtasks/timer/
+  dependencies, stage delete move-to-done completes + guards,
+  task status/stage stay in agreement, template due_at honored +
+  malformed template rejected, time-entry validation + running-timer
+  delete guard, recurring spawn skips missed slots, filter/date/
+  limit validation, attachment content-type canonicalized,
+  whitespace checklist/comment rejected. Tests:
+  backend/tests/test_projects_bugfix.py (14) + frontend projects
+  form tests (6).
+
+- Automation buttons (2027-01-02, frontend, not pushed): Automations
+  header "Process due waits" / "Run scheduled scans" show human
+  results ("Resumed N waiting enrollments" / "No waits were due" /
+  "Scans started N runs") instead of raw JSON, with explanatory
+  titles and pending-disabled state; list cards get clear
+  Activate/Pause, Open builder, Test / enroll, Clone and delete
+  actions with publish/clone/delete errors surfaced inline (activate
+  failure points to the builder to fix validation).
+
+- Won-deal Paid backend + frontend + MCP (2027-01-02, not pushed, migration 0024): won deals carry payment_status
+  unpaid|partial|paid + method/paid_at; marking paid/partial creates
+  a real succeeded Payment (source='deal') so collected/profit/
+  ledger/contact finance move, recurring lines get an active
+  won_deal subscription (MRR, first period in collected), partial
+  leaves outstanding on the deal, unpaid won deals are filterable
+  (payment_status=won_unpaid|outstanding on list/board) and count in
+  finance/dashboard outstanding unless an open invoice already does.
+  Edit/reverse voids the deal payment + cancels subscriptions;
+  invoice payments reconcile/top-up instead of double-counting.
+  Endpoints: move/create payment_* payload, POST
+  deals/{id}/payment-status, POST deals/bulk-payment-status
+  (deals.edit only, audited). Service app/deal_payments.py; rules in
+  BACKEND.md "Won-deal Paid". Frontend Pipeline: drag-to-Won asks
+  Unpaid/Partially paid/Paid (+ amount/date/method, cancel = no move),
+  Paid/Partial/Unpaid badges with outstanding on cards, won-unpaid
+  (outstanding) board filter, bulk select won deals -> Mark paid,
+  deal drawer payment edit. MCP: crm_mark_deal_won accepts payment_*
+  args, new crm_set_deal_payment_status (confirm, deals.edit,
+  registry 118 -> 119 tools), crm_search_deals payment_status filter
+  incl won_unpaid/outstanding, move-out-of-won/lost/delete reverse
+  the payment like REST. Tests: backend/tests/test_won_deal_paid.py
+  (12), backend/tests/test_mcp_won_paid.py (5); docs/MCP.md updated.
 
 - QA sweep live click-through (2027-01-02): every route in All +
   specific business, Settings LLM/MCP/Email wizard/Logs/API keys,

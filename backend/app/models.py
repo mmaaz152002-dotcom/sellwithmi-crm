@@ -338,6 +338,12 @@ class Deal(Base):
     # Phase 5/10 hooks set when won; no finance/project records are faked here.
     subscription_status: Mapped[str | None] = mapped_column(String(30), nullable=True)
     project_status: Mapped[str | None] = mapped_column(String(30), nullable=True)
+    # Won-deal payment state (migration 0024): unpaid|partial|paid. The money
+    # itself lives in Payment rows (source='deal' / deal invoices); these
+    # columns are the deal-level status/method/date shown in the pipeline.
+    payment_status: Mapped[str] = mapped_column(String(20), default="unpaid", index=True)
+    payment_method: Mapped[str | None] = mapped_column(String(30), nullable=True)  # bank_transfer|cash|card|manual
+    paid_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     exit_reason_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     exit_category: Mapped[str | None] = mapped_column(String(40), index=True, nullable=True)
     exit_note: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -536,13 +542,14 @@ class Payment(Base):
     business_id: Mapped[str] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), index=True)
     invoice_id: Mapped[str | None] = mapped_column(ForeignKey("invoices.id", ondelete="SET NULL"), index=True, nullable=True)
     subscription_id: Mapped[str | None] = mapped_column(ForeignKey("subscriptions.id", ondelete="SET NULL"), index=True, nullable=True)
+    deal_id: Mapped[str | None] = mapped_column(ForeignKey("deals.id", ondelete="SET NULL"), index=True, nullable=True)
     contact_business_id: Mapped[str | None] = mapped_column(ForeignKey("contact_businesses.id", ondelete="SET NULL"), index=True, nullable=True)
     company_id: Mapped[str | None] = mapped_column(ForeignKey("companies.id", ondelete="SET NULL"), index=True, nullable=True)
     owner_user_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)  # salesperson attribution
     amount_minor: Mapped[int] = mapped_column(Integer)
     currency: Mapped[str] = mapped_column(String(3), default="EUR")
     method: Mapped[str] = mapped_column(String(30), default="manual")  # card|bank_transfer|cash|stripe|manual
-    status: Mapped[str] = mapped_column(String(20), default="succeeded", index=True)  # succeeded|failed|pending|refunded
+    status: Mapped[str] = mapped_column(String(20), default="succeeded", index=True)  # succeeded|failed|pending|refunded|void
     paid_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, index=True)
     external_id: Mapped[str | None] = mapped_column(String(160), index=True, nullable=True)
     refund_of_payment_id: Mapped[str | None] = mapped_column(ForeignKey("payments.id", ondelete="SET NULL"), index=True, nullable=True)
@@ -1895,3 +1902,70 @@ class McpIdempotencyRecord(Base):
     request_hash: Mapped[str] = mapped_column(String(64))
     response_body: Mapped[str] = mapped_column(Text, default="{}")  # JSON
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, index=True)
+
+# ---- Smart Links (migration 0025): FluentCRM-style reusable links ----
+class SmartLink(Base):
+    """Per-business reusable link served at /s/<slug>. The destination only
+    ever comes from this row (never a query param), so the public endpoint
+    cannot be turned into an open redirect. Slug is unique per business;
+    the signed click token carries business+link ids, which is what
+    disambiguates the same slug existing in two businesses. Actions is a
+    JSON list of {"type": ..., "config": {...}} executed per identified
+    contact on a human click (see app/smart_link_service.py). Soft delete
+    keeps click history/stats; a deleted slug stays reserved."""
+    __tablename__ = "smart_links"
+    __table_args__ = (UniqueConstraint("business_id", "slug",
+                                       name="uq_smart_link_business_slug"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(
+        ForeignKey("businesses.id", ondelete="CASCADE"), index=True)
+    name: Mapped[str] = mapped_column(String(200))
+    slug: Mapped[str] = mapped_column(String(120), index=True)
+    destination_url: Mapped[str] = mapped_column(Text)
+    actions: Mapped[str] = mapped_column(Text, default="[]")  # JSON list
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
+    created_by_user_id: Mapped[str | None] = mapped_column(
+        String(36), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=now, onupdate=now)
+    deleted_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True)
+
+class SmartLinkClick(Base):
+    """One row per public click (human, bot/scanner, and invalid-token
+    clicks that still redirected). actions_executed is the JSON action log
+    ([{type, status, detail|error, dedupe_key}]) and doubles as the
+    dedupe record for once-per-contact actions. IP is stored only as an
+    HMAC hash, never raw."""
+    __tablename__ = "smart_link_clicks"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    business_id: Mapped[str] = mapped_column(String(36), index=True)
+    smart_link_id: Mapped[str] = mapped_column(
+        ForeignKey("smart_links.id", ondelete="CASCADE"), index=True)
+    contact_business_id: Mapped[str | None] = mapped_column(
+        ForeignKey("contact_businesses.id", ondelete="SET NULL"),
+        index=True, nullable=True)
+    contact_id: Mapped[str | None] = mapped_column(
+        String(36), index=True, nullable=True)
+    source_type: Mapped[str | None] = mapped_column(
+        String(30), index=True, nullable=True)
+    # campaign|sequence|automation|template|manual|...
+    source_id: Mapped[str | None] = mapped_column(
+        String(36), index=True, nullable=True)
+    email_send_id: Mapped[str | None] = mapped_column(
+        String(36), index=True, nullable=True)
+    clicked_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=now, index=True)
+    ip_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    user_agent: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    device: Mapped[str] = mapped_column(String(30), default="unknown")
+    client: Mapped[str] = mapped_column(String(60), default="unknown")
+    is_bot: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+    bot_reason: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    token_valid: Mapped[bool] = mapped_column(Boolean, default=False)
+    actions_executed: Mapped[str] = mapped_column(Text, default="[]")  # JSON
+    dedupe_key: Mapped[str | None] = mapped_column(
+        String(240), index=True, nullable=True)
+    deduped: Mapped[bool] = mapped_column(Boolean, default=False)

@@ -228,7 +228,7 @@ def make_invoice(amount=4000, **extra):
 
 def test_catalog_metadata():
     seed()
-    assert len(REGISTRY) == 118  # 91 through P4 + 14 P5 + 13 P6
+    assert len(REGISTRY) == 124  # 91 through P4 + 14 P5 + 13 P6 + 1 won-paid + 5 smart-links
     for name, (group, scope, tier) in P5.items():
         tool = get_tool(name)
         assert tool is not None, name

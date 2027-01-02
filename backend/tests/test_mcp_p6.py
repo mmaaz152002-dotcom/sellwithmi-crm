@@ -239,7 +239,7 @@ def blob(value):
 # ------------------------------------------------------------------ tests
 def test_catalog_all_admin_only_default_off():
     seed()
-    assert len(REGISTRY) == 118  # 105 through P5 + 13 P6
+    assert len(REGISTRY) == 124  # 105 through P5 + 13 P6 + 1 won-paid + 5 smart-links
     for name, (group, scope) in P6.items():
         tool = get_tool(name)
         assert tool is not None, name

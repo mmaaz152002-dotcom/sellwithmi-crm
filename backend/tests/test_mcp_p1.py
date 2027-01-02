@@ -424,7 +424,7 @@ def viewer_token(s):
 
 def test_registry_catalog_exactly_43_p1_read_auto_default_on():
     assert len(P1_NAMES) == 43 and len(set(P1_NAMES)) == 43
-    assert len(REGISTRY) == 118  # 43 P1 + 2 P0 + 20 P2 + 16 P3 + 10 P4 + 14 P5 + 13 P6
+    assert len(REGISTRY) == 124  # 43 P1 + 2 P0 + 20 P2 + 16 P3 + 10 P4 + 14 P5 + 13 P6 + 1 won-paid + 5 smart-links
     for group, names in P1.items():
         for name in names:
             tool = get_tool(name)
@@ -436,9 +436,9 @@ def test_registry_catalog_exactly_43_p1_read_auto_default_on():
             assert tool.default_enabled is True
             assert tool.input_schema["additionalProperties"] is False
             assert "business_id" in tool.input_schema["properties"]
-    # P2+P3+P4+P5+P6 added 61 write tools; every P1 tool stays read.
+    # P2+P3+P4+P5+P6+won-paid+smart-links added 65 write tools; P1 stays read.
     assert sum(1 for t in REGISTRY.values()
-               if t.read_write == "write") == 61
+               if t.read_write == "write") == 65
     assert get_tool("crm_health").default_enabled is False
     assert get_tool("crm_list_businesses").default_enabled is False
 

@@ -1484,3 +1484,86 @@ Management permission api_keys.manage (owner/admin only).
   thinking/selecting_tool/running_tool/waiting_approval/writing.
   Tool results carry `duration_ms` + `summary` (formatted money).
   Non-stream chat/confirm endpoints unchanged.
+
+
+## Won-deal Paid (2027-01-02, migration 0024)
+
+- `deals.payment_status` unpaid (default, backfilled) | partial | paid +
+  `payment_method` (bank_transfer|cash|card|manual; API also accepts
+  bank/other) + `paid_at`; `payments.deal_id` FK SET NULL. Service:
+  `app/deal_payments.py` (`set_deal_payment`, `reverse_deal_payment`,
+  `sync_deal_payment_status`, `reconcile_deal_payments_to_invoice`,
+  `due_minor`/`paid_minor`/`deal_outstanding_by_currency`).
+- Due = one-time + setup + first recurring period (discounts applied).
+  Marking partial/paid creates a real succeeded Payment source='deal'
+  (collected/profit/ledger/contact finance move via normal payment
+  math) and ensures one active source='won_deal' Subscription per
+  recurring line (MRR; next billing = paid_at + interval; re-marking
+  reuses/reactivates, never duplicates). Edit = void prior deal
+  payment + one replacement; unpaid/reopen/move-out-of-won/exit =
+  void + cancel subscriptions + reset unpaid. Audit + timeline on
+  every change; `payment_succeeded` automation event on creation.
+- No double count: deal-invoice payments count toward the deal's paid
+  amount, so marking paid only tops up; paying an invoice for an
+  already-paid deal links (splitting if needed) the existing deal
+  payment to the invoice and only collects the uncovered remainder
+  (`reconciled_minor` in the payment response). Invoice payments and
+  refunds re-sync the deal status. `create-finance` reuses
+  subscriptions created by marking paid and only adds the invoice.
+- API: MoveIn/DealIn optional payment_* fields applied when won;
+  `POST .../deals/{id}/payment-status` and
+  `POST .../deals/bulk-payment-status` (per-deal results, non-won
+  skipped) require deals.edit only — sales owns the workflow and has
+  no finance.edit; changes are audited. Deal serialization adds
+  payment_status/method/paid_at + amount_due/paid/outstanding_minor
+  (batch paid sums, no N+1); list/board `payment_status` filter incl.
+  won_unpaid (won+unpaid) and outstanding (won+not paid). Finance
+  summary/dashboard/contact outstanding includes won-deal outstanding
+  (`won_deal_outstanding_minor`) unless an open invoice for the deal
+  already counts it. MCP: `crm_mark_deal_won` payment_* +
+  `crm_set_deal_payment_status` + `crm_create_deal` payment_* into
+  a Won stage (2027-01-02, same service; paid/partial on an open
+  stage rejected like REST).
+
+## Smart Links (2027-01-02, migration 0025)
+
+- `smart_links` (business_id, slug unique per business incl.
+  soft-deleted, destination_url, actions JSON, is_active) +
+  `smart_link_clicks` (contact/source/device/bot/token_valid/
+  actions_executed log/deduped; IP only as HMAC hash). Service
+  `app/smart_link_service.py`, router `routers/smart_links.py`.
+  Permissions: email.view read/stats, email.edit
+  create/update/delete/signed-url; every query business-scoped,
+  cross-business id = 404.
+- Public `GET /s/{slug}?t=<HMAC token>` always redirects to the
+  stored destination (never a query param — no open redirect).
+  Valid token + human UA runs actions for that contact; bot/
+  scanner UA (conservative pattern list, prefetch/HEAD) and
+  invalid/tampered/expired tokens redirect with no actions and
+  no attribution; unknown/inactive slug, or tokenless slug in
+  >1 business, = 404. 60 recorded clicks/min per IP+slug;
+  excess still redirects, records/runs nothing. Redirect must
+  survive a logging failure (system-log on error).
+- Actions (max 20, config keys allowlisted per type, refs
+  business-scoped at save; add_tag/add_list may name a new
+  tag/list created on first click; Lost stages rejected):
+  add/remove tag/list, start/stop automation/sequence,
+  move_deal_stage, create_deal, set_custom_field, set_lifecycle,
+  notify_owner, create_task, webhook. Dedupe: create_deal/
+  create_task/webhook/notify_owner once per contact per link
+  (config-hash key in the click action log + natural guards);
+  start/stop/move window-deduped 10 min per contact+link+source;
+  tag/list/lifecycle/custom-field idempotent, always apply.
+  Webhook secret write-only (`***` + has_secret on read, `***`
+  on update keeps it); SSRF-guarded sender.
+- Send time: `{{smart_link:<slug>}}` and `href="smartlink:<slug>"`
+  in campaign/sequence/automation emails become per-contact
+  signed URLs (`protect_smart_link_hrefs` before sanitizing,
+  `substitute_smart_links` at deliver; unknown/inactive slug
+  leaves the placeholder — check the slug exists). The block
+  editor stores the placeholder form (compiler/sanitizer-safe).
+- MCP (124 tools): crm_list_smart_links /
+  crm_get_smart_link_stats (email.view), crm_create/update_
+  smart_link (email.edit auto, slug auto from name on create),
+  crm_delete_smart_link (email.edit confirm floor) — thin
+  adapter over the router/service, handlers flush only.

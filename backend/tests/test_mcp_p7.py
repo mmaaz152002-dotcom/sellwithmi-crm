@@ -1,5 +1,5 @@
 """MCP P7 resources + prompts + client-docs hardening: registry vs
-catalog (118 tools + 8 resources + 5 prompts), resource list/read
+catalog (124 tools + 8 resources + 5 prompts), resource list/read
 scope/toggle/isolation filtering, me/permissions accuracy, prompt
 expansion respects scopes and stops before launch/publish, usage/
 audit distinguish resource/prompt calls, fuzzing returns structured
@@ -219,7 +219,7 @@ def prompt_text(name, args=None, **kw):
 # ------------------------------------------------------------------ tests
 def test_registry_catalog_consistency():
     seed()
-    assert len(REGISTRY) == 118
+    assert len(REGISTRY) == 124
     assert set(mcp_resources.RESOURCE_REGISTRY) == {
         "schema", "pipelines", "products", "templates", "brand-kit",
         "finance-categories", "automation-triggers", "me-permissions"}

@@ -1,7 +1,7 @@
 # MCP-PROMPTS.md — Sequential Coding-Agent Prompts P0–P7 (MCP Build)
 
 > **What this is:** eight self-contained prompts that build the MCP server
-> designed in [`docs/MCP.md`](MCP.md) (118-tool catalog §3, admin control &
+> designed in [`docs/MCP.md`](MCP.md) (124-tool catalog §3, admin control &
 > usage §7). Paste **one prompt per coding-agent session**, strictly in
 > order **P0 → P7**. Do not start a prompt until the previous prompt's done
 > criteria pass and its commit is pushed. Each prompt is one separate
@@ -15,8 +15,9 @@
 > **Status:** P0 backend + P0.5 chatbot backend + P1 read-only tools
 > (43) + P2 contacts/deals write tools (20) + P3 email/inbox/
 > campaigns/sequences tools (16) + P4 automations tools (10) + P5
-> finance/projects tools (14) + P6 admin/system tools (13, registry
-> total 118, catalog 118)
+> finance/projects tools (14) + P6 admin/system tools (13), plus
+> post-P7 additions Won-deal Paid (1) and Smart Links (5) — registry
+> total 124, catalog 124
 > `built` (2027-01-02, migrations 0022 + 0023 idempotency; Settings →
 > MCP / chatbot UI integrated separately, master switch defaults
 > OFF). P7 resources/prompts/client-docs/hardening built (8 resources + 5 prompts, stdio proxy; load record in docs/MCP.md section 8). MCP build complete (P0-P7). Each prompt updates its status here and in
@@ -666,7 +667,8 @@ start P6.
 > result (stripped from preview/audit/usage/idempotency replay/chat
 > history+LLM); business create/update, webhook create/update/
 > delete/rotate and email DNS/test-connection actions are included.
-> Registry total 118. Tests: `backend/tests/test_mcp_p6.py`.
+> Registry total 118 at P6 (124 now, after Won-deal Paid +
+> Smart Links). Tests: `backend/tests/test_mcp_p6.py`.
 
 ```text
 You are working in the agency CRM repo. Build MCP prompt P6 (admin/
@@ -751,7 +753,7 @@ commit. Separate commit + push for P6 only. Stop; do not start P7.
 ```text
 You are working in the agency CRM repo. Build MCP prompt P7 (resources,
 prompts, client setup, hardening) only — the final MCP prompt.
-Prerequisites: P0–P6 built, tested, pushed (all 118 tools live). No new
+Prerequisites: P0–P6 built, tested, pushed (all 124 tools live). No new
 catalog tools in P7; if hardening finds a tool bug, fix it in this
 prompt and note it in docs/MCP.md.
 
@@ -798,7 +800,7 @@ SCOPE — build exactly this:
    rate-limit behavior under burst; concurrent calls + idempotency under
    retry storms; large-list pagination performance (contacts/ledger/
    recipients/logs at realistic volume — report measured p50/p95, do
-   not guess); audit/usage write overhead; secret-scan across all 118
+   not guess); audit/usage write overhead; secret-scan across all 124
    tools + resources (responses/logs/usage); prompt-injection suite
    (email/note/form content instructing sends/deletes/role changes
    executes nothing); dependency + version pinning per BACKEND.md.
@@ -819,7 +821,7 @@ TESTS (run and report actual results):
   structured errors, never 500-with-details; load test script + measured
   results recorded (calls/sec, p50/p95, error rate) in the summary and
   docs/MCP.md; full backend suite + frontend build pass; registry-vs-
-  catalog consistency covers 118 tools + resources + prompts.
+  catalog consistency covers 124 tools + resources + prompts.
 - Manual verify: connect one real client (Claude or Codex) with a
   read-only key, run weekly_report, confirm numbers match the dashboard,
   disable Reporting group and confirm tools/resources vanish, re-enable,
@@ -854,7 +856,8 @@ for P7 only. Stop and report MCP complete.
 | P6 | Admin/system (default OFF) | 13 | built (backend) |
 | P7 | Resources + prompts, client docs, hardening | — (8 resources + 5 prompts) | built (backend + docs) |
 
-Total catalog tools: 2 + 43 + 20 + 16 + 10 + 14 + 13 = **118**
+Total catalog tools: 2 + 43 + 20 + 16 + 10 + 14 + 13 + 1 (won-paid)
++ 5 (smart links) = **124**
 (`crm_exit_reasons` / `crm_finance_categories` read in P1, write side
 extended in P2/P5 — counted once). Design: [`docs/MCP.md`](MCP.md) §3
 catalog, §7 admin control & usage, §8 rollout.

@@ -17,6 +17,7 @@ from urllib.parse import urlparse
 from sqlalchemy.orm import Session
 
 from .config import get_settings
+from .deal_payments import reverse_deal_payment, sync_deal_payment_status
 from .system_log_service import log_system_event, log_warning
 from .models import (Automation, AutomationEnrollment, AutomationRun,
                      AutomationStepLog, ContactBusiness, ContactList,
@@ -1165,10 +1166,15 @@ def _move_deal(db, business_id, deal, cfg, actor_id, depth):
     deal.probability = stage.probability
     if stage.is_won:
         deal.status = "won"; deal.won_at = now(); deal.probability = 100
+        deal.payment_status = getattr(deal, "payment_status", None) or "unpaid"
         deal.project_status = "pending_setup"
         if any(i.interval in ("monthly", "yearly") for i in deal.line_items):
             deal.subscription_status = "pending_setup"
+        sync_deal_payment_status(db, deal, actor_id)
     elif deal.status in ("won", "lost", "disqualified", "archived"):
+        if deal.status == "won":
+            reverse_deal_payment(db, deal, actor_id,
+                                 reason="Deal moved out of Won")
         deal.status = "open"; deal.won_at = None
     db.flush()
     emit_event(db, business_id, "deal_stage_changed",
@@ -1394,6 +1400,8 @@ def _execute_action(db, automation, run, step, context, actor_id, depth):
             else category.replace("_", " ").title(),
             category=category, note=cfg.get("exit_note") or cfg.get("note"),
             competitor=cfg.get("competitor"), actor_user_id=actor_id))
+        if deal.status == "won":
+            reverse_deal_payment(db, deal, actor_id, reason="Deal lost")
         deal.status = "lost"
         deal.exit_reason_id = reason.id if reason else None
         deal.exit_category = category

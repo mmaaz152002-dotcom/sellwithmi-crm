@@ -275,7 +275,7 @@ undo/redo (Ctrl+Z/Y), debounced autosave draft with status indicator
 Publish runs server validation and pins errors to nodes. Old form builder
 removed. Test/enroll panel: contact picker, dry-run (would-do steps, no
 side effects) vs real enroll, inline step results. Process-due / run-scans
-buttons show raw result. Contact profile overview has enroll/dry-run card.
+buttons show human results (see Automation buttons below). Contact profile overview has enroll/dry-run card.
 AI step classify/summarize/draft (Phase 11).
 Node-config panel (2027-01-02 deep review): drag-resizable from its left
 edge (grip handle, 320-1180px capped at 92% viewport, arrow keys resize,
@@ -496,6 +496,40 @@ state until hidden; never persisted in frontend storage.
   text) uses backend preview endpoint so preview matches sent mail;
   signature then footer appended exactly once, campaign unsubscribe
   automatic and never duplicated.
+
+## Email editor workspace (2027-01-02, UI/UX overhaul)
+
+- Template edit, campaign wizard and cold-sequence edit are full-screen
+  portaled workspaces (portal to body: the Shell page-enter transform
+  otherwise shrinks `fixed inset-0` to the content area). Sticky header:
+  back, name, visibility/status, autosave state, Send test, Save /
+  Save & close (campaigns: step pills, compact "2/4 Content" on phones,
+  Save draft + Continue/Launch). No cramped stacked modals for editing.
+- `EmailBlockEditor` layout props (API backward compatible, automation
+  panel embed unchanged): `layout="fill"` fills the workspace,
+  `header` renders the sticky workspace header, `inspectorExtra` adds a
+  context tab (Template/Campaign/Step) to the right inspector,
+  `previewExtra` shows the recipient preview inside Preview view.
+  Body is container-query based: left block palette >=1100px container,
+  canvas + 320px inspector (Block / Email settings / context tabs)
+  >=760px, stacked with an Add-block menu below that. Slim toolbar:
+  Edit|Preview toggle, Checks (badge + right drawer), undo/redo, and a
+  More overflow menu (Raw HTML, Starters, Brand kit, Saved blocks,
+  Import, Media, Version history). Lite mode (footer/signature) has no
+  Email-settings tab.
+- Canvas text/HTML blocks render through `sanitizeCanvasHtml`
+  (lib/emailDesign.ts allowlist mirroring the backend sanitizer) —
+  design JSON from another user must never execute in the editor.
+  Compiled previews stay in sandboxed iframes.
+- Campaign saves are single-flight through one queue (Save/Continue/
+  autosave/test/launch never race; a new campaign is created exactly
+  once) and header/list actions disable while pending. Review-step
+  load failure shows error + Retry checks, never an endless skeleton.
+  Pace numeric fields are strings while editing so they can be cleared;
+  preheader can be cleared (empty sends null, never the old value).
+  `scheduled_at` converts ISO<->datetime-local in the viewer's timezone
+  (lib/campaignPace.ts; naive API timestamps are UTC, backend
+  routers/email.py `iso()` now emits the +00:00 offset).
 
 ## Email block editor (2027-01-01)
 
@@ -760,3 +794,113 @@ state until hidden; never persisted in frontend storage.
   with friendly name, status, duration and formatted-money summary.
   Never render raw `*_minor` numbers, `Numbers:` debug lines or
   `Proposed:` plain lines; money shown is the `*_formatted` value.
+
+## Auth refresh (2027-01-02)
+
+- One typed API client rule, now with transparent refresh: any request
+  failing 401 "Not authenticated" (expired 30-min access token)
+  refreshes the session single-flight (`refreshSession()` in
+  lib/api.ts — parallel requests share one in-flight refresh, a
+  request sent before it finished retries without rotating again)
+  and retries the original request once. Credential 401s (login,
+  register, 2FA verify, password reset, invite accept, refresh
+  itself) are real failures and never refresh/retry. Only a rejected
+  refresh token ends the session (`setAuthFailureHandler` clears
+  `me`, router redirects to /login); transient refresh failures
+  (network/5xx) surface the original 401 and keep the user signed
+  in. Uploads/downloads go through the same path. Raw fetches that
+  bypass the client must do the same: Chatbot SSE
+  (components/Chatbot.tsx) refreshes once on 401 and retries the
+  stream POST once; a chat turn is never replayed via the plain
+  endpoint after any SSE event/tool activity arrived (duplicate
+  tools/approvals), and in-flight send/confirm are tagged with
+  businessId — responses landing after a business switch are
+  dropped. Tests: scripts/auth-refresh.test.mjs (`npm run test:auth`,
+  in `npm test`).
+
+## Projects bugfix (2027-01-02)
+
+- Project/task forms validate before submit via pure
+  lib/projectForms.ts (scripts/projects.test.mjs, `npm run
+  test:projects`, in `npm test`): non-blank name/title, money
+  non-negative/numeric/not overflowing (HU decimal comma accepted,
+  converted to minor units), hours -> minutes, start <= due,
+  estimate/manual minutes whole and bounded. Invalid input shows
+  inline field errors and never reaches the API as silent failures
+  (negative/NaN/Infinity money previously failed unmapped).
+  Backend contract fixes behind it (delete cascades, stage/status
+  sync, timer safety, template due_at) are in AGENTS.md Current
+  status; UI must surface API 422s, not swallow them.
+
+## Automation buttons (2027-01-02)
+
+- Automations header buttons are plain-language actions, never raw
+  JSON: "Process due waits" (title explains the worker also does
+  this) and "Run scheduled scans" (title lists trial-ending/
+  renewal/overdue-invoice/no-reply triggers), disabled while
+  pending, result as a human status line ("Resumed N waiting
+  enrollments" / "No waits were due" / "Scans started N runs" /
+  "Scans ran — nothing matched", errors shown as-is). List cards:
+  Activate (primary) / Pause, Open builder, Test / enroll, Clone,
+  icon delete with aria-label + confirm; publish/clone/delete
+  failures surface inline above the list (activate failure says to
+  open the builder to fix validation).
+
+## Won-deal Paid (2027-01-02)
+
+- Pipeline won deals carry payment status Unpaid / Partially paid /
+  Paid. Dragging (or moving) a deal into a Won stage opens "Mark
+  won: <deal>" first — payment status radio cards with hints,
+  amount received (Paid defaults to full amount due = one-time +
+  setup + first recurring period; Partial must be entered
+  explicitly and be < due, with inline validation), paid date
+  (today default), method bank/cash/card/other; Cancel sends no
+  move request. Recording a payment adds collected revenue in
+  Finance (copy says so; changeable later in the deal drawer,
+  same fields).
+- Cards show a payment badge on won deals only: Paid (green, check,
+  tooltip date + method), Partially paid · paid / due (amber),
+  Unpaid · outstanding (amber outline) — never color alone.
+  Board filter for won-unpaid/outstanding deals
+  (`payment_status=outstanding`); selecting won deals shows a bulk
+  bar (count, method, paid date, Mark paid, Clear) over
+  bulk-payment-status. After any payment change, invalidate deal/
+  board/deals/finance/ledger/analytics queries so collected,
+  outstanding and MRR move everywhere at once.
+
+## Smart Links (2027-01-02)
+
+- Email page tab "Smart Links" (`components/SmartLinks.tsx`,
+  helpers `lib/smartLinks.ts`), single-business only — hidden in
+  All Businesses like Campaigns/Cold sequences (only Templates/
+  Footer show there). List cards: name, Active/Paused badge,
+  /s/<slug>, destination, action summary, placeholder + copy
+  placeholder/public URL, clicks/human/unique/last-clicked,
+  Stats/Edit/Pause-Activate/Delete (inline confirm, warns sent
+  emails break). Search debounced 300ms; loading skeleton,
+  error+retry, empty vs no-results states; shared btn-primary/
+  btn-ghost + Sellwithmi colors; cards wrap on mobile.
+- Create/edit modal: name, slug auto-derived from name until
+  manually edited (backend still validates 3-80/reserved/unique),
+  destination URL, active toggle, actions builder (add/remove
+  rows, type select, per-type config with real pickers — tags/
+  lists incl. new-name-on-first-click for add_*, automations,
+  sequences, pipeline+stage with Lost stages hidden, custom
+  fields with option values, lifecycle, members for owner/
+  assignee/notify, task/webhook fields). Webhook secret is
+  write-only: saved secret shows as blank "leave blank to keep"
+  (sends "***"), explicit remove checkbox; never displayed.
+- Stats modal: total/human/bot/unique/invalid-token KPIs, by
+  source, by device (human), recent-clicks table (who/when/
+  source/device/Human-Bot-Ununsigned + deduped/actions executed;
+  action detail is an object — render stringified, never raw).
+- Block editor: `SmartLinkPicker` (exported from SmartLinks.tsx)
+  in button/image/product link fields and the rich-text link
+  panel (selection saved/restored around the panel). Choosing a
+  link sets href to `{{smart_link:<slug>}}` — NOT `smartlink:`,
+  which the design compiler `_url` rejects and the canvas
+  sanitizer strips; the placeholder survives compile/sanitize and
+  is substituted per recipient at send time. Only active links
+  are listed; a current placeholder for a paused/deleted link
+  stays as its own option. Editor props/API unchanged, so
+  campaign/sequence/template/automation embeds all get it.

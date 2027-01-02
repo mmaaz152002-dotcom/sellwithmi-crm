@@ -120,11 +120,12 @@ def test_registry_metadata_and_defaults_off():
     assert health.default_enabled is False
     assert get_tool("crm_list_businesses").group == "admin"
     # P0 proof + 43 P1 read + 20 P2 + 16 P3 (14 write) + 10 P4 + 14 P5
-    # write + 13 P6 admin/system (3 write, rest dual/read).
+    # write + 13 P6 admin/system (3 write, rest dual/read) + 1 won-paid
+    # write + 5 smart-links (3 write).
     assert {"crm_health", "crm_list_businesses"} <= set(REGISTRY)
-    assert len(REGISTRY) == 118
+    assert len(REGISTRY) == 124
     assert sum(1 for t in REGISTRY.values()
-               if t.read_write == "write") == 61
+               if t.read_write == "write") == 65
     s = setup()
     r = s["owner_client"].get("/api/v1/mcp/settings")
     assert r.status_code == 200 and r.json()["enabled"] is False

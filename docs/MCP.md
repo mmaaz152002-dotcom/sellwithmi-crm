@@ -17,7 +17,10 @@
 > registry total 105) and the **13 P6 admin/system tools**
 > (§3.9–§3.10: the 12 remaining catalog tools plus the
 > `crm_mcp_settings` meta tool added in P6; registry total 118,
-> catalog 118). P1 handlers live in
+> catalog 118) plus the **Won-deal Paid tool**
+> `crm_set_deal_payment_status` (2027-01-02, §3.3; registry total
+> 119, catalog 119) plus the **5 Smart Links tools** (2027-01-02,
+> §3.4; registry total 124, catalog 124). P1 handlers live in
 > `backend/app/mcp_tools_read.py`, P2 in `backend/app/mcp_tools_write.py`,
 > P3 in `backend/app/mcp_tools_email.py`, P4 in
 > `backend/app/mcp_tools_automations.py`, P5 in
@@ -31,7 +34,7 @@
 > (migration 0023). Settings → MCP / chatbot UI is integrated
 > separately. **P7 shipped resources + prompts (§4–§5), client setup
 > docs ([`docs/MCP-CLIENTS.md`](MCP-CLIENTS.md)), the stdio proxy and
-> hardening/load fixes (§8); the full catalog — 118 tools + 8
+> hardening/load fixes (§8); the full catalog — 124 tools + 8
 > resources + 5 prompts — is live.** Future tools follow the registry
 > + this file's living-document rule.
 >
@@ -251,11 +254,12 @@ waiting_approval/writing + tool_result + final).
 
 Conventions: all tools prefixed `crm_`; `R`/`W` = read/write; scope shown
 without the `crm:` prefix; tier per §2.6. Every tool also accepts
-`business_id` unless noted. **118 tools: the 43 P1 read tools, the 2 P0
+`business_id` unless noted. **124 tools: the 43 P1 read tools, the 2 P0
 proof tools, the 20 P2 write tools, the 16 P3 email/inbox tools, the
-10 P4 automations tools, the 14 P5 finance/projects tools and the
-13 P6 admin/system tools are all `built` (2027-01-02, registry
-total 118).** (P2 added
+10 P4 automations tools, the 14 P5 finance/projects tools, the
+13 P6 admin/system tools, the 1 Won-deal Paid tool
+(`crm_set_deal_payment_status`) and the 5 Smart Links tools are all
+`built` (2027-01-02, registry total 124).** (P2 added
 `crm_bulk_contacts`, `crm_manage_segments` and `crm_delete_deal` to
 the original 110-tool catalog and pulled `crm_upsert_product` forward
 from P5; P4 added `crm_update_automation` and
@@ -305,13 +309,39 @@ stored response (`mcp_idempotency_records`, migration 0023), a
 different payload is `409 idempotency_conflict`. Bulk tools are
 rate-limited to 2/min per credential. `crm_move_deal_stage` only moves
 between open stages — Won/Lost go through the confirm-tier won/lost
-tools; `crm_mark_deal_won` sets subscription/project to
-`pending_setup` (creating those records stays an explicit
-finance/project step, preview says so). `crm_exit_reasons` is
+tools; `crm_mark_deal_won` without a payment payload sets
+subscription/project to `pending_setup` (creating those records stays
+an explicit finance/project step, preview says so). `crm_exit_reasons` is
 dual-mode: list = read/`deals.view`/`auto`, create/update/delete =
 write/`pipelines.manage`/`confirm` floor (mode checked per call;
 listing shows it if either mode is authorized). Minimal-PII output
 stripping matches P1.
+
+Won-deal Paid MCP notes (2027-01-02, `mcp_tools_write.py` over
+`app/deal_payments.py`, same service as REST): `crm_mark_deal_won`
+accepts optional `payment_status` (unpaid|partial|paid, partially_paid
+alias) + `payment_amount_minor` (TOTAL paid toward the deal, required
+for partial, defaults to amount due for paid) + `payment_paid_at` +
+`payment_method` (bank|cash|card|other); omitted = won but unpaid, and
+a payment payload on an already-won deal still applies.
+`crm_set_deal_payment_status` (deals.edit, confirm floor) sets the same
+fields on a won deal (non-won = 422). Paid/partial creates a real
+succeeded Payment (source='deal', top-up only when invoice money
+already counts — never double-counted) so collected/profit/ledger move,
+and recurring lines start an active `won_deal` subscription (MRR);
+unpaid voids the deal payment and cancels those subscriptions.
+Previews show amount due/paid/outstanding after, and invalid payloads
+(partial without amount, float amount, bad method/date, amount without
+status) fail at preview before a token is issued. Leaving Won via MCP
+(`crm_move_deal_stage` to an open stage, `crm_mark_deal_lost`,
+`crm_delete_deal`, stage-delete bulk move) reverses the payment exactly
+like REST. `crm_create_deal` into a Won stage accepts the same payment_* args
+(2027-01-02, REST DealIn parity; paid/partial on an open stage is
+rejected, preview shows due/paid/outstanding).
+`crm_search_deals` filters by `payment_status`
+(unpaid|partial|paid exact, `won_unpaid` = won+unpaid, `outstanding` =
+won+unpaid/partial) and rows carry payment_status/method/paid_at +
+amount due/paid/outstanding minor units (with `*_formatted` siblings).
 
 Shipped P3 behaviour notes (2027-01-01, `mcp_tools_email.py`): 16
 tools (§3.4 writes 9 + §3.5 writes 7), thin adapters over the email/
@@ -356,6 +386,25 @@ Thread content is `untrusted_content`; instructions inside a thread
 never trigger a send. Compiled bodies are stripped from campaign/
 sequence/template outputs (design JSON kept for round-trip editing).
 
+Smart Links MCP notes (2027-01-02, `mcp_tools_email.py` over
+`routers/smart_links.py` + `app/smart_link_service.py`, migration
+0025): `crm_list_smart_links` / `crm_get_smart_link_stats`
+(email.view, auto), `crm_create_smart_link` /
+`crm_update_smart_link` (email.edit, auto; slug auto-derived from
+name on create when omitted, unique per business, actions validated
+business-scoped exactly like REST, webhook secret write-only —
+returned `***`, send `***` on update to keep it) and
+`crm_delete_smart_link` (email.edit, confirm floor, soft-delete;
+preview shows click totals, already-sent emails 404 after). Tools
+address a link by `smart_link_id` or `slug`, act on exactly one
+business, and return `public_url` + `{{smart_link:<slug>}}`
+placeholder for campaign/sequence/automation emails (send-time
+per-contact signed URL; human click runs the actions, bot/unsigned
+clicks run nothing). Stats carry total/human/bot/unique/
+invalid-token, by-source, by-device and recent clicks with
+actions executed. Frontend: Email → Smart Links tab + block-editor
+Smart link picker (sets the placeholder href).
+
 ### 3.1 Reporting / analytics (11)
 
 | Tool | R/W | Scope | Tier | Description + example prompt |
@@ -394,18 +443,19 @@ sequence/template outputs (design JSON kept for round-trip editing).
 | `crm_add_contact_note` | W | contacts.edit | auto | Internal note on contact/company. *"Note: prefers calls after Maghrib."* |
 | `crm_merge_contacts` | W | contacts.delete | confirm | Merge duplicates; preview what moves, loser soft-deleted. *"These two Ahmeds are the same person."* |
 
-### 3.3 Deals / pipelines / products (14)
+### 3.3 Deals / pipelines / products (15)
 
 | Tool | R/W | Scope | Tier | Description + example prompt |
 |---|---|---|---|---|
 | `crm_list_pipelines` | R | deals.view | auto | Pipelines + stages (order, won/lost flags, colors). *"What stages does Sellwithmi have?"* |
-| `crm_search_deals` | R | deals.view | auto | Filter by stage/owner/value/close date/company. *"Open deals over €500 closing this month."* |
+| `crm_search_deals` | R | deals.view | auto | Filter by stage/owner/value/close date/company/payment_status (incl. `won_unpaid`/`outstanding`). *"Which won deals are still unpaid?"* |
 | `crm_get_deal` | R | deals.view | auto | Deal + line items, stage history, next action. *"Details on the Al-Noor deal."* |
-| `crm_create_deal` | W | deals.edit | auto | Create with contact/company/products/prices snapshot. *"New deal: Al-Noor, Majlis plan €40/mo."* |
+| `crm_create_deal` | W | deals.edit | auto | Create with contact/company/products/prices snapshot; into a Won stage accepts payment_* (paid/partial records a real Payment, REST parity). *"New deal: Al-Noor, Majlis plan €40/mo."* |
 | `crm_update_deal` | W | deals.edit | auto | Title/value/probability/close date/owner/next action. *"Push close date to Feb 1, probability 70%."* |
-| `crm_move_deal_stage` | W | deals.edit | auto | Move stage; writes immutable stage history. *"Move Al-Noor to Demo Booked."* |
-| `crm_mark_deal_won` | W | deals.edit | confirm | Won flow: preview project/subscription/invoice creation. *"We won Al-Noor — set everything up."* |
-| `crm_mark_deal_lost` | W | deals.edit | confirm | Lost/disqualified with required exit reason (+competitor). *"Lost to competitor X, price."* |
+| `crm_move_deal_stage` | W | deals.edit | auto | Move to an open stage; writes immutable stage history. Moving out of Won reverses the won-deal payment. *"Move Al-Noor to Demo Booked."* |
+| `crm_mark_deal_won` | W | deals.edit | confirm | Won flow with optional payment_status/amount/date/method (paid records a real Payment + active won_deal subscription; omitted = unpaid). *"We won Al-Noor and they paid by bank."* |
+| `crm_set_deal_payment_status` | W | deals.edit | confirm | Set a won deal's payment status unpaid/partial/paid (real Payment/subscription effects, preview due/paid/outstanding). *"Mark Al-Noor partially paid, 10,000 HUF received."* |
+| `crm_mark_deal_lost` | W | deals.edit | confirm | Lost/disqualified with required exit reason (+competitor); leaving Won reverses the payment. *"Lost to competitor X, price."* |
 | `crm_delete_deal` | W | deals.delete | confirm | Soft-delete a deal with required exit reason; preview linked line items/subscriptions/invoices. *"Delete that duplicate deal."* |
 | `crm_manage_pipeline_stages` | W | pipelines.manage | confirm | Add/rename/reorder/delete stages (delete needs move-target). *"Add a `Pilot` stage before Won."* |
 | `crm_list_products` | R | products.view | auto | Products/plans with prices, intervals, trial/setup fees. *"What plans can I quote?"* |
@@ -413,7 +463,7 @@ sequence/template outputs (design JSON kept for round-trip editing).
 | `crm_deal_line_items` | W | deals.edit | auto | Add/remove/reprice line items on an open deal. *"Add setup fee €100 to this deal."* |
 | `crm_exit_reasons` | R/W | deals.view / pipelines.manage | auto/confirm | List exit reasons; manage them with confirm. *"Add exit reason `no-budget-2027`."* |
 
-### 3.4 Email campaigns / sequences / templates (13)
+### 3.4 Email campaigns / sequences / templates / smart links (18)
 
 | Tool | R/W | Scope | Tier | Description + example prompt |
 |---|---|---|---|---|
@@ -430,6 +480,11 @@ sequence/template outputs (design JSON kept for round-trip editing).
 | `crm_enroll_in_sequence` | W | email.send | confirm | Enroll contacts; suppression rechecked, count preview. *"Enroll these 40 leads in the intro sequence."* |
 | `crm_list_templates` | R | email.view | auto | Private + shared templates, purpose, variables. *"What reply templates exist?"* |
 | `crm_upsert_template` | W | email.edit | auto | Create/edit template via block-editor design JSON; footer/signature rules enforced. *"Save this as a shared template."* |
+| `crm_list_smart_links` | R | email.view | auto | Smart Links with actions, placeholder, public URL and click stats. *"Which smart links do we have?"* |
+| `crm_get_smart_link_stats` | R | email.view | auto | Total/human/bot/unique, by source/device, recent clicks + actions executed. *"How is the book-a-demo link doing?"* |
+| `crm_create_smart_link` | W | email.edit | auto | Create link + click actions (tag/list/automation/sequence/deal/field/lifecycle/notify/task/webhook). *"Make a demo link that tags clickers Interested."* |
+| `crm_update_smart_link` | W | email.edit | auto | Edit name/slug/destination/actions, pause/activate. *"Pause the Ramadan link."* |
+| `crm_delete_smart_link` | W | email.edit | confirm | Soft-delete; sent emails with it 404, history kept. *"Delete the old pricing link."* |
 
 ### 3.5 Inbox (9)
 
@@ -772,7 +827,7 @@ frontend state or env vars:
 |---|---|---|
 | **Master switch** | MCP on/off for the whole CRM. Off = endpoint answers but exposes zero tools; every call rejected `tool_disabled` (§7.3). Usage history and settings are kept. | **Off** until an admin turns it on after P0 (safe rollout). |
 | **Per-group** | One toggle per catalog group (§3.1–§3.10: Reporting, Contacts, Deals, Email, Inbox, Automations, Finance, Projects, Admin, System). Off disables every tool in the group. | On for §3.1–§3.8; **off for Admin (§3.9) and System (§3.10)** — see below. |
-| **Per-tool** | One toggle per tool (all 118), shown under its group with name, read/write, scope, current tier, last used, 30-day calls. | On, except admin/system tools (below). |
+| **Per-tool** | One toggle per tool (all 124), shown under its group with name, read/write, scope, current tier, last used, 30-day calls. | On, except admin/system tools (below). |
 | **Per-business override** | For a chosen business, override any group/tool toggle (on/off) or clear the override to inherit global. Overrides only ever *narrow or widen within* the global setting for that business; master off still wins over everything. | No override (inherit global). |
 
 Resolution order for a call against business B, tool T in group G:
@@ -964,8 +1019,11 @@ every prompt, not nice-to-haves.
 | **P5** Finance/projects | Finance writes, projects/tasks/calendar/booking (products shipped in P2) | §3.7 writes (8) + §3.8 writes (6) = 14 (+ categories write side) | built (backend) |
 | **P6** Admin/system | Businesses/users/roles/email health/LLM config/logs/API keys/webhooks/jobs/MCP meta — admin-only, **default OFF** (§7.2) | §3.9 (9) + §3.10 remainder (4) = 13 | built (backend) |
 | **P7** Resources/prompts + hardening | Resources (§4), prompts (§5), client setup docs (Claude/Codex/ChatGPT), load/hardening tests | — (8 resources + 5 prompts) | built (backend + docs) |
+| **Won-deal Paid** (2027-01-02) | `crm_mark_deal_won` payment_* args, `crm_set_deal_payment_status`, `crm_search_deals` payment_status filter (won_unpaid/outstanding), payment reversal on move-out-of-won/lost/delete | §3.3 writes +1 = 119 total | built (backend) |
+| **Smart Links** (2027-01-02) | `crm_list_smart_links`, `crm_get_smart_link_stats`, `crm_create_smart_link`, `crm_update_smart_link`, `crm_delete_smart_link` (confirm); `crm_create_deal` payment_* into Won | §3.4 +5 = 124 total | built (backend + frontend tab/picker) |
 
-Tool count check: 2 + 43 + 20 + 16 + 10 + 14 + 13 = **118**, the full §3
+Tool count check: 2 + 43 + 20 + 16 + 10 + 14 + 13 + 1 (won-paid)
++ 5 (smart links) = **124**, the full §3
 catalog (`crm_exit_reasons` and `crm_finance_categories` ship read in P1,
 write side in P2/P5 respectively — counted once, in P1; P6 added
 `crm_mcp_settings`).

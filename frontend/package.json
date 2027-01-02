@@ -10,12 +10,15 @@
     "test:nav": "node --test scripts/navigation.test.mjs",
     "preview": "vite preview",
     "test:graph": "node --test scripts/automation-graph.test.mjs",
-    "test": "node --test scripts/navigation.test.mjs scripts/automation-graph.test.mjs scripts/automation-panel.test.mjs scripts/email-design.test.mjs scripts/campaign-pace.test.mjs scripts/chat.test.mjs scripts/page-loading.test.mjs",
+    "test": "node --test scripts/navigation.test.mjs scripts/automation-graph.test.mjs scripts/automation-panel.test.mjs scripts/email-design.test.mjs scripts/campaign-pace.test.mjs scripts/chat.test.mjs scripts/page-loading.test.mjs scripts/auth-refresh.test.mjs scripts/projects.test.mjs scripts/smart-links.test.mjs",
+    "test:projects": "node --test scripts/projects.test.mjs",
     "test:email-design": "node --test scripts/email-design.test.mjs",
     "test:campaign-pace": "node --test scripts/campaign-pace.test.mjs",
     "test:panel": "node --test scripts/automation-panel.test.mjs",
     "test:chat": "node --test scripts/chat.test.mjs",
-    "test:loading": "node --test scripts/page-loading.test.mjs"
+    "test:loading": "node --test scripts/page-loading.test.mjs",
+    "test:auth": "node --test scripts/auth-refresh.test.mjs",
+    "test:smart-links": "node --test scripts/smart-links.test.mjs"
   },
   "dependencies": {
     "@tanstack/react-query": "^5.62.0",

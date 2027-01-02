@@ -279,7 +279,7 @@ def make_draft(**extra):
 
 def test_catalog_metadata():
     seed()
-    assert len(REGISTRY) == 118  # 65 through P2 + 16 P3 + 10 P4 + 14 P5 + 13 P6
+    assert len(REGISTRY) == 124  # 65 through P2 + 16 P3 + 10 P4 + 14 P5 + 13 P6 + 1 won-paid + 5 smart-links
     for name, (group, scope, tier) in P3.items():
         tool = get_tool(name)
         assert tool is not None, name
