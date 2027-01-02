@@ -14,6 +14,7 @@ import {
 import { InboxUnreadBadge, NotificationsBell } from "./NotificationsBell";
 import { CopilotDrawer } from "./Ai";
 import CommandPalette from "./CommandPalette";
+import { LogoInline } from "./Logo";
 import { PageSkeleton, skeletonVariantForPath } from "./PageLoading";
 import { applyUpdate, canInstall, hasUpdate, onPwaChange, promptInstall } from "../lib/pwa";
 
@@ -199,8 +200,7 @@ export default function Shell() {
     <div className="min-h-screen md:flex">
       <TopProgressBar active={routeLoading || fetching > 0} />
       <aside className="hidden md:flex w-60 shrink-0 flex-col bg-[#2E2E2E] text-[#E8E8E8] p-4 sticky top-0 h-screen overflow-y-auto">
-        <div className="text-xl font-bold px-2">SellWith<span className="text-[#00B14F]">MI</span>
-          <span className="block text-xs font-medium text-[#A3A3A3] tracking-widest">CRM</span></div>
+        <div className="px-2"><LogoInline variant="dark" /></div>
         {switcher("mt-5 w-full rounded-xl bg-[#3D3D3D] border border-white/10 px-3 py-2.5 text-sm font-semibold",
                   "Business switcher")}
         <nav className="mt-4 flex-1" aria-label="Main">

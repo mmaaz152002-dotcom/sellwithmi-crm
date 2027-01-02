@@ -128,6 +128,20 @@ Contact/Company → Deal (sales Kanban, product line items with prices)
 
 ## Current status
 
+- Branding/logo (2027-01-02): Geráld's SellWithMI company logo recreated
+  as clean vector geometry (green MI mark: pillars + inverted triangle,
+  white arch caps, eyes/smile; "CRM" as small badge, company branding
+  primary). `frontend/src/components/Logo.tsx` (LogoIcon/LogoInline/
+  LogoLockup, dark+light variants) used in sidebar, auth pages, public
+  booking; static `frontend/public/logo-{dark,light,icon}.svg` +
+  `favicon.svg`; index.html favicon svg/png16/32 + apple-touch 180,
+  theme-color charcoal; manifest svg + 192/512/maskable icons, charcoal
+  splash bg; offline.html mark. `scripts/generate_icons.py` +
+  `frontend/scripts/generate_icons.py` draw the mark with Pillow
+  (supersampled, maskable safe padding) so Docker build regenerates PNG
+  icons — binaries stay gitignored. Verified: frontend 65 node tests,
+  build passes, preview sheet + sidebar/login mock screenshots.
+
 - Smart Links frontend + MCP (2027-01-02, not pushed): backend had
   landed earlier (routers/smart_links.py, smart_link_service.py,
   migration 0025 — /s/<slug> signed per-contact URLs, bot/invalid

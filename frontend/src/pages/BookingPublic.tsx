@@ -3,6 +3,7 @@ import { Link, useParams } from "react-router-dom";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { CalendarCheck, CalendarX } from "lucide-react";
 import { api } from "../lib/api";
+import { LogoInline } from "../components/Logo";
 
 type PublicPage = { slug: string; title: string; description?: string;
   duration_minutes: number; timezone: string; business_name?: string;
@@ -147,7 +148,7 @@ export function BookingManagePage() {
 function Shell({ children }: { children: React.ReactNode }) {
   return <main className="min-h-screen grid place-items-center p-4">
     <section className="card p-6 w-full max-w-xl">
-      <p className="font-bold mb-4">SellWith<span className="text-[#00B14F]">MI</span></p>
+      <div className="mb-4"><LogoInline variant="light" iconSize={32} /></div>
       {children}
     </section>
   </main>;

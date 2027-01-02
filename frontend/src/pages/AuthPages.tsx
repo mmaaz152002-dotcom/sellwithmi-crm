@@ -2,11 +2,12 @@ import { FormEvent, useState } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { api } from "../lib/api";
 import { useAuth } from "../lib/auth";
+import { LogoLockup } from "../components/Logo";
 
 function Frame({title,sub,children}:{title:string;sub:string;children:any}){
   return <div className="min-h-screen grid place-items-center p-4">
     <div className="card w-full max-w-md p-7">
-      <div className="text-2xl font-bold">SellWith<span className="text-[#00B14F]">MI</span> CRM</div>
+      <LogoLockup variant="light" width={240} />
       <h1 className="mt-5 text-[26px] font-semibold">{title}</h1><p className="text-sm text-[#555] mt-1">{sub}</p>
       <div className="mt-5">{children}</div>
     </div></div>;
