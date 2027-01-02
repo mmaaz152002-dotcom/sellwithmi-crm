@@ -1,8 +1,10 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { RefreshCw, Send, Sparkles, X } from "lucide-react";
+import { Bot, Loader2, RefreshCw, Send, Sparkles, X } from "lucide-react";
 import { api, type Paginated } from "../lib/api";
 import { useAuth } from "../lib/auth";
+import { copilotStage } from "../lib/chat";
+import { ActivityLine, ChatBubble, Markdown } from "./chatShared";
 
 export function useAiBusiness() {
   const { me, businessId } = useAuth();
@@ -178,48 +180,156 @@ export function PersonalizeBox({ businessId }: { businessId: string }) {
   </section>;
 }
 
+type CopilotEntry = {
+  q: string; at: string;
+  answer?: string; answerAt?: string;
+  proposed?: string[]; error?: string;
+};
+
+const COPILOT_STARTERS = [
+  "What is our MRR and revenue this month?",
+  "Which deals are stale and need a next action?",
+  "Why are deals being lost?",
+];
+
 export function CopilotDrawer({ open, onClose }: {
   open: boolean; onClose: () => void }) {
   const { id, setPicked, memberships, isAll } = useAiBusiness();
   const [question, setQuestion] = useState("");
-  const [history, setHistory] = useState<any[]>([]);
+  const [history, setHistory] = useState<CopilotEntry[]>([]);
+  const [elapsed, setElapsed] = useState(0);
+  const threadRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
+
   const ask = useMutation({
     mutationFn: (q: string) => api.post<any>(
       `/api/v1/businesses/${id}/ai/copilot`, { question: q }),
-    onSuccess: (data, q) => { setHistory(h => [...h, { q, ...data }]); setQuestion(""); } });
+    onMutate: (q: string) => {
+      setElapsed(0);
+      setHistory(h => [...h, { q, at: new Date().toISOString() }]);
+      setQuestion("");
+    },
+    onSuccess: data => setHistory(h => h.map((entry, i) =>
+      i === h.length - 1
+        ? { ...entry, answer: data?.answer ?? "",
+            answerAt: new Date().toISOString(),
+            proposed: Array.isArray(data?.proposed_actions)
+              ? data.proposed_actions.filter((a: unknown) =>
+                  typeof a === "string" && a.trim())
+              : [] }
+        : entry)),
+    onError: (e, q) => {
+      setQuestion(q);
+      setHistory(h => h.map((entry, i) =>
+        i === h.length - 1 ? { ...entry, error: errText(e) } : entry));
+    },
+  });
+
+  // The copilot endpoint is non-streaming: rotate the activity label by
+  // elapsed time (Thinking -> Fetching CRM data -> Writing answer).
+  useEffect(() => {
+    if (!ask.isPending) return;
+    const started = Date.now();
+    const timer = window.setInterval(
+      () => setElapsed(Date.now() - started), 250);
+    return () => window.clearInterval(timer);
+  }, [ask.isPending]);
+
+  useEffect(() => {
+    const el = threadRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [history, ask.isPending, elapsed]);
+
   if (!open) return null;
+  const submit = (raw: string) => {
+    const q = raw.trim();
+    if (q && id && !ask.isPending) ask.mutate(q);
+  };
   return <div className="fixed inset-0 z-40 bg-black/30" role="dialog" aria-label="AI copilot"
     onClick={onClose}>
     <aside className="absolute right-0 top-0 h-full w-full max-w-md bg-white shadow-xl flex flex-col"
       onClick={e => e.stopPropagation()}>
-      <div className="flex items-center gap-2 p-4 border-b border-[#E5E7EB]">
-        <Sparkles size={18} className="text-[#007A38]" />
-        <h2 className="font-semibold flex-1">AI Copilot</h2>
+      <div className="flex items-center gap-3 p-4 border-b border-[#E5E7EB]">
+        <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[#2E2E2E] text-white">
+          <Bot size={20} />
+        </span>
+        <div className="min-w-0 flex-1">
+          <h2 className="font-semibold">AI Copilot</h2>
+          <p className="truncate text-[13px] text-[#777]">
+            Answers from your CRM data; actions are proposed, never executed
+          </p>
+        </div>
         {isAll && <BizPicker value={id} onChange={setPicked} memberships={memberships} />}
         <button aria-label="Close copilot" className="p-2 rounded-full hover:bg-[#F0F2F1]"
           onClick={onClose}><X size={18} /></button>
       </div>
-      <div className="flex-1 overflow-y-auto p-4 space-y-4">
-        {history.length === 0 && <p className="text-sm text-[#555]">
-          Ask about revenue, funnel, stale deals or lost reasons. Answers use
-          permission-scoped CRM data; actions are proposed, never executed.</p>}
-        {history.map((h, i) => <div key={i} className="space-y-1">
-          <p className="text-sm font-semibold">{h.q}</p>
-          <p className="text-sm whitespace-pre-wrap">{h.answer}</p>
-          {(h.cited_numbers || []).length > 0 &&
-            <p className="text-xs text-[#555]">Numbers: {h.cited_numbers.join(" · ")}</p>}
-          {(h.proposed_actions || []).map((a: string, j: number) =>
-            <p key={j} className="text-sm text-[#007A38]">Proposed: {a}</p>)}
+      <div ref={threadRef} className="flex-1 overflow-y-auto p-4 space-y-4"
+        aria-live="polite" aria-label="Copilot chat">
+        {history.length === 0 && <>
+          <p className="text-sm text-[#555]">
+            Ask about revenue, funnel, stale deals or lost reasons. Answers
+            use permission-scoped CRM data.</p>
+          <div className="flex flex-col gap-2">
+            {COPILOT_STARTERS.map(s =>
+              <button key={s} type="button" disabled={!id || ask.isPending}
+                onClick={() => submit(s)}
+                className="rounded-2xl border border-[#E5E7EB] px-4 py-2.5 text-left text-sm transition-colors hover:border-[#00B14F] hover:bg-[#F7FAF8] disabled:opacity-50">
+                {s}
+              </button>)}
+          </div>
+        </>}
+        {history.map((h, i) => <div key={i} className="space-y-4">
+          <ChatBubble role="user" at={h.at}>
+            <p className="whitespace-pre-wrap break-words text-sm leading-6">{h.q}</p>
+          </ChatBubble>
+          {h.answer !== undefined && <>
+            <ChatBubble role="assistant" at={h.answerAt}>
+              {h.answer.trim()
+                ? <Markdown text={h.answer} />
+                : <p className="text-sm italic text-[#777]">No answer returned.</p>}
+            </ChatBubble>
+            {(h.proposed ?? []).length > 0 &&
+              <div className="pl-11">
+                <p className="text-xs font-semibold uppercase tracking-wide text-[#777]">
+                  Suggested next steps</p>
+                <div className="mt-1.5 flex flex-wrap gap-1.5">
+                  {h.proposed!.map((a, j) =>
+                    <button key={j} type="button" disabled={ask.isPending}
+                      title="Use as your next question"
+                      onClick={() => { setQuestion(a); inputRef.current?.focus(); }}
+                      className="max-w-full rounded-full border border-[#E5E7EB] bg-white px-3 py-1.5 text-left text-[13px] font-medium transition-colors hover:border-[#00B14F] hover:bg-[#F7FAF8] disabled:opacity-50">
+                      {a}
+                    </button>)}
+                </div>
+              </div>}
+          </>}
+          {h.error &&
+            <p className="ml-11 rounded-2xl bg-[#FEE2E2] px-4 py-3 text-sm text-[#B91C1C]"
+              role="alert">{h.error}</p>}
         </div>)}
-        {ask.isError && <p className="text-sm text-[#92400E]">{errText(ask.error)}</p>}
+        {ask.isPending && <ActivityLine label={copilotStage(elapsed)} />}
       </div>
-      <form className="p-4 border-t border-[#E5E7EB] flex gap-2"
-        onSubmit={e => { e.preventDefault(); if (question.trim() && id) ask.mutate(question); }}>
-        <input className="input flex-1" value={question} aria-label="Copilot question"
-          placeholder="What is our MRR? Which deals are stale?"
-          onChange={e => setQuestion(e.target.value)} />
-        <button className="btn-primary !px-3" disabled={!id || ask.isPending || !question.trim()}
-          aria-label="Ask copilot"><Send size={16} /></button>
+      <form className="sticky bottom-0 bg-white p-4 border-t border-[#E5E7EB] flex items-end gap-2"
+        onSubmit={e => { e.preventDefault(); submit(question); }}>
+        <label className="min-w-0 flex-1">
+          <span className="sr-only">Copilot question</span>
+          <textarea ref={inputRef} rows={2} className="input !h-auto resize-none py-2.5"
+            value={question} disabled={ask.isPending}
+            placeholder="What is our MRR? Which deals are stale?"
+            onChange={e => setQuestion(e.target.value)}
+            onKeyDown={e => {
+              if (e.key === "Enter" && !e.shiftKey) {
+                e.preventDefault(); submit(question);
+              }
+            }} />
+        </label>
+        <button className="btn-primary inline-flex h-11 shrink-0 items-center !px-3 disabled:opacity-50"
+          disabled={!id || ask.isPending || !question.trim()}
+          aria-label="Ask copilot">
+          {ask.isPending
+            ? <Loader2 size={16} className="animate-spin" />
+            : <Send size={16} />}
+        </button>
       </form>
     </aside>
   </div>;

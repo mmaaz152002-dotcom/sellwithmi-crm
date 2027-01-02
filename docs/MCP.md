@@ -238,7 +238,14 @@ message names the tool and says an admin disabled it; no workaround hint),
 Pagination: cursor-based everywhere (`cursor`, `limit` default 50, max 200),
 response `{ items, next_cursor, total_estimate }`. No offset paging on large
 tables (contacts, ledger, recipients, logs). Money always integer minor units
-+ currency; dates ISO-8601 with timezone; ids opaque strings.
++ currency; dates ISO-8601 with timezone; ids opaque strings. Tool results
+and previews additionally carry a `*_formatted` sibling for every int
+`*_minor` field (1000000 HUF minor -> `collected_formatted: "10,000 HUF"`);
+models/clients must quote the formatted value, never raw minor as major
+(2027-01-02 x100 presentation fix, `app/money_format.py`). Chatbot turns
+also stream live status over SSE (`.../chat/stream`,
+`.../chat/confirm/stream`: thinking/selecting_tool/running_tool/
+waiting_approval/writing + tool_result + final).
 
 ## 3. Tool catalog
 

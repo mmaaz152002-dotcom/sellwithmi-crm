@@ -733,3 +733,17 @@ state until hidden; never persisted in frontend storage.
   breakdown (auto-dismisses only on clean success). Selection is
   preserved after actions so they can be chained; after delete, deleted
   contacts drop out (select-all-matching clears when fully deleted).
+
+
+## Assistant / Copilot chat UI (2027-01-02)
+
+- Assistant page and AI Copilot drawer render as real chats: user
+  bubbles right (green), assistant left with Bot avatar, timestamps,
+  safe markdown (bold/lists/tables/code/links, no raw HTML), suggestion
+  chips, sticky composer (Enter send, Shift+Enter newline), auto-scroll.
+- Live activity while working: animated status line driven by chat SSE
+  events (Thinking -> Selecting/Running tool -> Waiting for approval ->
+  Writing answer) with completed tool steps; tool cards are collapsible
+  with friendly name, status, duration and formatted-money summary.
+  Never render raw `*_minor` numbers, `Numbers:` debug lines or
+  `Proposed:` plain lines; money shown is the `*_formatted` value.

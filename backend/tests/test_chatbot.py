@@ -137,8 +137,11 @@ def test_chat_loop_persists_and_logs():
     data = r.json()
     assert data["status"] == "completed"
     assert data["pending_confirmation"] is None
-    assert data["tool_calls"] == [{"tool": "crm_list_businesses",
-                                   "success": True, "error_code": None}]
+    assert len(data["tool_calls"]) == 1
+    call = data["tool_calls"][0]
+    assert call["tool"] == "crm_list_businesses"
+    assert call["success"] is True and call["error_code"] is None
+    assert isinstance(call["duration_ms"], int)
     assert "crm_list_businesses" in data["tools_offered"]
     assert data["usage"]["total_tokens"] == 120
     assert data["usage"]["model"]
@@ -277,3 +280,26 @@ def test_chat_not_configured():
     r = chat(s["sales_client"], s["a"], "hi")
     assert r.status_code == 503
     assert r.json()["error"]["code"] == "not_configured"
+
+
+def test_chat_stream_events_and_money_prompt():
+    s = setup(); enable_all()
+    with s["sales_client"].stream(
+            "POST", f"/api/v1/businesses/{s['a']}/chat/stream",
+            json={"message": "Which businesses can I see?"}, headers=H) as r:
+        assert r.status_code == 200, r.read()
+        assert "text/event-stream" in r.headers["content-type"]
+        events = [json.loads(line[6:]) for line in r.iter_lines()
+                  if line.startswith("data: ")]
+    stages = [e.get("stage") for e in events if e["type"] == "status"]
+    assert stages[0] == "thinking"
+    assert "selecting_tool" in stages and "running_tool" in stages
+    assert stages[-1] == "writing"
+    results = [e for e in events if e["type"] == "tool_result"]
+    assert results and results[0]["tool"] == "crm_list_businesses"
+    assert results[0]["success"] is True
+    final = [e for e in events if e["type"] == "final"]
+    assert final and final[0]["response"]["status"] == "completed"
+    # System prompt carries the minor-unit money rule.
+    system = CAPTURED[0]["messages"][0]["content"]
+    assert "10,000 HUF" in system and "_formatted" in system

@@ -128,6 +128,20 @@ Contact/Company → Deal (sales Kanban, product line items with prices)
 
 ## Current status
 
+- Chatbot money + live-status chat UI (2027-01-02): money presented to
+  models is annotated (`app/money_format.py`): every int *_minor in MCP
+  tool results/previews, chatbot tool messages and copilot/briefing
+  prompts gains a *_formatted sibling (1000000 HUF minor = "10,000 HUF",
+  never 1,000,000) and prompts carry the minor-unit rule; raw minor kept
+  for machines. Chat SSE: POST .../chat/stream + .../chat/confirm/stream
+  emit status (thinking/selecting_tool/running_tool/waiting_approval/
+  writing) + tool_result (duration_ms, formatted-money summary) + final;
+  non-stream endpoints unchanged. Assistant + Copilot drawer are real
+  chat UIs (bubbles, timestamps, safe markdown, live activity, collapsible
+  friendly tool cards; no Numbers:/Proposed: debug lines, suggestions are
+  chips). Verify: Assistant ask revenue (formatted, not x100), watch
+  Thinking -> tool -> Writing; copilot drawer same.
+
 - Crash fix React #130 (2027-01-02, frontend only): the Assistant
   (`chat`) nav item added with the chatbot had no entry in Shell's
   NAV_ICONS, so every page in a specific-business context rendered an

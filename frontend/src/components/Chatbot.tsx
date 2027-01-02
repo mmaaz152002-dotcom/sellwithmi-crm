@@ -1,11 +1,17 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-  AlertTriangle, Bot, Building2, Check, CheckCircle2, ExternalLink,
-  History, Loader2, MessageSquarePlus, Send, ShieldAlert, Sparkles,
-  User, Wrench, X, XCircle,
+  AlertTriangle, Bot, Building2, Check, CheckCircle2, ChevronDown,
+  ExternalLink, History, Loader2, MessageSquarePlus, Send, ShieldAlert,
+  Sparkles, Wrench, X, XCircle,
 } from "lucide-react";
 import { api, type ApiError } from "../lib/api";
+import {
+  createSseParser, formatDuration, friendlyToolName, summarizePreview,
+} from "../lib/chat";
+import {
+  ActivityLine, ChatBubble, Markdown, type ActivityStep,
+} from "./chatShared";
 
 /**
  * In-CRM chatbot panel. Parent mounts it as a page or drawer; it owns its
@@ -13,11 +19,19 @@ import { api, type ApiError } from "../lib/api";
  * in the given business, as the signed-in user, over the same tool
  * registry as external MCP. Confirm/admin-only tool calls pause as a
  * pending confirmation the user approves or rejects here.
+ *
+ * Sends stream over SSE (…/chat/stream, …/chat/confirm/stream) so the
+ * thread shows live stages + tool steps; if the stream fails before a
+ * final response the plain endpoints are used as fallback (for confirm,
+ * only when nothing was received yet — an approval must never replay).
  */
 
-type ToolCallResult = { tool: string; success: boolean; error_code?: string | null };
+type ToolCallResult = {
+  tool: string; success: boolean; error_code?: string | null;
+  duration_ms?: number | null; summary?: string | null;
+};
 type PendingConfirmation = {
-  id: string; tool: string; args_summary?: unknown;
+  id: string; tool: string; args_summary?: unknown; preview?: unknown;
   approval_tier?: string | null; expires_at?: string | null;
 };
 type ChatMessage = {
@@ -39,12 +53,18 @@ type Conversation = {
   id: string; title?: string | null; status?: string | null;
   updated_at?: string | null; pending_confirmation?: PendingConfirmation | null;
 };
+type Activity = { label: string; steps: ActivityStep[] };
 
 const SUGGESTIONS = [
   "Summarize my pipeline: how many open deals per stage and their total value?",
   "Which deals need a next action this week?",
   "Show recent contacts and anything that needs attention.",
   "What revenue did we collect this month?",
+];
+const FOLLOW_UPS = [
+  "Break that down by stage",
+  "What needs attention first?",
+  "Show me the numbers behind that",
 ];
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : "Request failed");
@@ -65,7 +85,7 @@ const argsText = (v: unknown): string | null => {
   if (v == null) return null;
   if (typeof v === "string") return v.trim() ? v : null;
   try {
-    const s = JSON.stringify(v);
+    const s = JSON.stringify(v, null, 2);
     return s === "{}" || s === "[]" ? null : s;
   } catch {
     return null;
@@ -101,27 +121,6 @@ function parseMaybeJson(text: string): unknown {
   try { return JSON.parse(text); } catch { return null; }
 }
 
-/** Render plain text with http(s) and root-relative URLs as links. */
-function Linkified({ text }: { text: string }) {
-  const parts = useMemo(
-    () => text.split(/(\bhttps?:\/\/[^\s<>"')]+|\/[a-z][a-z0-9\-_/]*(?:\?[^\s<>"')]+)?)/gi),
-    [text]);
-  return (
-    <>
-      {parts.map((part, i) =>
-        /^(https?:\/\/|\/)/.test(part) ? (
-          <a key={i} href={part}
-            {...(part.startsWith("http") ? { target: "_blank", rel: "noreferrer" } : {})}
-            className="break-all font-medium text-[#007A38] underline underline-offset-2">
-            {part}
-          </a>
-        ) : (
-          <span key={i}>{part}</span>
-        ))}
-    </>
-  );
-}
-
 function LinkChips({ links }: { links: FoundLink[] }) {
   if (links.length === 0) return null;
   return (
@@ -138,51 +137,107 @@ function LinkChips({ links }: { links: FoundLink[] }) {
   );
 }
 
-function ToolCards({ message }: { message: ChatMessage }) {
+type ToolRow = {
+  name: string; success: boolean | null; error: string | null;
+  args: string | null; durationMs: number | null; summary: string | null;
+};
+
+function toolRows(message: ChatMessage): ToolRow[] {
   const calls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
+  const callArgs = calls.map(c => {
+    const rec = asRecord(c);
+    const fn = asRecord(rec?.function);
+    return {
+      name: (typeof rec?.name === "string" && rec.name)
+        || (typeof fn?.name === "string" && fn.name)
+        || (typeof rec?.tool === "string" && rec.tool) || "tool",
+      args: argsText(rec?.arguments ?? fn?.arguments ?? rec?.args_summary ?? rec?.args),
+      success: typeof rec?.success === "boolean" ? rec.success : null,
+      error: typeof rec?.error_code === "string" ? rec.error_code : null,
+      durationMs: typeof rec?.duration_ms === "number" ? rec.duration_ms : null,
+      summary: typeof rec?.summary === "string" ? rec.summary : null,
+    };
+  });
   const results = message.results ?? [];
-  if (calls.length === 0 && results.length === 0) return null;
-  const rows = results.length > 0
-    ? results.map(r => ({
-        name: r.tool, success: r.success as boolean | null,
-        error: r.error_code ?? null, args: null as string | null,
-      }))
-    : calls.map(c => {
-        const rec = asRecord(c);
-        const fn = asRecord(rec?.function);
-        const name =
-          (typeof rec?.name === "string" && rec.name) ||
-          (typeof fn?.name === "string" && fn.name) ||
-          (typeof rec?.tool === "string" && rec.tool) || "tool";
-        return {
-          name, success: null as boolean | null, error: null as string | null,
-          args: argsText(rec?.arguments ?? fn?.arguments ?? rec?.args_summary),
-        };
-      });
+  if (results.length === 0) return callArgs;
+  return results.map((r, i) => {
+    const match = callArgs[i]?.name === r.tool ? callArgs[i]
+      : callArgs.find(c => c.name === r.tool);
+    return {
+      name: r.tool, success: r.success, error: r.error_code ?? null,
+      args: match?.args ?? null,
+      durationMs: r.duration_ms ?? match?.durationMs ?? null,
+      summary: r.summary ?? match?.summary ?? null,
+    };
+  });
+}
+
+/** Collapsible tool cards: friendly name, status, duration, summary;
+ *  raw args stay collapsed inside. */
+function ToolCards({ message }: { message: ChatMessage }) {
+  const rows = toolRows(message);
+  if (rows.length === 0) return null;
   return (
     <span className="mt-2 block space-y-1.5">
       {rows.map((r, i) => (
-        <span key={i} className={`flex items-start gap-2 rounded-xl border px-3 py-2 text-[13px] ${
+        <details key={i} className={`group rounded-xl border px-3 py-2 text-[13px] ${
           r.success === false
             ? "border-[#FECACA] bg-[#FEF2F2]"
-            : "border-[#E5E7EB] bg-[#F7F7F7]"}`}>
-          <Wrench size={14} className="mt-0.5 shrink-0 text-[#777]" />
-          <span className="min-w-0 flex-1">
-            <span className="font-mono text-xs font-semibold">{r.name}</span>
-            {r.args && (
-              <span className="block truncate font-mono text-xs text-[#777]" title={r.args}>
-                {r.args}
+            : "border-[#E5E7EB] bg-white"}`}>
+          <summary className="flex cursor-pointer list-none items-center gap-2 [&::-webkit-details-marker]:hidden">
+            <Wrench size={14} className="shrink-0 text-[#777]" />
+            <span className="min-w-0 flex-1 truncate font-medium">
+              {friendlyToolName(r.name)}
+            </span>
+            {formatDuration(r.durationMs) && (
+              <span className="shrink-0 tabular-nums text-xs text-[#777]">
+                {formatDuration(r.durationMs)}
               </span>
             )}
+            {r.success === true && <CheckCircle2 size={15} className="shrink-0 text-[#00B14F]" />}
+            {r.success === false && <XCircle size={15} className="shrink-0 text-[#DC2626]" />}
+            <ChevronDown size={14}
+              className="shrink-0 text-[#777] transition-transform group-open:rotate-180" />
+          </summary>
+          <span className="mt-1.5 block space-y-1 pl-6">
+            {r.summary && <span className="block text-[#555]">{r.summary}</span>}
             {r.error && <span className="block text-xs text-[#B91C1C]">{r.error}</span>}
+            <span className="block font-mono text-xs text-[#777]">{r.name}</span>
+            {r.args && (
+              <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-all rounded-lg bg-[#F7F7F7] px-2.5 py-2 font-mono text-xs text-[#555]">
+                {r.args}
+              </pre>
+            )}
           </span>
-          {r.success === true && <CheckCircle2 size={15} className="shrink-0 text-[#00B14F]" />}
-          {r.success === false && <XCircle size={15} className="shrink-0 text-[#DC2626]" />}
-        </span>
+        </details>
       ))}
     </span>
   );
 }
+
+/** A stream failure the plain endpoint may recover from (transport/HTTP
+ *  before any final), vs a definitive server error event. */
+class StreamFailure extends Error {
+  status: number | null;
+  receivedAny: boolean;
+  definitive: boolean;
+  constructor(message: string, opts: {
+    status?: number | null; receivedAny?: boolean; definitive?: boolean;
+  } = {}) {
+    super(message);
+    this.status = opts.status ?? null;
+    this.receivedAny = opts.receivedAny ?? false;
+    this.definitive = opts.definitive ?? false;
+  }
+}
+
+const STAGE_LABELS: Record<string, string> = {
+  thinking: "Thinking",
+  selecting_tool: "Choosing a tool",
+  running_tool: "Running tool",
+  waiting_approval: "Waiting for your approval",
+  writing: "Writing answer",
+};
 
 export default function Chatbot({ businessId, businessName }: {
   businessId?: string | null; businessName?: string;
@@ -194,19 +249,20 @@ export default function Chatbot({ businessId, businessName }: {
   const [draft, setDraft] = useState("");
   const [error, setError] = useState<{ text: string; status: number | null } | null>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [activity, setActivity] = useState<Activity | null>(null);
   const threadRef = useRef<HTMLDivElement>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
 
   // Reset everything when the business context changes.
   useEffect(() => {
     setConversationId(null); setMessages([]); setPending(null);
-    setDraft(""); setError(null);
+    setDraft(""); setError(null); setActivity(null);
   }, [businessId]);
 
   useEffect(() => {
     const el = threadRef.current;
     if (el) el.scrollTop = el.scrollHeight;
-  }, [messages, pending]);
+  }, [messages, pending, activity]);
 
   const conversations = useQuery({
     queryKey: ["chat-conversations", businessId],
@@ -252,6 +308,7 @@ export default function Chatbot({ businessId, businessName }: {
     setMessages(prev => {
       const msg: ChatMessage = {
         ...res.message,
+        created_at: res.message.created_at ?? new Date().toISOString(),
         results: res.tool_calls ?? [],
         usage: res.usage,
       };
@@ -263,10 +320,146 @@ export default function Chatbot({ businessId, businessName }: {
     void qc.invalidateQueries({ queryKey: ["chat-conversations", businessId] });
   };
 
+  /** Consume one SSE chat turn, mirroring stages/tool steps into activity. */
+  const streamTurn = async (
+    path: string, body: unknown,
+  ): Promise<ChatResponse> => {
+    setActivity({ label: "Thinking", steps: [] });
+    let receivedAny = false;
+    let res: Response;
+    try {
+      res = await fetch(path, {
+        method: "POST",
+        credentials: "include",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Requested-With": "XMLHttpRequest",
+          Accept: "text/event-stream",
+        },
+        body: JSON.stringify(body),
+      });
+    } catch {
+      throw new StreamFailure("Connection interrupted");
+    }
+    if (!res.ok || !res.body) {
+      const data: unknown = await res.json().catch(() => ({}));
+      const rec = asRecord(data);
+      const detail = asRecord(rec?.detail);
+      const message = (typeof detail?.message === "string" && detail.message)
+        || (typeof rec?.detail === "string" && rec.detail)
+        || (typeof rec?.message === "string" && rec.message)
+        || `Request failed (${res.status})`;
+      throw new StreamFailure(message, { status: res.status });
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    const parser = createSseParser();
+    let final: ChatResponse | null = null;
+
+    const handle = (data: string) => {
+      const ev = asRecord(parseMaybeJson(data));
+      if (!ev || typeof ev.type !== "string") return;
+      receivedAny = true;
+      if (ev.type === "status") {
+        const stage = typeof ev.stage === "string" ? ev.stage : "";
+        const tool = typeof ev.tool === "string" ? ev.tool : null;
+        const label = (typeof ev.label === "string" && ev.label.trim())
+          || (tool && stage === "running_tool"
+            ? `Running ${friendlyToolName(tool)}`
+            : STAGE_LABELS[stage] ?? "Working");
+        setActivity(prev => {
+          const steps = [...(prev?.steps ?? [])];
+          if (tool && stage === "running_tool"
+            && !steps.some(s => s.tool === tool && s.state === "running")) {
+            steps.push({ tool, state: "running" });
+          }
+          return { label, steps };
+        });
+      } else if (ev.type === "tool_result" && typeof ev.tool === "string") {
+        const tool = ev.tool;
+        const step: ActivityStep = {
+          tool,
+          state: ev.success === false ? "failed" : "done",
+          durationMs: typeof ev.duration_ms === "number" ? ev.duration_ms : null,
+          summary: typeof ev.summary === "string" ? ev.summary : null,
+          errorCode: typeof ev.error_code === "string" ? ev.error_code : null,
+        };
+        setActivity(prev => {
+          const steps = [...(prev?.steps ?? [])];
+          const idx = steps.map(s => s.tool).lastIndexOf(tool);
+          if (idx >= 0 && steps[idx].state === "running") steps[idx] = step;
+          else steps.push(step);
+          return { label: prev?.label ?? "Working", steps };
+        });
+      } else if (ev.type === "final") {
+        final = ev.response as ChatResponse;
+      } else if (ev.type === "error") {
+        throw new StreamFailure(
+          typeof ev.message === "string" ? ev.message : "The assistant hit an error",
+          {
+            status: typeof ev.status === "number" ? ev.status : null,
+            receivedAny: true, definitive: true,
+          });
+      }
+    };
+
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        for (const frame of parser.feed(decoder.decode(value, { stream: true }))) {
+          handle(frame.data);
+        }
+        if (final) break;
+      }
+      if (!final) {
+        for (const frame of parser.flush()) handle(frame.data);
+      }
+    } catch (e) {
+      if (e instanceof StreamFailure) throw e;
+      throw new StreamFailure("Connection interrupted", { receivedAny });
+    } finally {
+      void reader.cancel().catch(() => undefined);
+    }
+    if (!final) {
+      throw new StreamFailure("The stream ended before an answer arrived",
+        { receivedAny });
+    }
+    return final;
+  };
+
+  /** Stream first; fall back to the plain endpoint when the stream fails
+   *  before a final response (confirm: only if nothing was received, so
+   *  an approval can never run twice). */
+  const chatTurn = async (
+    streamPath: string, plainPath: string, body: unknown,
+    opts: { replaySafe: boolean },
+  ): Promise<ChatResponse> => {
+    try {
+      return await streamTurn(streamPath, body);
+    } catch (e) {
+      const failure = e instanceof StreamFailure ? e : null;
+      if (failure?.definitive || (!opts.replaySafe && failure?.receivedAny)) {
+        throw e;
+      }
+      setActivity(prev => ({
+        label: "Still working", steps: prev?.steps ?? [],
+      }));
+      return api.post<ChatResponse>(plainPath, body);
+    }
+  };
+
   const send = useMutation({
-    mutationFn: (text: string) => api.post<ChatResponse>(
-      `/api/v1/businesses/${businessId}/chat`,
-      { message: text, ...(conversationId ? { conversation_id: conversationId } : {}) }),
+    mutationFn: (text: string) => {
+      const body = {
+        message: text,
+        ...(conversationId ? { conversation_id: conversationId } : {}),
+      };
+      return chatTurn(
+        `/api/v1/businesses/${businessId}/chat/stream`,
+        `/api/v1/businesses/${businessId}/chat`, body, { replaySafe: true });
+    },
     onSuccess: res => { setError(null); applyResponse(res); },
     onError: (e, text) => {
       // Restore the draft and drop the optimistic bubble so nothing looks sent.
@@ -274,15 +467,23 @@ export default function Chatbot({ businessId, businessName }: {
       setMessages(prev => prev.filter(m => !m.id.startsWith("local-")));
       setError({ text: errText(e), status: errStatus(e) });
     },
+    onSettled: () => setActivity(null),
   });
 
   const confirm = useMutation({
-    mutationFn: (approve: boolean) => api.post<ChatResponse>(
-      `/api/v1/businesses/${businessId}/chat/confirm`,
-      { id: pending?.id, approve,
-        ...(conversationId ? { conversation_id: conversationId } : {}) }),
+    mutationFn: (approve: boolean) => {
+      const body = {
+        id: pending?.id, approve,
+        ...(conversationId ? { conversation_id: conversationId } : {}),
+      };
+      return chatTurn(
+        `/api/v1/businesses/${businessId}/chat/confirm/stream`,
+        `/api/v1/businesses/${businessId}/chat/confirm`, body,
+        { replaySafe: false });
+    },
     onSuccess: res => { setError(null); applyResponse(res); },
     onError: e => setError({ text: errText(e), status: errStatus(e) }),
+    onSettled: () => setActivity(null),
   });
 
   const busy = send.isPending || confirm.isPending || loadConversation.isPending;
@@ -367,6 +568,12 @@ export default function Chatbot({ businessId, businessName }: {
     </>
   );
 
+  const lastMessage = messages[messages.length - 1];
+  const showFollowUps = !busy && !pending && lastMessage
+    && lastMessage.role !== "user" && lastMessage.role !== "tool";
+  const pendingPreview = pending
+    ? summarizePreview(pending.preview ?? pending.args_summary) : null;
+
   return (
     <div className="card flex h-full min-h-[560px] overflow-hidden">
       {/* history sidebar (desktop) */}
@@ -412,7 +619,7 @@ export default function Chatbot({ businessId, businessName }: {
             <p className="flex items-center gap-2 text-sm text-[#777]">
               <Loader2 size={15} className="animate-spin" /> Loading conversation…
             </p>
-          ) : messages.length === 0 ? (
+          ) : messages.length === 0 && !activity ? (
             <div className="mx-auto max-w-lg pt-6 text-center">
               <span className="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-[#E3FAF5] text-[#00B14F]">
                 <Sparkles size={22} />
@@ -460,40 +667,43 @@ export default function Chatbot({ businessId, businessName }: {
                 const model = m.usage?.model ?? m.model;
                 const tokens = m.usage?.total_tokens ?? m.total_tokens;
                 const cost = fmtCost(m.usage?.cost_microusd ?? m.cost_microusd);
+                const footer = !isUser && (model || tokens != null || cost)
+                  ? [model,
+                      tokens != null ? `${tokens.toLocaleString("en-US")} tokens` : null,
+                      cost].filter(Boolean).join(" · ")
+                  : undefined;
                 return (
-                  <div key={m.id} className={`flex gap-2.5 ${isUser ? "flex-row-reverse" : ""}`}>
-                    <span className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full ${
-                      isUser ? "bg-[#00B14F] text-white" : "bg-[#2E2E2E] text-white"}`}>
-                      {isUser ? <User size={15} /> : <Bot size={15} />}
-                    </span>
-                    <div className={`min-w-0 max-w-[85%] rounded-2xl px-4 py-3 ${
-                      isUser ? "bg-[#E3FAF5]" : "bg-[#F7F7F7]"}`}>
-                      {m.content.trim() ? (
-                        <p className="whitespace-pre-wrap break-words text-sm leading-6">
-                          <Linkified text={m.content} />
-                        </p>
-                      ) : (
-                        !isUser && <p className="text-sm italic text-[#777]">Working with tools…</p>
-                      )}
-                      {!isUser && <ToolCards message={m} />}
-                      {!isUser && <LinkChips links={extractLinks(m.tool_calls)} />}
-                      {!isUser && (model || tokens != null || cost) && (
-                        <p className="mt-2 border-t border-[#E5E7EB] pt-1.5 text-xs text-[#777]">
-                          {[model, tokens != null ? `${tokens.toLocaleString("en-US")} tokens` : null, cost]
-                            .filter(Boolean).join(" · ")}
-                        </p>
-                      )}
-                    </div>
-                  </div>
+                  <ChatBubble key={m.id} role={isUser ? "user" : "assistant"}
+                    at={m.created_at} footer={footer}>
+                    {isUser ? (
+                      <p className="whitespace-pre-wrap break-words text-sm leading-6">
+                        {m.content}
+                      </p>
+                    ) : (
+                      <>
+                        {m.content.trim()
+                          ? <Markdown text={m.content} />
+                          : <p className="text-sm italic text-[#777]">Working with tools…</p>}
+                        <ToolCards message={m} />
+                        <LinkChips links={extractLinks(m.tool_calls)} />
+                      </>
+                    )}
+                  </ChatBubble>
                 );
               })}
 
-              {send.isPending && (
-                <div className="flex items-center gap-2.5 text-sm text-[#777]">
-                  <span className="flex h-8 w-8 items-center justify-center rounded-full bg-[#2E2E2E] text-white">
-                    <Bot size={15} />
-                  </span>
-                  <Loader2 size={15} className="animate-spin" /> Thinking and checking your CRM…
+              {activity && (
+                <ActivityLine label={activity.label} steps={activity.steps} />
+              )}
+
+              {showFollowUps && (
+                <div className="flex flex-wrap gap-1.5 pl-11">
+                  {FOLLOW_UPS.map(s => (
+                    <button key={s} type="button" onClick={() => submit(s)}
+                      className="rounded-full border border-[#E5E7EB] bg-white px-3 py-1.5 text-[13px] font-medium transition-colors hover:border-[#00B14F] hover:bg-[#F7FAF8]">
+                      {s}
+                    </button>
+                  ))}
                 </div>
               )}
 
@@ -510,16 +720,37 @@ export default function Chatbot({ businessId, businessName }: {
                   </p>
                   <p className="mt-1.5 text-sm text-[#555]">
                     The assistant wants to run{" "}
-                    <span className="font-mono text-[13px] font-semibold text-[#2E2E2E]">
-                      {pending.tool}
+                    <span className="font-semibold text-[#2E2E2E]">
+                      {friendlyToolName(pending.tool)}
                     </span>
                     {pending.expires_at && <> · expires {fmtTime(pending.expires_at)}</>}.
                     Nothing has run yet.
                   </p>
-                  {argsText(pending.args_summary) && (
-                    <pre className="mt-2 max-h-32 overflow-auto whitespace-pre-wrap break-all rounded-xl bg-white px-3 py-2 font-mono text-xs text-[#555]">
-                      {argsText(pending.args_summary)}
-                    </pre>
+                  {pendingPreview && pendingPreview.lines.map((line, i) => (
+                    <p key={i} className="mt-1.5 text-sm text-[#555]">{line}</p>
+                  ))}
+                  {pendingPreview && pendingPreview.money.length > 0 && (
+                    <dl className="mt-2 flex flex-wrap gap-1.5">
+                      {pendingPreview.money.map(m => (
+                        <span key={`${m.label}-${m.value}`}
+                          className="inline-flex items-center gap-1.5 rounded-full bg-white px-2.5 py-1 text-xs">
+                          <dt className="text-[#777]">{m.label}</dt>
+                          <dd className="font-semibold tabular-nums">{m.value}</dd>
+                        </span>
+                      ))}
+                    </dl>
+                  )}
+                  {argsText(pending.preview ?? pending.args_summary) && (
+                    <details className="group mt-2">
+                      <summary className="flex cursor-pointer list-none items-center gap-1 text-[13px] font-medium text-[#92400E] [&::-webkit-details-marker]:hidden">
+                        Details
+                        <ChevronDown size={14}
+                          className="transition-transform group-open:rotate-180" />
+                      </summary>
+                      <pre className="mt-1.5 max-h-32 overflow-auto whitespace-pre-wrap break-all rounded-xl bg-white px-3 py-2 font-mono text-xs text-[#555]">
+                        {argsText(pending.preview ?? pending.args_summary)}
+                      </pre>
+                    </details>
                   )}
                   <div className="mt-3 flex flex-wrap gap-2">
                     <button type="button" disabled={confirm.isPending}
@@ -573,8 +804,8 @@ export default function Chatbot({ businessId, businessName }: {
           </div>
         )}
 
-        {/* composer */}
-        <div className="border-t border-[#E5E7EB] px-4 py-3">
+        {/* composer (sticky: pinned under the scrolling thread) */}
+        <div className="sticky bottom-0 border-t border-[#E5E7EB] bg-white px-4 py-3">
           <div className="mx-auto flex max-w-3xl items-end gap-2">
             <label className="min-w-0 flex-1">
               <span className="sr-only">Message the assistant</span>

@@ -1466,3 +1466,21 @@ Management permission api_keys.manage (owner/admin only).
   tool execution); endpoint DB dispatch runs in the threadpool, not
   on the event loop. Load script `scripts/mcp_load_test.py`;
   measured numbers + deferred items in docs/MCP.md section 8.
+
+
+## Chatbot money formatting + SSE status (2027-01-02)
+
+- `app/money_format.py`: `format_money`/`annotate_money` add
+  `*_formatted` siblings for int `*_minor` fields (currency from sibling
+  or ancestor/currency-keyed bucket). Applied centrally in
+  `mcp_service.execute_tool` results + previews (both MCP and chatbot)
+  and to copilot/briefing prompt payloads; `MONEY_PROMPT_RULE` is in the
+  chatbot system prompt and copilot/briefing prompts. Raw minor values
+  stay for machine consumers; models must quote formatted only.
+- Chat streaming: `POST /api/v1/businesses/{id}/chat/stream` and
+  `.../chat/confirm/stream` (ai.use) run the turn in a worker thread
+  (own session on same bind) and stream SSE `status`/`tool_result`/
+  `final`/`error` events; `chat_service` `on_event` callback emits
+  thinking/selecting_tool/running_tool/waiting_approval/writing.
+  Tool results carry `duration_ms` + `summary` (formatted money).
+  Non-stream chat/confirm endpoints unchanged.

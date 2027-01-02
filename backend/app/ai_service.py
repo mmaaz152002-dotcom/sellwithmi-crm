@@ -20,6 +20,7 @@ from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy.orm import Session
 
 from .config import get_settings
+from .money_format import MONEY_PROMPT_RULE, annotate_money
 from .system_log_service import log_system_event, log_warning
 from .models import (AiBusinessSettings, AiCache, AiGlobalSettings,
                      AiUsageLog, Business, ContactBusiness, Conversation,
@@ -919,10 +920,10 @@ def daily_briefing(db, business_id, user_id, dashboard: dict) -> dict:
         "period", "kpis", "currencies", "top_customers", "upcoming",
         "alerts", "needs_attention") if k in dashboard}
     prompt = (
-        "Write a daily briefing from these database numbers ONLY; cite "
-        "numbers exactly as provided (minor units are cents). Return JSON "
+        "Write a daily briefing from these database numbers ONLY. "
+        + MONEY_PROMPT_RULE + " Return JSON "
         "headline, bullets[], priorities[].\n"
-        + untrusted("dashboard_data", slim))
+        + untrusted("dashboard_data", annotate_money(slim)))
     result = call_ai(db, business_id, user_id, "briefing", prompt, Briefing)
     data = {**result.model_dump(), "generated_at": now().isoformat()}
     cache_key = f"briefing:{now().date().isoformat()}"
@@ -941,12 +942,15 @@ def daily_briefing(db, business_id, user_id, dashboard: dict) -> dict:
 def copilot(db, business_id, user_id, question, data: dict) -> dict:
     prompt = (
         "Answer the user's question using ONLY the CRM data provided "
-        "(predefined permission-scoped summaries; no raw SQL). Cite numbers "
-        "exactly. If data does not contain the answer, say so. Propose "
+        "(predefined permission-scoped summaries; no raw SQL). "
+        + MONEY_PROMPT_RULE + " cited_numbers must contain formatted "
+        "values only (e.g. '10,000 HUF'), never raw minor-unit numbers "
+        "or field names. If data does not contain the answer, say so. "
+        "Propose "
         "actions only; never claim you executed them. Return JSON answer, "
         "cited_numbers[], proposed_actions[].\n"
         f"Question: {question[:1000]}\n"
-        + untrusted("crm_data", data, limit=40000))
+        + untrusted("crm_data", annotate_money(data), limit=40000))
     return call_ai(db, business_id, user_id, "copilot", prompt,
                    CopilotAnswer).model_dump()
 

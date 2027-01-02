@@ -18,13 +18,13 @@
 - /api/v1/businesses/{id}/chat[...]  in-CRM chatbot (ai.use), same
                             registry as external MCP.
 """
-import json, math, uuid
+import asyncio, json, math, threading, uuid
 from datetime import datetime, time, timedelta, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, sessionmaker
 
 from .. import ai_service, chat_service, mcp_resources
 from ..api_service import MCP_PERMISSIONS, authenticate_api_key, extract_api_key
@@ -758,6 +758,83 @@ def chat(business_id: str, body: ChatIn,
         return _chat_error(exc)
     db.commit()
     return result
+
+
+def _chat_stream(db, user_id, run):
+    """Run a chat turn in a worker thread, streaming status events as
+    SSE: status/tool_result events live, then one final (or error)."""
+    bind = db.get_bind()
+    loop = asyncio.get_running_loop()
+    queue: asyncio.Queue = asyncio.Queue()
+
+    def emit(event):
+        loop.call_soon_threadsafe(queue.put_nowait, event)
+
+    def worker():
+        session = sessionmaker(bind=bind, autoflush=False,
+                               autocommit=False)()
+        try:
+            user = session.get(User, user_id)
+            result = run(session, user, emit)
+            session.commit()
+            emit({"type": "final", "response": result})
+        except (ChatError, ai_service.AiError) as exc:
+            session.commit()  # keep usage logs
+            code = exc.code if isinstance(exc, ChatError) else (
+                "not_configured" if isinstance(
+                    exc, ai_service.AiNotConfigured) else "ai_error")
+            emit({"type": "error", "code": code, "message": str(exc),
+                  "status": exc.status})
+        except Exception:
+            session.rollback()
+            emit({"type": "error", "code": "internal_error",
+                  "message": "Chat failed unexpectedly.", "status": 500})
+        finally:
+            session.close()
+            emit(None)
+
+    threading.Thread(target=worker, daemon=True).start()
+
+    async def events():
+        while True:
+            event = await queue.get()
+            if event is None:
+                break
+            yield f"data: {json.dumps(event, default=str)}\n\n"
+
+    return StreamingResponse(
+        events(), media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache",
+                 "X-Accel-Buffering": "no"})
+
+
+@router.post("/api/v1/businesses/{business_id}/chat/stream")
+async def chat_stream(business_id: str, body: ChatIn,
+                      membership: Membership = Depends(
+                          require_permission("ai.use")),
+                      user: User = Depends(current_user),
+                      db: Session = Depends(get_db)):
+    return _chat_stream(db, user.id, lambda session, usr, emit:
+                        chat_service.send_message(
+                            session, usr, business_id, body.message,
+                            body.conversation_id, on_event=emit))
+
+
+@router.post("/api/v1/businesses/{business_id}/chat/confirm/stream")
+async def chat_confirm_stream(business_id: str, body: ChatConfirmIn,
+                              membership: Membership = Depends(
+                                  require_permission("ai.use")),
+                              user: User = Depends(current_user),
+                              db: Session = Depends(get_db)):
+    confirmation_id = body.confirmation_id or body.id
+    if not confirmation_id:
+        return _error_response("validation_failed",
+                               "id (confirmation id) is required.", 422)
+    return _chat_stream(db, user.id, lambda session, usr, emit:
+                        chat_service.confirm(
+                            session, usr, business_id, confirmation_id,
+                            body.approve, body.conversation_id,
+                            on_event=emit))
 
 
 @router.post("/api/v1/businesses/{business_id}/chat/confirm")

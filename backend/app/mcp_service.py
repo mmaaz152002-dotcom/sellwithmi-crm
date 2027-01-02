@@ -19,6 +19,7 @@ from sqlalchemy.orm import Session
 
 from .audit import audit
 from .config import get_settings
+from .money_format import annotate_money
 from .mcp_registry import (GROUP_DEFAULT_ENABLED, TIER_RANK, ToolContext,
                            ToolDef, ToolError, all_tools, get_tool)
 from .models import (ApiKey, Business, McpBusinessSettings, McpCallLog,
@@ -487,13 +488,14 @@ def _run_preview(db, tool, ctx, clean, authorized):
     the preview touches rows). Tools without one get the generic
     redacted-args preview (P0/P1 behaviour)."""
     if tool.preview_handler is None:
-        return {"args": redact_args(clean), "business_ids": authorized}
+        return annotate_money({"args": redact_args(clean),
+                               "business_ids": authorized})
     savepoint = db.begin_nested()
     try:
         preview = tool.preview_handler(ctx, clean)
         if not isinstance(preview, dict):
             preview = {"preview": preview}
-        return preview
+        return annotate_money(preview)
     except ToolError:
         raise
     except Exception as exc:
@@ -674,7 +676,7 @@ def execute_tool(db, caller: Caller, tool_name: str, args: dict | None,
                         "idempotency_key already used with a different "
                         "payload.", status=409)
                 result = json.loads(idem_record.response_body or "{}")
-                result = {**result, "idempotent_replay": True}
+                result = annotate_money({**result, "idempotent_replay": True})
                 log(True, None, clean)
                 return result
         token_body = None
@@ -775,7 +777,7 @@ def execute_tool(db, caller: Caller, tool_name: str, args: dict | None,
             result = {**result,
                       "idempotency_key": generated_idempotency_key}
         log(True, None, clean)
-        return result
+        return annotate_money(result)
     except PendingConfirmation:
         log(False, "confirmation_required", args)
         raise
