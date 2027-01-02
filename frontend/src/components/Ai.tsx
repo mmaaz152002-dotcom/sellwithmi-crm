@@ -1,3 +1,4 @@
+import { Drawer } from "./Modal";
 import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Bot, Loader2, RefreshCw, Send, Sparkles, X } from "lucide-react";
@@ -245,10 +246,9 @@ export function CopilotDrawer({ open, onClose }: {
     const q = raw.trim();
     if (q && id && !ask.isPending) ask.mutate(q);
   };
-  return <div className="fixed inset-0 z-40 bg-black/30" role="dialog" aria-label="AI copilot"
-    onClick={onClose}>
-    <aside className="absolute right-0 top-0 h-full w-full max-w-md bg-white shadow-xl flex flex-col"
-      onClick={e => e.stopPropagation()}>
+  return <Drawer label="AI copilot" onClose={onClose}
+      panelClassName="sm:w-[448px]">
+    <aside className="flex-1 min-h-0 flex flex-col">
       <div className="flex items-center gap-3 p-4 border-b border-[#E5E7EB]">
         <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[#2E2E2E] text-white">
           <Bot size={20} />
@@ -332,7 +332,7 @@ export function CopilotDrawer({ open, onClose }: {
         </button>
       </form>
     </aside>
-  </div>;
+  </Drawer>;
 }
 
 export function AiSettingsSection({ businessId }: { businessId?: string }) {

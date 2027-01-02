@@ -1,3 +1,4 @@
+import { Modal, Overlay, Portal } from "../components/Modal";
 import { SkeletonBlock } from "../components/PageLoading";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -142,18 +143,6 @@ const when = (iso?: string) => {
     : d.toLocaleDateString([], { day: "numeric", month: "short" });
 };
 
-function Modal({ title, onClose, children, wide }: { title: string;
-  onClose: () => void; children: React.ReactNode; wide?: boolean }) {
-  return <div className="fixed inset-0 z-30 bg-black/45 grid place-items-center p-4"
-    role="dialog" aria-modal="true" aria-label={title}>
-    <div className={`bg-white rounded-[20px] w-full ${wide ? "max-w-3xl" : "max-w-2xl"} max-h-[90dvh] overflow-y-auto p-6`}>
-      <div className="flex items-center justify-between mb-4">
-        <h2 className="text-lg font-semibold">{title}</h2>
-        <button onClick={onClose} aria-label="Close" className="p-1 hover:bg-[#F0F2F1] rounded-full">
-          <X size={20} /></button>
-      </div>{children}
-    </div></div>;
-}
 const Field = ({ label, children }: { label: string; children: React.ReactNode }) =>
   <label className="block text-sm"><span className="font-semibold text-[#555]">{label}</span>
     <div className="mt-1">{children}</div></label>;
@@ -1195,9 +1184,9 @@ function AddToPipeline({ detail, invalidate, selectedMessageIds,
       </>}
     </Modal>}
 
-    {duplicate && <div className="fixed inset-0 z-40 bg-black/50 grid place-items-center p-4"
-      role="alertdialog" aria-modal="true" aria-label="Possible duplicate deal">
-      <div className="bg-white rounded-[20px] w-full max-w-lg max-h-[90dvh] overflow-y-auto p-6">
+    {duplicate && <Overlay label="Possible duplicate deal" role="alertdialog"
+        zIndex={90} onClose={() => setDuplicate(null)}
+        panelClassName="bg-white rounded-[20px] w-full max-w-lg max-h-[92dvh] overflow-y-auto p-6 shadow-[0_12px_32px_rgba(15,23,42,.18)]">
         <h2 className="text-lg font-semibold flex items-center gap-2">
           <AlertTriangle size={20} className="text-[#D97706]" />
           Possible duplicate deal</h2>
@@ -1235,10 +1224,9 @@ function AddToPipeline({ detail, invalidate, selectedMessageIds,
             }}>
             {creatingAnyway ? "Creating…" : "Create anyway"}</button>
         </div>
-      </div>
-    </div>}
+    </Overlay>}
 
-    {toast && <div role="status"
+    {toast && <Portal><div role="status"
       className="fixed bottom-4 right-4 z-50 w-[min(360px,calc(100vw-2rem))] card p-4 shadow-[0_12px_32px_rgba(15,23,42,.12)]">
       <div className="flex items-start gap-2.5">
         <CheckCircle2 size={20} className="text-[#00B14F] shrink-0 mt-0.5" />
@@ -1253,7 +1241,7 @@ function AddToPipeline({ detail, invalidate, selectedMessageIds,
         <button aria-label="Dismiss" className="p-1 hover:bg-[#F0F2F1] rounded-full"
           onClick={() => setToast(null)}><X size={16} /></button>
       </div>
-    </div>}
+    </div></Portal>}
   </>;
 }
 

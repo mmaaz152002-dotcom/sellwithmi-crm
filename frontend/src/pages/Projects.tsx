@@ -10,6 +10,7 @@ import { CURRENCIES, currencySymbol, hoursToMinutes, parseAmount, toMinor,
   type FieldErrors } from "../lib/projectForms";
 import { useAuth } from "../lib/auth";
 import { money } from "./Pipeline";
+import { ConfirmDialog, Drawer, Modal, Portal } from "../components/Modal";
 
 export type Project = { id: string; business_id: string; business_name?: string;
   name: string; description?: string; status: string; color: string;
@@ -93,26 +94,6 @@ const Field = ({ label, error, children }: { label: string; error?: string;
 
 /** Destructive actions always confirm first (deletes used to fire on a
  * single click with no way back and, on failure, no message at all). */
-function ConfirmDialog({ title, body, confirmLabel, pending, onCancel,
-  onConfirm }: { title: string; body: string; confirmLabel: string;
-  pending?: boolean; onCancel: () => void; onConfirm: () => void }) {
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") onCancel(); };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onCancel]);
-  return <div className="fixed inset-0 z-40 bg-black/50 grid place-items-center p-4"
-    role="alertdialog" aria-modal="true" aria-label={title}>
-    <div className="bg-white rounded-[20px] w-full max-w-md p-6">
-      <h2 className="text-lg font-semibold">{title}</h2>
-      <p className="text-sm text-[#555] mt-2">{body}</p>
-      <div className="flex justify-end gap-2 mt-5">
-        <button className="btn-ghost" onClick={onCancel} autoFocus>Cancel</button>
-        <button className="btn-primary !bg-[#DC2626] hover:!bg-[#B91C1C]"
-          disabled={pending} onClick={onConfirm}>
-          {pending ? "Deleting…" : confirmLabel}</button>
-      </div></div></div>;
-}
 
 export type Notice = { kind: "success" | "error"; text: string };
 function NoticeToast({ notice, onClose }: { notice: Notice;
@@ -121,23 +102,13 @@ function NoticeToast({ notice, onClose }: { notice: Notice;
     const id = setTimeout(onClose, notice.kind === "error" ? 8000 : 4000);
     return () => clearTimeout(id);
   }, [notice, onClose]);
-  return <div role={notice.kind === "error" ? "alert" : "status"}
+  return <Portal><div role={notice.kind === "error" ? "alert" : "status"}
     className={`fixed bottom-20 md:bottom-4 right-4 z-40 max-w-sm rounded-2xl px-4 py-3 text-sm shadow-lg flex gap-3 items-start ${
       notice.kind === "error" ? "bg-[#FEE2E2] text-[#B91C1C]"
       : "bg-[#2E2E2E] text-white"}`}>
     <span className="flex-1">{notice.text}</span>
     <button aria-label="Dismiss" onClick={onClose}><X size={16} /></button>
-  </div>;
-}
-function Modal({ title, onClose, children }: { title: string; onClose: () => void;
-  children: React.ReactNode }) {
-  return <div className="fixed inset-0 z-30 bg-black/45 grid place-items-center p-4"
-    role="dialog" aria-modal="true" aria-label={title}>
-    <div className="bg-white rounded-[20px] w-full max-w-2xl max-h-[90dvh] overflow-y-auto p-6">
-      <div className="flex items-center justify-between mb-4">
-        <h2 className="text-lg font-semibold">{title}</h2>
-        <button onClick={onClose} aria-label="Close" className="p-1 hover:bg-[#F0F2F1] rounded-full">
-          <X size={20} /></button></div>{children}</div></div>;
+  </div></Portal>;
 }
 const invalidateProjects = (qc: ReturnType<typeof useQueryClient>) => {
   qc.invalidateQueries({ queryKey: ["projects"] });
@@ -1148,9 +1119,9 @@ export function TaskDrawer({ businessId, taskId, onClose, onOpenTask,
     addDep.error || delDep.error || timer.error || manual.error ||
     delEntry.error || upload.error || delAttachment.error ||
     members.error || siblings.error;
-  return <div className="fixed inset-0 z-30 bg-black/45" role="dialog"
-    aria-modal="true" aria-label="Task detail">
-    <div className="absolute right-0 top-0 h-full w-full sm:w-[600px] bg-white overflow-y-auto p-4 sm:p-6">
+  return <Drawer label="Task detail" onClose={onClose}
+      panelClassName="sm:w-[600px]">
+    <div className="flex-1 min-h-0 overflow-y-auto p-4 sm:p-6">
       <div className="flex items-start justify-between gap-3 mb-4">
         <div><h2 className="text-lg font-semibold">{t?.title || "Loading…"}</h2>
           {t && <div className="text-sm text-[#555]">
@@ -1436,7 +1407,7 @@ export function TaskDrawer({ businessId, taskId, onClose, onOpenTask,
           delAttachment.isPending}
         onCancel={() => setConfirm(null)} onConfirm={confirm.run} />}
     </div>
-  </div>;
+  </Drawer>;
 }
 
 export function ContactProjects({ businessId, contactId }: { businessId: string;

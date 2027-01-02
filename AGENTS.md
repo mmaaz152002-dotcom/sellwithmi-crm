@@ -1465,3 +1465,12 @@ Contact/Company → Deal (sales Kanban, product line items with prices)
   (list + header toggle, Starred view + count, bulk star, S shortcut,
   search-combinable), auto-star category/sender rules in Segmentation
   settings applied to new + existing mail, MCP starred filter.
+- 2027-01-02 — Modal backdrop fix app-wide: root cause was `.page-enter`
+  retaining a transform, trapping `fixed inset-0` backdrops inside the
+  content column (partial gray blocks, sidebar/header undimmed). All
+  modals/drawers/confirms/palette/copilot/full-screen workspaces now use
+  shared `components/Modal.tsx` (portal to body, charcoal/50+blur
+  full-viewport backdrop, scroll lock, Esc/backdrop topmost-only, focus
+  trap/restore, sticky header/footer); ~14 duplicated local Modal
+  implementations deleted; toasts/bulk bars portalled; page-enter fill
+  changed to backwards. Regression: `frontend/scripts/overlay.test.mjs`.

@@ -1,4 +1,4 @@
-import { createPortal } from "react-dom";
+import { FullScreenOverlay, Modal as SharedModal } from "./Modal";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Eye, Lock, Monitor, Plus, Search, Smartphone, Trash2, Users, X } from "lucide-react";
@@ -115,17 +115,9 @@ const Field = ({ label, children }: { label: string; children: React.ReactNode }
   <label className="block text-sm"><span className="font-semibold text-[#555]">{label}</span>
     <div className="mt-1">{children}</div></label>;
 
-function Modal({ title, onClose, children }: { title: string; onClose: () => void;
+function Modal(props: { title: string; onClose: () => void;
   children: React.ReactNode }) {
-  return <div className="fixed inset-0 z-30 bg-black/45 grid place-items-center p-4"
-    role="dialog" aria-modal="true" aria-label={title}>
-    <div className="bg-white rounded-[20px] w-full max-w-5xl max-h-[92dvh] overflow-y-auto p-6">
-      <div className="flex items-center justify-between mb-4">
-        <h2 className="text-lg font-semibold">{title}</h2>
-        <button type="button" onClick={onClose} aria-label="Close" className="p-1 hover:bg-[#F0F2F1] rounded-full">
-          <X size={20} /></button>
-      </div>{children}
-    </div></div>;
+  return <SharedModal {...props} size="xl" />;
 }
 
 function VisibilityToggle({ value, onChange }: {
@@ -436,9 +428,8 @@ function TemplateForm({ businessId, initial, contactBusinessId, onClose }: {
       <VisibilityToggle value={visibility} onChange={setVisibility} /></Field>
     {err && <div className="text-sm text-[#B91C1C]" role="alert">{err}</div>}
   </div>;
-  return createPortal(<div className="fixed inset-0 z-40 bg-white flex flex-col"
-    role="dialog" aria-modal="true"
-    aria-label={initial ? "Edit template" : "New template"}>
+  return <FullScreenOverlay onClose={onClose}
+    label={initial ? "Edit template" : "New template"}>
     <EmailBlockEditor businessId={businessId} layout="fill"
       initialDesignJson={initial?.design_json}
       initialHtml={initial?.body_html}
@@ -479,7 +470,7 @@ function TemplateForm({ businessId, initial, contactBusinessId, onClose }: {
       } : undefined} />
     {err && <div className="px-4 py-2 text-sm text-[#B91C1C] bg-[#FEE2E2] shrink-0"
       role="alert">{err}</div>}
-  </div>, document.body);
+  </FullScreenOverlay>;
 }
 
 /* ---------------- Save draft as template (inbox reply composer) ---------------- */

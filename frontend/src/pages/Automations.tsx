@@ -1,3 +1,4 @@
+import { Modal as SharedModal } from "../components/Modal";
 import { CardGridSkeleton, TableSkeleton } from "../components/PageLoading";
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -34,17 +35,9 @@ const Field = ({ label, children }: { label: string; children: React.ReactNode }
   <label className="block text-sm"><span className="font-semibold text-[#555]">{label}</span>
     <div className="mt-1">{children}</div></label>;
 
-function Modal({ title, onClose, children }: { title: string; onClose: () => void;
+function Modal(props: { title: string; onClose: () => void;
   children: React.ReactNode }) {
-  return <div className="fixed inset-0 z-30 bg-black/45 grid place-items-center p-4"
-    role="dialog" aria-modal="true" aria-label={title}>
-    <div className="bg-white rounded-[20px] w-full max-w-3xl max-h-[90dvh] overflow-y-auto p-6">
-      <div className="flex items-center justify-between mb-4">
-        <h2 className="text-lg font-semibold">{title}</h2>
-        <button onClick={onClose} aria-label="Close" className="shrink-0 p-1.5 hover:bg-[#F0F2F1] rounded-full">
-          <X size={20} /></button>
-      </div>{children}
-    </div></div>;
+  return <SharedModal {...props} size="lg" />;
 }
 
 export default function AutomationsPage() {

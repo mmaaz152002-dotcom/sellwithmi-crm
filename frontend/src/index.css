@@ -82,7 +82,7 @@ html.dark .text-\[\#B91C1C\] { color: #FCA5A5 !important; }
   from { opacity: 0; transform: translateY(6px); }
   to { opacity: 1; transform: translateY(0); }
 }
-.page-enter { animation: page-enter 180ms ease-out both; }
+.page-enter { animation: page-enter 180ms ease-out backwards; }
 .skeleton-block {
   background: #F0F2F1; border-radius: 12px;
   animation: skeleton-pulse 1.6s ease-in-out infinite;
@@ -107,3 +107,28 @@ html.dark .skeleton-block { background: #3D3D3D; }
 /* Pipeline funnel: white seam between connected segments (card colour in dark) */
 .funnel-separator { stroke: #FFFFFF; }
 html.dark .funnel-separator { stroke: #2E2E2E; }
+
+/* Overlays (components/Modal.tsx): every modal/drawer/dialog portals to
+   <body> so the backdrop covers the full viewport incl. sidebar/header.
+   Never render fixed inset-0 backdrops inside a page: .page-enter keeps a
+   transform, which traps fixed descendants in the content column. */
+.overlay-backdrop {
+  background: rgba(46, 46, 46, .5);
+  backdrop-filter: blur(2px);
+  -webkit-backdrop-filter: blur(2px);
+  animation: overlay-fade 150ms ease-out;
+}
+.overlay-panel { animation: overlay-pop 160ms ease-out; min-width: 0; }
+.overlay-panel-right { animation: overlay-slide-right 180ms ease-out; }
+@keyframes overlay-fade { from { opacity: 0; } to { opacity: 1; } }
+@keyframes overlay-pop {
+  from { opacity: 0; transform: translateY(8px) scale(.99); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+@keyframes overlay-slide-right {
+  from { transform: translateX(24px); opacity: .6; }
+  to { transform: translateX(0); opacity: 1; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .overlay-backdrop, .overlay-panel, .overlay-panel-right { animation: none; }
+}

@@ -1,3 +1,4 @@
+import { Modal as SharedModal } from "./Modal";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   useInfiniteQuery, useMutation, useQuery, useQueryClient,
@@ -94,18 +95,9 @@ function LField({ label, children, className = "" }: {
   return <label className={`block ${className}`}>
     <span className="block text-[13px] font-medium mb-1.5">{label}</span>{children}</label>;
 }
-function LedgerModal({ title, onClose, children, wide = false }: {
-  title: string; onClose: () => void; children: React.ReactNode; wide?: boolean }) {
-  return <div className="fixed inset-0 z-30 bg-black/45 grid place-items-center p-4"
-    role="dialog" aria-modal="true" aria-label={title}
-    onKeyDown={e => { if (e.key === "Escape") onClose(); }}>
-    <div className={`bg-white rounded-[20px] w-full ${wide ? "max-w-5xl" : "max-w-2xl"} max-h-[90dvh] overflow-y-auto p-6`}>
-      <div className="flex items-center justify-between mb-4">
-        <h2 className="text-lg font-semibold">{title}</h2>
-        <button onClick={onClose} aria-label="Close"
-          className="p-1 hover:bg-[#F0F2F1] rounded-full"><X size={20} /></button>
-      </div>{children}
-    </div></div>;
+function LedgerModal(props: { title: string; onClose: () => void;
+  children: React.ReactNode; wide?: boolean }) {
+  return <SharedModal {...props} size={props.wide ? "xl" : "md"} />;
 }
 const errText = (error: unknown) =>
   error instanceof Error ? error.message : "Something went wrong";

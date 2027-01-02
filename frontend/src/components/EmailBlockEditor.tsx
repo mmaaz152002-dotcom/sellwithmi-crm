@@ -1,3 +1,4 @@
+import { Modal } from "./Modal";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -94,18 +95,6 @@ const smallBtn = "px-2.5 py-1.5 rounded-lg border border-[#E5E7EB] bg-white text
 const iconBtn = "p-1.5 rounded-lg hover:bg-[#F0F2F1] disabled:opacity-40";
 const menuItem = "w-full flex items-center gap-2.5 px-3 py-2 text-sm text-left rounded-lg hover:bg-[#F7FAF8] disabled:opacity-50";
 
-function Modal({ title, onClose, children }: { title: string; onClose: () => void;
-  children: React.ReactNode }) {
-  return <div className="fixed inset-0 z-[60] bg-black/45 grid place-items-center p-4"
-    role="dialog" aria-modal="true" aria-label={title}>
-    <div className="bg-white rounded-[20px] w-full max-w-2xl max-h-[90dvh] overflow-y-auto p-5">
-      <div className="flex items-center justify-between mb-3">
-        <h3 className="font-semibold">{title}</h3>
-        <button type="button" onClick={onClose} aria-label="Close"
-          className="p-1 hover:bg-[#F0F2F1] rounded-full"><X size={18} /></button>
-      </div>{children}
-    </div></div>;
-}
 
 /** Send-test via the default assigned identity (header + preview share it). */
 function useTestSend(businessId: string, purpose: "campaign" | "reply" | "general",

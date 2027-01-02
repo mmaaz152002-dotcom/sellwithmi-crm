@@ -1,3 +1,4 @@
+import { Drawer } from "./Modal";
 import { useEffect, useMemo, useState } from "react";
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -188,11 +189,8 @@ function DetailDrawer({ item, onClose, onDelete, deleting }: {
   ];
 
   return (
-    <div className="fixed inset-0 z-50 flex justify-end" role="dialog" aria-modal="true"
-      aria-label="Log detail">
-      <button type="button" aria-label="Close log detail" onClick={onClose}
-        className="absolute inset-0 bg-black/40" />
-      <div className="relative flex h-full w-full flex-col overflow-y-auto bg-white shadow-xl sm:max-w-[640px]">
+    <Drawer label="Log detail" onClose={onClose} panelClassName="sm:w-[640px]">
+      <div className="flex-1 min-h-0 overflow-y-auto">
         <div className="flex items-start justify-between gap-3 border-b border-[#E5E7EB] p-5">
           <div className="min-w-0">
             <span className={`inline-block rounded-full px-2.5 py-0.5 text-xs font-semibold capitalize ${levelBadge(item.level)}`}>
@@ -259,7 +257,7 @@ function DetailDrawer({ item, onClose, onDelete, deleting }: {
           </div>
         </div>
       </div>
-    </div>
+    </Drawer>
   );
 }
 

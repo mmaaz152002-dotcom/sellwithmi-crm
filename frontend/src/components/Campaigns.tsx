@@ -1,5 +1,5 @@
+import { FullScreenOverlay, Modal as SharedModal } from "./Modal";
 import { CardGridSkeleton, TableSkeleton, SkeletonBlock } from "./PageLoading";
-import { createPortal } from "react-dom";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -153,17 +153,9 @@ function Field({ label, children, hint }: { label: string;
   </label>;
 }
 
-function Modal({ title, onClose, children, wide }: { title: string;
-  onClose: () => void; children: React.ReactNode; wide?: boolean }) {
-  return <div className="fixed inset-0 z-30 bg-black/45 grid place-items-center p-4"
-    role="dialog" aria-modal="true" aria-label={title}>
-    <div className={`bg-white rounded-[20px] w-full ${wide ? "max-w-6xl" : "max-w-2xl"} max-h-[94dvh] overflow-y-auto p-6`}>
-      <div className="flex items-center justify-between mb-4">
-        <h2 className="text-lg font-semibold">{title}</h2>
-        <button onClick={onClose} aria-label="Close"
-          className="p-1 hover:bg-[#F0F2F1] rounded-full"><X size={20} /></button>
-      </div>{children}
-    </div></div>;
+function Modal(props: { title: string; onClose: () => void;
+  children: React.ReactNode; wide?: boolean }) {
+  return <SharedModal {...props} size={props.wide ? "2xl" : "md"} />;
 }
 
 function ChipMulti({ label, options, value, onChange, emptyText }: {
@@ -603,9 +595,8 @@ function CampaignWizard({ businessId, initial, accounts, lists, tags, segments,
   const steps = ["Audience", "Content", "Schedule", "Review"];
   const sender = accounts.find(a => a.id === accountId);
   const r = review.data;
-  return createPortal(<div className="fixed inset-0 z-40 bg-white flex flex-col"
-    role="dialog" aria-modal="true"
-    aria-label={initial ? `Edit campaign ${initial.name}` : "New campaign"}>
+  return <FullScreenOverlay onClose={onClose}
+    label={initial ? `Edit campaign ${initial.name}` : "New campaign"}>
     {/* Sticky wizard header: back, name, steps, save/continue always visible */}
     <div className="flex items-center gap-2 px-3 sm:px-4 min-h-14 py-2 shrink-0 bg-white border-b border-[#E5E7EB]">
       <button type="button" className="btn-ghost text-sm !px-2.5 shrink-0"
@@ -822,7 +813,7 @@ function CampaignWizard({ businessId, initial, accounts, lists, tags, segments,
         </div>
       </div>
     </Modal>}
-  </div>, document.body);
+  </FullScreenOverlay>;
 }
 
 /* ---------------- Detail / report ---------------- */

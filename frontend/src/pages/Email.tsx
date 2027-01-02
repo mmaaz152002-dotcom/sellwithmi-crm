@@ -1,5 +1,5 @@
+import { FullScreenOverlay, Modal } from "../components/Modal";
 import { TableSkeleton } from "../components/PageLoading";
-import { createPortal } from "react-dom";
 import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, Mail, Pause, Play, Plus, Send, ShieldCheck, Trash2, X } from "lucide-react";
@@ -69,18 +69,6 @@ const Field = ({ label, children }: { label: string; children: React.ReactNode }
   <label className="block text-sm"><span className="font-semibold text-[#555]">{label}</span>
     <div className="mt-1">{children}</div></label>;
 
-function Modal({ title, onClose, children }: { title: string; onClose: () => void;
-  children: React.ReactNode }) {
-  return <div className="fixed inset-0 z-30 bg-black/45 grid place-items-center p-4"
-    role="dialog" aria-modal="true" aria-label={title}>
-    <div className="bg-white rounded-[20px] w-full max-w-2xl max-h-[92dvh] overflow-y-auto p-5 sm:p-6">
-      <div className="flex items-center justify-between mb-4">
-        <h2 className="text-lg font-semibold">{title}</h2>
-        <button onClick={onClose} aria-label="Close" className="p-1 hover:bg-[#F0F2F1] rounded-full">
-          <X size={20} /></button>
-      </div>{children}
-    </div></div>;
-}
 
 export default function EmailPage() {
   const { businessId, me } = useAuth();
@@ -318,9 +306,8 @@ function SequenceForm({ businessId, initial, accounts, onClose }: {
     <Field label="A/B subject B (optional)"><input className="input" value={step.subject_b}
       onChange={e => setStep(stepIndex, { subject_b: e.target.value })} /></Field>
   </div>;
-  return createPortal(<div className="fixed inset-0 z-40 bg-white flex flex-col"
-    role="dialog" aria-modal="true"
-    aria-label={initial ? "Edit sequence" : "New sequence"}>
+  return <FullScreenOverlay onClose={onClose}
+    label={initial ? "Edit sequence" : "New sequence"}>
     <div className="flex items-center gap-2 px-3 sm:px-4 h-14 shrink-0 bg-white border-b border-[#E5E7EB]">
       <button type="button" className="btn-ghost text-sm !px-2.5 shrink-0"
         onClick={onClose} aria-label="Back to sequences">
@@ -406,7 +393,7 @@ function SequenceForm({ businessId, initial, accounts, onClose }: {
           purpose="campaign" />
       </main>
     </div>
-  </div>, document.body);
+  </FullScreenOverlay>;
 }
 
 function EnrollForm({ businessId, sequence, onClose }: {

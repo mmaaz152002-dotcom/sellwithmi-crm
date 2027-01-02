@@ -1,3 +1,4 @@
+import { Overlay } from "./Modal";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -369,9 +370,8 @@ function BulkDialog(props: {
         {options.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
       </select></label>);
 
-  return <div className="fixed inset-0 z-40 bg-black/45 grid place-items-center p-4"
-    role="dialog" aria-modal="true" aria-label={DIALOG_TITLES[kind]}>
-    <div className="bg-white rounded-[20px] w-full max-w-md max-h-[90dvh] overflow-y-auto p-6">
+  return <Overlay label={DIALOG_TITLES[kind]} onClose={props.onClose}
+      panelClassName="bg-white rounded-[20px] w-full max-w-md max-h-[92dvh] overflow-y-auto p-6 shadow-[0_12px_32px_rgba(15,23,42,.18)]">
       <div className="flex items-center justify-between mb-1">
         <h2 className="text-lg font-semibold flex items-center gap-2">
           {kind === "delete" && <Trash2 size={18} className="text-[#B91C1C]" />}
@@ -500,6 +500,5 @@ function BulkDialog(props: {
             : kind === "delete" ? `Delete ${selectionCount}`
             : `Apply to ${selectionCount}`}</button>
       </div>
-    </div>
-  </div>;
+  </Overlay>;
 }

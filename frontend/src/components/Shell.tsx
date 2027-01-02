@@ -1,3 +1,4 @@
+import { Overlay } from "./Modal";
 import { NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
 import { Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { useIsFetching } from "@tanstack/react-query";
@@ -315,11 +316,10 @@ export default function Shell() {
           onClick={() => setMore(true)}>
           <Ellipsis size={20} aria-hidden />More</button>
       </nav>
-      {more && <div className="md:hidden fixed inset-0 z-30 bg-black/40"
-                    role="dialog" aria-modal="true" aria-label="More navigation"
-                    onClick={() => setMore(false)}>
-        <nav className="absolute bottom-0 inset-x-0 max-h-[85dvh] overflow-y-auto bg-[#2E2E2E] text-[#E8E8E8] rounded-t-3xl p-4"
-             onClick={(e) => e.stopPropagation()}>
+      {more && <Overlay label="More navigation" align="bottom"
+                    onClose={() => setMore(false)}
+                    panelClassName="w-full md:hidden">
+        <nav className="max-h-[85dvh] overflow-y-auto bg-[#2E2E2E] text-[#E8E8E8] rounded-t-3xl p-4">
           {grouped.map(({ group, items }) => (
             <div key={group} className="mb-3">
               <p className="px-1 pb-1.5 text-[11px] font-semibold uppercase
@@ -339,7 +339,7 @@ export default function Shell() {
             className="flex w-full items-center justify-center gap-2 rounded-xl px-2 py-3 text-xs hover:bg-[#3D3D3D]">
             <LogOut size={20} aria-hidden />Log out</button>
         </nav>
-      </div>}
+      </Overlay>}
       {notice && <div role="status"
           className="fixed bottom-20 md:bottom-4 left-4 right-4 sm:right-auto z-40 card shadow-lg px-4 py-3 text-sm max-w-sm">
           {notice}

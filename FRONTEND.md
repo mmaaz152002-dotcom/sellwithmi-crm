@@ -128,10 +128,16 @@ Define once as CSS variables + Tailwind theme. Never hard-code hex in components
 - Badges: 12/500, height 22–24, padding 8, pill, muted bg + strong text.
   Active/won green, pending amber, failed/lost/overdue red, in-progress blue,
   draft/archived neutral. Same status = same color everywhere.
-- Modals 400/480/640/800px, radius 16, padding 24, max-height 90dvh, internal
-  scroll; drawers 480 (large 640, full-width mobile) for record detail/edit;
-  dropdowns min-width 180, item 32–36. No modal-in-modal. Focus trap, Escape
-  where safe, restore focus, accessible primitives.
+- Modals/drawers/dialogs: ONLY via `components/Modal.tsx`
+  (Modal/Drawer/Overlay/ConfirmDialog/FullScreenOverlay/Portal), which
+  portals to `<body>`. Never hand-roll a `fixed inset-0` backdrop in a
+  page: `.page-enter`'s transform traps fixed descendants in the content
+  column, producing partial gray backdrop blocks (2027-01-02 bug).
+  Shared overlay = full-viewport charcoal/50 + blur backdrop above
+  sidebar/header, scroll lock, Escape/backdrop close (topmost only),
+  focus trap + restore, sticky header/footer, internal scroll,
+  max-height 92dvh; widths sm/base/md/lg/xl/2xl; drawers 560 (large 640,
+  full-width mobile). Dropdowns min-width 180, item 32–36.
 
 ## 6. CRM screens (app-specific)
 

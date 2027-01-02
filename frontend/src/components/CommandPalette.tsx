@@ -1,3 +1,4 @@
+import { Overlay } from "./Modal";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
@@ -131,11 +132,8 @@ export default function CommandPalette({ open, onClose }:
   if (!open) return null;
   let lastGroup = "";
   return (
-    <div className="fixed inset-0 z-50 bg-black/40 p-4 pt-[10vh]"
-         role="dialog" aria-modal="true" aria-label="Global search"
-         onClick={onClose}>
-      <div className="card max-w-xl mx-auto shadow-xl overflow-hidden"
-           onClick={(e) => e.stopPropagation()}>
+    <Overlay label="Global search" align="top" zIndex={100} onClose={onClose}
+        panelClassName="card w-full max-w-xl shadow-xl overflow-hidden">
         <div className="flex items-center gap-2 px-4 py-3 border-b border-[#E5E7EB]">
           <Search size={18} className="text-[#777]" aria-hidden />
           <input ref={inputRef} value={q} onChange={(e) => setQ(e.target.value)}
@@ -187,6 +185,5 @@ export default function CommandPalette({ open, onClose }:
         </div>
         <p className="px-4 py-2 text-xs text-[#777] border-t border-[#E5E7EB]">
           ↑↓ navigate · Enter open · results only from businesses you can access</p>
-      </div>
-    </div>);
+    </Overlay>);
 }

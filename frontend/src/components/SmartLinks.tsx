@@ -1,3 +1,4 @@
+import { Modal as SharedModal } from "./Modal";
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -274,18 +275,9 @@ export function SmartLinksTab({ businessId }: { businessId: string }) {
 }
 
 /* ------------------------------------------------------------ form */
-function Modal({ title, onClose, children }: { title: string;
-  onClose: () => void; children: React.ReactNode }) {
-  return <div className="fixed inset-0 z-30 bg-black/45 grid place-items-center p-3 sm:p-4"
-    role="dialog" aria-modal="true" aria-label={title}>
-    <div className="bg-white rounded-[20px] w-full max-w-3xl max-h-[92dvh] overflow-y-auto p-5 sm:p-6">
-      <div className="flex items-center justify-between mb-4">
-        <h2 className="text-lg font-semibold">{title}</h2>
-        <button type="button" onClick={onClose} aria-label="Close"
-          className="p-1 hover:bg-[#F0F2F1] rounded-full">
-          <X size={20} /></button>
-      </div>{children}
-    </div></div>;
+function Modal(props: { title: string; onClose: () => void;
+  children: React.ReactNode }) {
+  return <SharedModal {...props} size="lg" />;
 }
 
 function usePickers(businessId: string) {

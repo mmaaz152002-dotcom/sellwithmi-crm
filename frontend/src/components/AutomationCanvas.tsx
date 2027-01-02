@@ -5,6 +5,7 @@
  * Click a node for its config drawer (real form fields, no raw JSON).
  * Edits autosave as draft (debounced PATCH, status never auto-changed);
  * Publish validates first and pins errors to nodes. */
+import { FullScreenOverlay } from "./Modal";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -453,8 +454,8 @@ function CanvasInner({ businessId, automation, onClose }: { businessId: string;
   };
   useEffect(() => { if (!emailPanel) setPanelExpanded(false); }, [emailPanel]);
 
-  return <div className="fixed inset-0 z-40 bg-[#F7F7F7] flex flex-col" role="dialog"
-      aria-label="Automation builder">
+  return <FullScreenOverlay label="Automation builder"
+      onClose={() => void close()} panelClassName="bg-[#F7F7F7]">
     <header className="flex flex-wrap items-center gap-1.5 px-3 py-2 sm:gap-2 sm:px-4
         bg-white border-b border-[#E5E7EB]">
       <button className="btn-ghost !px-2.5" onClick={() => void close()}
@@ -616,7 +617,7 @@ function CanvasInner({ businessId, automation, onClose }: { businessId: string;
         </div>
       </aside>}
     </div>
-  </div>;
+  </FullScreenOverlay>;
 }
 
 const PALETTE = ACTION_GROUPS;

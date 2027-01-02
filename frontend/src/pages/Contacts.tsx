@@ -1,3 +1,4 @@
+import { Modal } from "../components/Modal";
 import { PageSkeleton, TableSkeleton, SkeletonBlock } from "../components/PageLoading";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
@@ -35,15 +36,6 @@ const LIFECYCLES = ["lead", "mql", "sql", "opportunity", "customer", "churned", 
 const badge = (s: string) => s === "customer" ? "bg-[#E3FAF5] text-[#007A38]" :
   s === "churned" ? "bg-[#FEE2E2] text-[#B91C1C]" : s === "opportunity" ? "bg-[#FEF3C7] text-[#92400E]" : "bg-[#F0F2F1] text-[#555]";
 
-function Modal({ title, onClose, children }: { title: string; onClose: () => void; children: React.ReactNode }) {
-  return <div className="fixed inset-0 z-30 bg-black/45 grid place-items-center p-4" role="dialog" aria-modal="true" aria-label={title}>
-    <div className="bg-white rounded-[20px] w-full max-w-2xl max-h-[90dvh] overflow-y-auto p-6">
-      <div className="flex items-center justify-between mb-4">
-        <h2 className="text-lg font-semibold">{title}</h2>
-        <button onClick={onClose} aria-label="Close" className="p-1 hover:bg-[#F0F2F1] rounded-full"><X size={20} /></button>
-      </div>{children}
-    </div></div>;
-}
 function Field({ label, children }: { label: string; children: React.ReactNode }) {
   return <label className="block"><span className="block text-[13px] font-medium mb-1.5">{label}</span>{children}</label>;
 }

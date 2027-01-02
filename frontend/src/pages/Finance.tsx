@@ -1,3 +1,4 @@
+import { Modal } from "../components/Modal";
 import { CardGridSkeleton, TableSkeletonRows } from "../components/PageLoading";
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -85,18 +86,6 @@ export const Badge = ({ status }: { status: string }) =>
   <span className={`px-2.5 py-1 rounded-full text-xs font-semibold capitalize ${statusBadge(status)}`}>
     {status.replaceAll("_", " ")}</span>;
 
-function Modal({ title, onClose, children }: {
-  title: string; onClose: () => void; children: React.ReactNode }) {
-  return <div className="fixed inset-0 z-30 bg-black/45 grid place-items-center p-4"
-    role="dialog" aria-modal="true" aria-label={title}>
-    <div className="bg-white rounded-[20px] w-full max-w-2xl max-h-[90dvh] overflow-y-auto p-6">
-      <div className="flex items-center justify-between mb-4">
-        <h2 className="text-lg font-semibold">{title}</h2>
-        <button onClick={onClose} aria-label="Close"
-          className="p-1 hover:bg-[#F0F2F1] rounded-full"><X size={20} /></button>
-      </div>{children}
-    </div></div>;
-}
 function Field({ label, children }: { label: string; children: React.ReactNode }) {
   return <label className="block">
     <span className="block text-[13px] font-medium mb-1.5">{label}</span>{children}</label>;

@@ -1,3 +1,4 @@
+import { Drawer, Modal as SharedModal, Portal } from "../components/Modal";
 import { BoardSkeleton, CardGridSkeleton, TableSkeleton, SkeletonBlock } from "../components/PageLoading";
 import { useEffect, useMemo, useState } from "react";
 import { useSearchParams } from "react-router-dom";
@@ -49,14 +50,9 @@ export const money = (minor: number, currency = "EUR") =>
 const initials = (name?: string) => (name || "?").split(" ").map(w => w[0]).slice(0, 2).join("").toUpperCase();
 const STAGE_COLORS = ["#9CA3AF", "#3B82F6", "#06B6D4", "#F59E0B", "#8B5CF6", "#14B8A6", "#00B14F", "#DC2626", "#EC4899", "#6366F1"];
 
-function Modal({ title, onClose, children, wide }: { title: string; onClose: () => void;
+function Modal(props: { title: string; onClose: () => void;
   children: React.ReactNode; wide?: boolean }) {
-  return <div className="fixed inset-0 z-30 bg-black/45 grid place-items-center p-4" role="dialog" aria-modal="true" aria-label={title}>
-    <div className={`bg-white rounded-[20px] w-full ${wide ? "max-w-3xl" : "max-w-lg"} max-h-[90dvh] overflow-y-auto p-6`}>
-      <div className="flex items-center justify-between mb-4">
-        <h2 className="text-lg font-semibold">{title}</h2>
-        <button onClick={onClose} aria-label="Close" className="p-1 hover:bg-[#F0F2F1] rounded-full"><X size={20} /></button>
-      </div>{children}</div></div>;
+  return <SharedModal {...props} size={props.wide ? "lg" : "base"} />;
 }
 function Field({ label, children }: { label: string; children: React.ReactNode }) {
   return <label className="block"><span className="block text-[13px] font-medium mb-1.5">{label}</span>{children}</label>;
@@ -465,8 +461,8 @@ function DealDrawer({ businessId, dealId, pipeline, onClose }: { businessId: str
       api.post(`/api/v1/businesses/${businessId}/deals/${dealId}/activities/${id}/complete`),
     onSuccess: invalidate });
   const d = deal.data;
-  return <div className="fixed inset-0 z-30 bg-black/45" role="dialog" aria-modal="true" aria-label="Deal detail">
-    <div className="absolute right-0 top-0 h-full w-full sm:w-[560px] bg-white overflow-y-auto p-6">
+  return <Drawer label="Deal detail" onClose={onClose}>
+    <div className="flex-1 min-h-0 overflow-y-auto p-6">
       <div className="flex items-start justify-between gap-3 mb-4">
         <div><h2 className="text-lg font-semibold">{d?.title || "Loading…"}</h2>
           {d && <div className="text-sm text-[#555]">{[d.company_name, d.contact_name].filter(Boolean).join(" · ")}</div>}</div>
@@ -603,7 +599,7 @@ function DealDrawer({ businessId, dealId, pipeline, onClose }: { businessId: str
         targetStageId={wonStage.id} targetStageName={wonStage.name}
         onClose={() => setWonStage(null)} onDone={() => setWonStage(null)} />}
     </div>
-  </div>;
+  </Drawer>;
 }
 
 function DealCard({ deal, onOpen, selected, onToggleSelect }: { deal: Deal;
@@ -776,6 +772,9 @@ export default function PipelinePage() {
   const [bulkDate, setBulkDate] = useState(todayInput());
   const [bulkMsg, setBulkMsg] = useState("");
   const [showCreate, setShowCreate] = useState(params.get("new") === "1");
+  // Header/palette navigate to ?new=1 while already on this page.
+  useEffect(() => { if (params.get("new") === "1") setShowCreate(true); },
+    [params]);
   const [showStages, setShowStages] = useState(false);
   const [openDealId, setOpenDealId] = useState<string | null>(params.get("deal_id"));
   const [lostDrop, setLostDrop] = useState<{ deal: Deal; stageId: string } | null>(null);
@@ -1027,7 +1026,7 @@ export default function PipelinePage() {
       targetStageId={wonDrop.stage.id} targetStageName={wonDrop.stage.name}
       onClose={() => setWonDrop(null)}
       onDone={() => { setWonDrop(null); setExtraDeals({}); setStagePages({}); }} />}
-    {selectedIds.size > 0 && <div role="region" aria-label="Bulk payment actions"
+    {selectedIds.size > 0 && <Portal><div role="region" aria-label="Bulk payment actions"
       className="fixed bottom-20 md:bottom-4 left-1/2 -translate-x-1/2 z-20 flex flex-wrap items-center gap-2 bg-white border border-[#E5E7EB] rounded-[24px] md:rounded-full shadow-[0_12px_32px_rgba(15,23,42,.12)] px-4 py-2.5 max-w-[calc(100vw-2rem)]">
       <span className="text-sm font-semibold whitespace-nowrap">
         {selectedIds.size} won deal{selectedIds.size === 1 ? "" : "s"} selected</span>
@@ -1043,7 +1042,7 @@ export default function PipelinePage() {
         {bulkMarkPaid.isPending ? "Marking…" : "Mark paid"}</button>
       <button className="btn-ghost text-sm" onClick={() => setSelectedIds(new Set())}>
         Clear</button>
-    </div>}
+    </div></Portal>}
   </div>;
 }
 

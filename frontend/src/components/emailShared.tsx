@@ -1,3 +1,4 @@
+import { Modal as SharedModal } from "./Modal";
 import { useEffect, useState } from "react";
 import { Check, Copy, X } from "lucide-react";
 import type {
@@ -89,24 +90,9 @@ export const Field = ({ label, children, hint, error }:
       : hint && <span className="block text-xs text-[#777] mt-1">{hint}</span>}
   </label>;
 
-export function Modal({ title, onClose, children, wide }:
-  { title: string; onClose: () => void; children: React.ReactNode;
-    wide?: boolean }) {
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
-  return <div className="fixed inset-0 z-30 bg-black/45 grid place-items-center p-3 sm:p-4"
-    role="dialog" aria-modal="true" aria-label={title}>
-    <div className={`bg-white rounded-[20px] w-full ${wide ? "max-w-3xl" : "max-w-xl"} max-h-[92dvh] overflow-y-auto p-4 sm:p-6`}>
-      <div className="flex items-center justify-between gap-3 mb-4">
-        <h2 className="text-lg font-semibold">{title}</h2>
-        <button onClick={onClose} aria-label="Close"
-          className="p-1.5 hover:bg-[#F0F2F1] rounded-full shrink-0">
-          <X size={20} /></button>
-      </div>{children}
-    </div></div>;
+export function Modal(props: { title: string; onClose: () => void;
+  children: React.ReactNode; wide?: boolean }) {
+  return <SharedModal {...props} size={props.wide ? "lg" : "base"} />;
 }
 
 export function CopyButton({ text, label = "Copy" }:
