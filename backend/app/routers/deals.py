@@ -19,6 +19,9 @@ from ..models import (Business, Company, ContactBusiness, Deal, DealActivity, De
                       Membership, Pipeline, PipelineStage, Product, Tag, TimelineEvent, User)
 from .contacts import _like_pattern, check_company, check_owner, event, get_cb
 from ..pagination import envelope, page_params, paginate_query
+from ..deal_payments import (DealPaymentError, due_minor, normalize_status,
+                             paid_minor, paid_minor_map, reverse_deal_payment,
+                             set_deal_payment, sync_deal_payment_status)
 from ..automation_service import emit_event
 
 router = APIRouter(tags=["deals"])
@@ -148,6 +151,11 @@ class DealIn(BaseModel):
     next_action_date: datetime | None = None
     tag_ids: list[str] = Field(default_factory=list, max_length=100)
     line_items: list[LineItemIn] = Field(default_factory=list, max_length=100)
+    # Won-deal payment (applied only when created in a Won stage).
+    payment_status: str | None = None
+    payment_amount_minor: int | None = Field(default=None, ge=0, le=10**12)
+    payment_paid_at: datetime | None = None
+    payment_method: str | None = Field(default=None, max_length=30)
 
 
 class DealPatch(BaseModel):
@@ -179,6 +187,61 @@ class MoveIn(BaseModel):
     stage_id: str
     exit: ExitIn | None = None
     won_reason: str | None = Field(default=None, max_length=500)
+    # Won-deal payment, applied when the target stage is Won
+    # (default: unpaid). amount is the total paid toward the deal.
+    payment_status: str | None = None
+    payment_amount_minor: int | None = Field(default=None, ge=0, le=10**12)
+    payment_paid_at: datetime | None = None
+    payment_method: str | None = Field(default=None, max_length=30)
+
+
+class PaymentStatusIn(BaseModel):
+    # Accept both the short and the deal-field names.
+    status: str | None = None
+    payment_status: str | None = None
+    amount_minor: int | None = Field(default=None, ge=0, le=10**12)
+    payment_amount_minor: int | None = Field(default=None, ge=0, le=10**12)
+    paid_at: datetime | None = None
+    payment_paid_at: datetime | None = None
+    method: str | None = Field(default=None, max_length=30)
+    payment_method: str | None = Field(default=None, max_length=30)
+
+
+class BulkPaymentStatusIn(PaymentStatusIn):
+    deal_ids: list[str] = Field(min_length=1, max_length=500)
+
+
+def _payment_fields(payload) -> dict:
+    """Normalize a payment payload (MoveIn/DealIn/PaymentStatusIn)."""
+    return {
+        "status": getattr(payload, "payment_status", None)
+                  or getattr(payload, "status", None),
+        "amount_minor": (payload.payment_amount_minor
+                         if getattr(payload, "payment_amount_minor", None) is not None
+                         else getattr(payload, "amount_minor", None)),
+        "paid_at": (getattr(payload, "payment_paid_at", None)
+                    or getattr(payload, "paid_at", None)),
+        "method": (getattr(payload, "payment_method", None)
+                   or getattr(payload, "method", None)),
+    }
+
+
+def _apply_payment_payload(db, deal, actor_id, payload) -> dict | None:
+    """Apply an optional won-deal payment payload; None when absent
+    (deal simply stays unpaid). Raises HTTP 422 on invalid input."""
+    fields = _payment_fields(payload)
+    if not fields["status"]:
+        if any(v is not None for v in fields.values()):
+            raise HTTPException(
+                422, "payment_status is required with payment amount/date/method")
+        return None
+    try:
+        return set_deal_payment(db, deal, actor_id, fields["status"],
+                                amount_minor=fields["amount_minor"],
+                                paid_at=aware(fields["paid_at"]),
+                                method=fields["method"])
+    except DealPaymentError as exc:
+        raise HTTPException(422, str(exc))
 
 
 class ReopenIn(BaseModel):
@@ -331,7 +394,8 @@ def _deal_context(db, deals):
                .order_by(DealLineItem.sort_order).all()):
         items[it.deal_id].append(it)
     return {"cbs": cbs, "companies": companies, "owners": owners,
-            "stages": stages, "tags": tags, "items": items}
+            "stages": stages, "tags": tags, "items": items,
+            "paid_minor": paid_minor_map(db, deals)}
 
 
 def serialize_deals(db, deals):
@@ -355,6 +419,9 @@ def serialize_deal(db, d: Deal, detail: bool = False, ctx=None) -> dict:
         owner = db.get(User, d.owner_user_id) if d.owner_user_id else None
         stage = db.get(PipelineStage, d.stage_id)
     contact = cb.contact if cb else None
+    _due_minor = due_minor(d, items)
+    _paid_minor = (ctx["paid_minor"].get(d.id, 0) if ctx is not None
+                   else paid_minor(db, d))
     entered = aware(d.stage_entered_at) or now()
     days = max(0, (now() - entered).days)
     tags = (ctx["tags"].get(d.id, []) if ctx is not None else
@@ -381,6 +448,13 @@ def serialize_deal(db, d: Deal, detail: bool = False, ctx=None) -> dict:
         "is_stale": bool(stage and stage.stale_after_days and days > stage.stale_after_days and d.status == "open"),
         "won_at": aware(d.won_at).isoformat() if d.won_at else None,
         "won_reason": d.won_reason, "subscription_status": d.subscription_status,
+        "payment_status": getattr(d, "payment_status", None) or "unpaid",
+        "payment_method": getattr(d, "payment_method", None),
+        "paid_at": aware(d.paid_at).isoformat() if getattr(d, "paid_at", None) else None,
+        "amount_due_minor": _due_minor,
+        "amount_paid_minor": _paid_minor,
+        "amount_outstanding_minor": (max(0, _due_minor - _paid_minor)
+                                     if d.status == "won" else 0),
         "project_status": d.project_status, "exit_category": d.exit_category,
         "exit_note": d.exit_note,
         "tags": tags,
@@ -487,6 +561,11 @@ def resolve_exit_reason(db, business_id, payload: ExitIn):
 
 def apply_exit(db, deal, payload: ExitIn, actor_id, from_stage=None):
     reason, category = resolve_exit_reason(db, deal.business_id, payload)
+    if deal.status == "won":
+        # Leaving Won via lost/disqualified/archived/deleted reverses any
+        # won-deal payment (void + cancel subscriptions) first.
+        reverse_deal_payment(db, deal, actor_id,
+                             reason=f"Deal {payload.exit_type}")
     stage = from_stage or db.get(PipelineStage, deal.stage_id)
     db.add(DealExit(business_id=deal.business_id, deal_id=deal.id, exit_type=payload.exit_type,
                     exit_stage_id=stage.id if stage else deal.stage_id, exit_stage_name=stage.name if stage else None,
@@ -518,6 +597,7 @@ def apply_exit(db, deal, payload: ExitIn, actor_id, from_stage=None):
 
 def apply_won(db, deal, actor_id, won_reason=None):
     deal.status = "won"
+    deal.payment_status = getattr(deal, "payment_status", None) or "unpaid"
     deal.won_at = now()
     deal.probability = 100
     if won_reason:
@@ -527,6 +607,10 @@ def apply_won(db, deal, actor_id, won_reason=None):
         deal.subscription_status = "pending_setup"
     deal.project_status = "pending_setup"
     timeline(db, deal, actor_id, "deal_won", f"Deal won: {deal.title}")
+    # Money already collected via a deal invoice (e.g. re-won after a
+    # reopen) immediately reflects in payment_status; a fresh won deal
+    # stays unpaid and no payment is created here.
+    sync_deal_payment_status(db, deal, actor_id)
     audit(db, business_id=deal.business_id, actor_id=actor_id, action="deal.won",
           entity_type="deal", entity_id=deal.id)
     db.flush()
@@ -707,6 +791,10 @@ def delete_stage(business_id: str, pipeline_id: str, stage_id: str,
             d.stage_id = target.id; d.stage_entered_at = now()
             if target.is_won and d.status == "open":
                 apply_won(db, d, user.id)
+            elif not target.is_won and d.status == "won":
+                reverse_deal_payment(db, d, user.id,
+                                     reason="Deal moved out of Won")
+                d.status = "open"; d.won_at = None
     db.delete(s)
     audit(db, business_id=business_id, actor_id=user.id, action="pipeline.stage_deleted",
           entity_type="pipeline", entity_id=p.id, details={"stage": s.name, "moved": len(deals)})
@@ -760,7 +848,9 @@ def delete_exit_reason(business_id: str, reason_id: str,
 # ---------- deals ----------
 def deal_query(db, business_id, pipeline_id=None, status=None, owner_user_id=None,
                search=None, overdue=False, contact_business_id=None, company_id=None,
-               source=None, product_id=None, stage_id=None):
+               source=None, product_id=None, stage_id=None, payment_status=None):
+    """payment_status: unpaid|partial|paid (exact), won_unpaid (won +
+    unpaid only), outstanding (won + unpaid/partial)."""
     q = db.query(Deal).filter_by(business_id=business_id).filter(Deal.deleted_at.is_(None))
     if pipeline_id:
         q = q.filter(Deal.pipeline_id == pipeline_id)
@@ -768,6 +858,21 @@ def deal_query(db, business_id, pipeline_id=None, status=None, owner_user_id=Non
         q = q.filter(Deal.stage_id == stage_id)
     if status:
         q = q.filter(Deal.status == status)
+    if payment_status:
+        value = payment_status.strip().lower()
+        if value == "won_unpaid":
+            q = q.filter(Deal.status == "won",
+                         Deal.payment_status == "unpaid")
+        elif value == "outstanding":
+            q = q.filter(Deal.status == "won",
+                         Deal.payment_status != "paid")
+        else:
+            try:
+                q = q.filter(Deal.payment_status == normalize_status(value))
+            except DealPaymentError:
+                raise HTTPException(
+                    422, "payment_status must be unpaid, partial, paid, "
+                         "won_unpaid or outstanding")
     if owner_user_id:
         q = q.filter(Deal.owner_user_id == owner_user_id)
     if contact_business_id:
@@ -797,12 +902,14 @@ def list_deals(business_id: str, pipeline_id: str | None = None, status: str | N
                overdue: bool = False, contact_business_id: str | None = None,
                company_id: str | None = None, source: str | None = None,
                product_id: str | None = None, stage_id: str | None = None,
+               payment_status: str | None = None,
                page: int = Query(default=1, ge=1), page_size: int = Query(default=25),
                m: Membership = Depends(require_permission("deals.view")),
                db: Session = Depends(get_db)):
     page, page_size = page_params(page, page_size)
     q = deal_query(db, business_id, pipeline_id, status, owner_user_id, search, overdue,
-                   contact_business_id, company_id, source, product_id, stage_id)
+                   contact_business_id, company_id, source, product_id, stage_id,
+                   payment_status=payment_status)
     rows, total = paginate_query(
         q.order_by(Deal.updated_at.desc(), Deal.id), page, page_size)
     return envelope(serialize_deals(db, rows), total, page, page_size)
@@ -812,6 +919,7 @@ def list_deals(business_id: str, pipeline_id: str | None = None, status: str | N
 def board(business_id: str, pipeline_id: str, owner_user_id: str | None = None,
           search: str | None = None, overdue: bool = False, source: str | None = None,
           product_id: str | None = None, stage_id: str | None = None,
+          payment_status: str | None = None,
           page: int = Query(default=1, ge=1), page_size: int = Query(default=25),
           m: Membership = Depends(require_permission("deals.view")),
           db: Session = Depends(get_db)):
@@ -825,7 +933,7 @@ def board(business_id: str, pipeline_id: str, owner_user_id: str | None = None,
         raise HTTPException(404, "Stage not found")
     base = deal_query(db, business_id, pipeline_id=p.id, owner_user_id=owner_user_id,
                       search=search, overdue=overdue, source=source,
-                      product_id=product_id)
+                      product_id=product_id, payment_status=payment_status)
     # Full-stage totals from lightweight line-item columns (no card
     # serialization for deals outside the requested page).
     totals: dict[str, dict] = {s.id: {"count": 0, "mrr_minor": 0, "one_time_minor": 0}
@@ -856,7 +964,8 @@ def board(business_id: str, pipeline_id: str, owner_user_id: str | None = None,
     for s in stages:
         rows = (deal_query(db, business_id, pipeline_id=p.id, stage_id=s.id,
                            owner_user_id=owner_user_id, search=search,
-                           overdue=overdue, source=source, product_id=product_id)
+                           overdue=overdue, source=source, product_id=product_id,
+                           payment_status=payment_status)
                 .order_by(Deal.created_at, Deal.id)
                 .offset((page - 1) * page_size).limit(page_size).all())
         total = totals[s.id]["count"]
@@ -903,6 +1012,10 @@ def create_deal(business_id: str, payload: DealIn,
                event_key=f"deal_created:{d.id}", actor_id=user.id)
     if stage.is_won:
         apply_won(db, d, user.id)
+        _apply_payment_payload(db, d, user.id, payload)
+    elif _payment_fields(payload)["status"] not in (None, "unpaid"):
+        raise HTTPException(
+            422, "payment_status can only be set on a won deal")
     elif stage.is_lost:
         raise HTTPException(422, "Create the deal in an open stage, then mark it lost with a reason")
     db.commit(); db.refresh(d)
@@ -937,6 +1050,10 @@ def patch_deal(business_id: str, deal_id: str, payload: DealPatch,
             db, business_id, d.currency, [LineItemIn(**li) for li in line_items])
     if tag_ids is not None:
         set_deal_tags(db, business_id, d, tag_ids)
+    if d.status == "won" and line_items is not None:
+        # Due changed: payment status follows the real paid amount.
+        db.flush()
+        sync_deal_payment_status(db, d, user.id)
     timeline(db, d, user.id, "deal_updated", f"Deal updated: {d.title}")
     db.commit(); db.refresh(d)
     return serialize_deal(db, d, detail=True)
@@ -950,6 +1067,12 @@ def move_deal(business_id: str, deal_id: str, payload: MoveIn,
     target = get_stage(db, business_id, d.pipeline_id, payload.stage_id)
     current = db.get(PipelineStage, d.stage_id)
     if target.id == d.stage_id:
+        if _payment_fields(payload)["status"]:
+            if d.status != "won":
+                raise HTTPException(
+                    422, "payment_status can only be set on a won deal")
+            _apply_payment_payload(db, d, user.id, payload)
+            db.commit(); db.refresh(d)
         return serialize_deal(db, d, detail=True)
     if target.is_lost and not payload.exit:
         raise HTTPException(422, "Moving to a lost stage requires an exit reason")
@@ -969,14 +1092,95 @@ def move_deal(business_id: str, deal_id: str, payload: MoveIn,
                actor_id=user.id)
     if target.is_won:
         apply_won(db, d, user.id, payload.won_reason)
+        _apply_payment_payload(db, d, user.id, payload)
     elif target.is_lost:
         exit_payload = payload.exit or ExitIn()
         exit_payload.exit_type = "lost"
         apply_exit(db, d, exit_payload, user.id, from_stage=current)
     elif d.status in ("won", "lost", "disqualified", "archived"):
+        if d.status == "won":
+            # Moving out of Won safely reverses the deal payment.
+            reverse_deal_payment(db, d, user.id,
+                                 reason="Deal moved out of Won")
         d.status = "open"; d.won_at = None
     db.commit(); db.refresh(d)
     return serialize_deal(db, d, detail=True)
+
+
+# Permission choice: marking a won deal paid creates finance records, but
+# the workflow owner is sales (deals.edit, no finance.edit), so these
+# endpoints require deals.edit only. Every change is audited with the
+# actor, amounts and voided/created payment ids.
+@router.post("/api/v1/businesses/{business_id}/deals/bulk-payment-status")
+def bulk_deal_payment_status(business_id: str, payload: BulkPaymentStatusIn,
+                             m: Membership = Depends(require_permission("deals.edit")),
+                             user: User = Depends(current_user),
+                             db: Session = Depends(get_db)):
+    """Bulk mark existing won deals paid/unpaid/partial (amount defaults
+    to each deal's amount due for paid). Non-won/missing deals are
+    skipped with a per-deal result; the rest still apply."""
+    fields = _payment_fields(payload)
+    if not fields["status"]:
+        raise HTTPException(422, "payment_status is required")
+    try:
+        normalize_status(fields["status"])
+    except DealPaymentError as exc:
+        raise HTTPException(422, str(exc))
+    results = []
+    seen: set[str] = set()
+    for deal_id in payload.deal_ids:
+        if deal_id in seen:
+            continue
+        seen.add(deal_id)
+        deal = (db.query(Deal).filter_by(id=deal_id, business_id=business_id)
+                .filter(Deal.deleted_at.is_(None)).first())
+        if deal is None:
+            results.append({"deal_id": deal_id, "ok": False,
+                            "error": "Deal not found"})
+            continue
+        if deal.status != "won":
+            results.append({"deal_id": deal_id, "ok": False,
+                            "error": f"Deal is {deal.status}, not won"})
+            continue
+        try:
+            with db.begin_nested():
+                result = set_deal_payment(
+                    db, deal, user.id, fields["status"],
+                    amount_minor=fields["amount_minor"],
+                    paid_at=aware(fields["paid_at"]),
+                    method=fields["method"])
+            results.append({"deal_id": deal_id, "ok": True, **result})
+        except DealPaymentError as exc:
+            results.append({"deal_id": deal_id, "ok": False,
+                            "error": str(exc)})
+    db.commit()
+    return {"results": results,
+            "updated": sum(1 for r in results if r["ok"]),
+            "skipped": sum(1 for r in results if not r["ok"])}
+
+
+@router.post("/api/v1/businesses/{business_id}/deals/{deal_id}/payment-status")
+def deal_payment_status(business_id: str, deal_id: str,
+                        payload: PaymentStatusIn,
+                        m: Membership = Depends(require_permission("deals.edit")),
+                        user: User = Depends(current_user),
+                        db: Session = Depends(get_db)):
+    d = get_deal(db, business_id, deal_id)
+    fields = _payment_fields(payload)
+    if not fields["status"]:
+        raise HTTPException(422, "payment_status is required")
+    try:
+        result = set_deal_payment(db, d, user.id, fields["status"],
+                                  amount_minor=fields["amount_minor"],
+                                  paid_at=aware(fields["paid_at"]),
+                                  method=fields["method"])
+    except DealPaymentError as exc:
+        db.rollback()
+        raise HTTPException(422, str(exc))
+    db.commit(); db.refresh(d)
+    out = serialize_deal(db, d, detail=True)
+    out["payment"] = result
+    return out
 
 
 @router.post("/api/v1/businesses/{business_id}/deals/{deal_id}/exit")
@@ -1016,6 +1220,8 @@ def reopen_deal(business_id: str, deal_id: str, payload: ReopenIn,
               else (open_stages[0] if open_stages else p.stages[0]))
     current = db.get(PipelineStage, d.stage_id)
     record_history(db, d, current, target, user.id, note="Deal reopened")
+    if d.status == "won" or (getattr(d, "payment_status", None) or "unpaid") != "unpaid":
+        reverse_deal_payment(db, d, user.id, reason="Deal reopened")
     d.stage_id = target.id; d.stage_entered_at = now(); d.probability = target.probability
     d.status = "open"; d.deleted_at = None; d.won_at = None
     d.exit_reason_id = None; d.exit_category = None; d.exit_note = None

@@ -905,7 +905,11 @@ def _search_deals(ctx, args):
             _bool(args, "overdue"),
             _str(args, "contact_business_id", 64),
             _str(args, "company_id", 64), _str(args, "source", 120),
-            _str(args, "product_id", 64), _str(args, "stage_id", 64)))
+            _str(args, "product_id", 64), _str(args, "stage_id", 64),
+            payment_status=_enum(
+                args, "payment_status",
+                {"unpaid", "partial", "partially_paid", "paid",
+                 "won_unpaid", "outstanding"})))
     rows, seen = [], set()
     for q in queries:
         for deal in q.order_by(Deal.updated_at.desc(), Deal.id).all():
@@ -988,12 +992,18 @@ _reg("crm_list_pipelines", "deals", "deals.view",
      {**_PAGE, "include_archived": _b("Include archived pipelines.")},
      _list_pipelines)
 _reg("crm_search_deals", "deals", "deals.view",
-     "Filter deals by pipeline/stage/status/owner/company/product/value/"
-     "close date/search.",
+     "Filter deals by pipeline/stage/status/payment_status/owner/"
+     "company/product/value/close date/search. payment_status "
+     "won_unpaid = won + unpaid, outstanding = won + unpaid/partial; "
+     "rows carry payment_status/method/paid_at and amount due/paid/"
+     "outstanding in minor units.",
      {**_PAGE, "search": _s("Title/description/company text."),
       "pipeline_id": _s("Pipeline id."), "stage_id": _s("Stage id."),
       "status": {"type": "string",
                  "enum": ["open", "won", "lost", "disqualified", "archived"]},
+      "payment_status": {"type": "string",
+                         "enum": ["unpaid", "partial", "partially_paid",
+                                  "paid", "won_unpaid", "outstanding"]},
       "owner_user_id": _s("Owner user id."),
       "company_id": _s("Company id."),
       "contact_business_id": _s("Contact-business id."),

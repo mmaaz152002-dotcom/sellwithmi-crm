@@ -18,7 +18,11 @@ export type PipelineT = { id: string; name: string; description?: string; is_def
 export type LineItem = { id?: string; product_id?: string; name: string; quantity: number;
   unit_price_minor: number; currency: string; interval: string; discount_percent: number;
   setup_fee_minor: number; trial_days: number };
+export type PaymentStatus = "unpaid" | "partial" | "paid";
+export type PaymentMethod = "bank" | "cash" | "card" | "other";
 export type Deal = { id: string; business_id: string; pipeline_id: string; stage_id: string;
+  payment_status?: PaymentStatus; payment_method?: string; paid_at?: string;
+  amount_due_minor?: number; amount_paid_minor?: number; amount_outstanding_minor?: number;
   stage_name?: string; contact_business_id?: string; contact_name?: string; company_id?: string;
   company_name?: string; company_role?: string; lead_score?: number; owner_user_id?: string;
   owner_name?: string; title: string; description?: string; status: string; currency: string;
@@ -64,6 +68,180 @@ function ErrorBox({ error }: { error: unknown }) {
 const statusBadge = (s: string) => s === "won" ? "bg-[#E3FAF5] text-[#007A38]"
   : s === "lost" || s === "disqualified" ? "bg-[#FEE2E2] text-[#B91C1C]"
   : s === "archived" ? "bg-[#F0F2F1] text-[#555]" : "bg-[#DBEAFE] text-[#1D4ED8]";
+
+/* ---- Won-deal payment tracking -------------------------------------
+   Backend contract: deal carries payment_status / payment_method /
+   paid_at / amount_{due,paid,outstanding}_minor; payment is recorded
+   via POST .../deals/{id}/payment-status, in bulk via
+   POST .../deals/bulk-payment-status, or inline on the Won move.
+   Fields are optional here so older payloads still render: amounts
+   fall back to one-time + setup + first recurring period (MRR). */
+const PAYMENT_METHODS: { value: PaymentMethod; label: string }[] = [
+  { value: "bank", label: "Bank transfer" }, { value: "cash", label: "Cash" },
+  { value: "card", label: "Card" }, { value: "other", label: "Other" }];
+const paymentMethodLabel = (m?: string) =>
+  PAYMENT_METHODS.find(x => x.value === m)?.label || m || "";
+const dueMinor = (d: Deal) => d.amount_due_minor != null ? d.amount_due_minor
+  : d.one_time_minor + d.setup_fee_minor + d.mrr_minor;
+const paidMinor = (d: Deal) => d.amount_paid_minor ?? 0;
+const outstandingMinor = (d: Deal) => d.amount_outstanding_minor != null
+  ? d.amount_outstanding_minor : Math.max(dueMinor(d) - paidMinor(d), 0);
+const paymentStatusOf = (d: Deal): PaymentStatus => d.payment_status
+  ?? (paidMinor(d) > 0 && outstandingMinor(d) <= 0 ? "paid"
+    : paidMinor(d) > 0 ? "partial" : "unpaid");
+const minorToMajorInput = (minor: number) =>
+  String(Math.round(minor) / 100);
+const parseMajorToMinor = (value: string): number | null => {
+  const n = Number(value.trim().replace(/\s/g, "").replace(",", "."));
+  return value.trim() && Number.isFinite(n) ? Math.round(n * 100) : null;
+};
+const todayInput = () => {
+  const now = new Date();
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}` +
+    `-${String(now.getDate()).padStart(2, "0")}`;
+};
+/* Midday local time so the calendar date survives timezone conversion. */
+const dateInputToIso = (value: string) => new Date(`${value}T12:00:00`).toISOString();
+const paymentValidation = (status: PaymentStatus, amount: string, due: number,
+  currency: string): string | null => {
+  if (status === "unpaid") return null;
+  const minor = parseMajorToMinor(amount);
+  if (minor == null) return "Enter the amount received.";
+  if (status === "partial") {
+    if (due <= 0) return "This deal has nothing due — choose Paid or Unpaid.";
+    if (minor <= 0) return "Partial payment must be more than zero.";
+    if (minor >= due)
+      return `Partial payment must be less than the ${money(due, currency)} due — ` +
+        "choose Paid if the full amount arrived.";
+  }
+  if (status === "paid" && minor < 0) return "Amount cannot be negative.";
+  if (status === "paid" && due > 0 && minor <= 0)
+    return "Enter the amount received, or choose Unpaid.";
+  return null;
+};
+function invalidatePaymentQueries(qc: ReturnType<typeof useQueryClient>) {
+  for (const key of ["deal", "board", "deals", "finance", "ledger-sheet", "analytics"])
+    qc.invalidateQueries({ queryKey: [key] });
+}
+
+export function PaymentBadge({ deal }: { deal: Deal }) {
+  if (deal.status !== "won") return null;
+  const status = paymentStatusOf(deal);
+  if (status === "paid")
+    return <span title={`Paid${deal.paid_at
+        ? ` on ${new Date(deal.paid_at).toLocaleDateString()}` : ""}` +
+        `${deal.payment_method ? ` · ${paymentMethodLabel(deal.payment_method)}` : ""}`}
+      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-[#E3FAF5] text-[#007A38]">
+      <Check size={11} /> Paid</span>;
+  if (status === "partial")
+    return <span title={`${money(outstandingMinor(deal), deal.currency)} still outstanding`}
+      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-[#FEF3C7] text-[#92400E]">
+      Partially paid · {money(paidMinor(deal), deal.currency)} / {money(dueMinor(deal), deal.currency)}</span>;
+  return <span title="Won, but no payment recorded yet"
+    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-[#FFFBEB] text-[#B45309] border border-[#F59E0B]">
+    Unpaid{outstandingMinor(deal) > 0
+      ? ` · ${money(outstandingMinor(deal), deal.currency)}` : ""}</span>;
+}
+
+type PaymentFormState = { status: PaymentStatus; amount: string;
+  date: string; method: PaymentMethod };
+function PaymentFields({ deal, form, setForm, namePrefix }: { deal: Deal;
+  form: PaymentFormState; setForm: (f: PaymentFormState) => void; namePrefix: string }) {
+  const due = dueMinor(deal);
+  const error = paymentValidation(form.status, form.amount, due, deal.currency);
+  const options: { value: PaymentStatus; label: string; hint: string }[] = [
+    { value: "unpaid", label: "Unpaid", hint: "Won, nothing received yet" },
+    { value: "partial", label: "Partially paid", hint: "Part of the amount arrived" },
+    { value: "paid", label: "Paid", hint: "Full amount received" }];
+  return <div className="space-y-4">
+    <div>
+      <span className="block text-[13px] font-medium mb-1.5">Payment status</span>
+      <div className="grid grid-cols-3 gap-2" role="radiogroup" aria-label="Payment status">
+        {options.map(o => <label key={o.value}
+          className={`border rounded-xl px-3 py-2.5 cursor-pointer text-sm ${
+            form.status === o.value
+              ? "border-[#00B14F] bg-[#E3FAF5]" : "border-[#E5E7EB] hover:border-[#C9C9C9]"}`}>
+          <span className="flex items-center gap-1.5 font-semibold">
+            <input type="radio" name={`${namePrefix}-payment-status`} value={o.value}
+              checked={form.status === o.value}
+              onChange={() => setForm({ ...form, status: o.value,
+                /* Paid defaults to the full amount due; partial must be
+                   entered explicitly (never silently the full due). */
+                amount: o.value === "paid" ? minorToMajorInput(due)
+                  : o.value === "partial"
+                    && (parseMajorToMinor(form.amount) ?? 0) >= due && due > 0
+                    ? "" : form.amount })} />
+            {o.label}</span>
+          <span className="block text-xs text-[#555] mt-1">{o.hint}</span>
+        </label>)}
+      </div>
+    </div>
+    <p className="text-sm text-[#555]">Amount due:{" "}
+      <b className="text-[#2E2E2E] tabular-nums">{money(due, deal.currency)}</b>
+      {deal.amount_due_minor == null && due > 0 &&
+        " (one-time + setup + first recurring period)"}</p>
+    <div className="grid sm:grid-cols-3 gap-4">
+      <Field label={`Amount received (${deal.currency})${form.status === "partial" ? " *" : ""}`}>
+        <input type="number" min={0} step="0.01" inputMode="decimal" className="input"
+          disabled={form.status === "unpaid"} value={form.amount}
+          onChange={e => setForm({ ...form, amount: e.target.value })} /></Field>
+      <Field label="Paid date">
+        <input type="date" className="input" disabled={form.status === "unpaid"}
+          value={form.date} onChange={e => setForm({ ...form, date: e.target.value })} /></Field>
+      <Field label="Method">
+        <select className="input" disabled={form.status === "unpaid"} value={form.method}
+          onChange={e => setForm({ ...form, method: e.target.value as PaymentMethod })}>
+          {PAYMENT_METHODS.map(m => <option key={m.value} value={m.value}>{m.label}</option>)}
+        </select></Field>
+    </div>
+    {error && <p className="text-sm text-[#B91C1C]" role="alert">{error}</p>}
+    {!error && form.status === "paid" && due > 0
+      && (parseMajorToMinor(form.amount) ?? 0) < due &&
+      <p className="text-sm text-[#92400E]">Less than the amount due — this will be
+        recorded as partially paid.</p>}
+  </div>;
+}
+const paymentFormValid = (deal: Deal, form: PaymentFormState) =>
+  !paymentValidation(form.status, form.amount, dueMinor(deal), deal.currency)
+  && (form.status === "unpaid" || !!form.date);
+
+/** Moving a deal into a Won stage asks about payment first; cancelling
+    leaves the deal where it was (no move request is sent). */
+function WonModal({ businessId, deal, targetStageId, targetStageName, onClose, onDone }: {
+  businessId: string; deal: Deal; targetStageId: string; targetStageName?: string;
+  onClose: () => void; onDone: () => void }) {
+  const qc = useQueryClient();
+  const [form, setForm] = useState<PaymentFormState>({ status: "unpaid",
+    amount: minorToMajorInput(dueMinor(deal)), date: todayInput(), method: "bank" });
+  const save = useMutation({
+    mutationFn: () => api.post<Deal>(
+      `/api/v1/businesses/${businessId}/deals/${deal.id}/move`, {
+        stage_id: targetStageId,
+        payment_status: form.status,
+        ...(form.status !== "unpaid" ? {
+          payment_amount_minor: parseMajorToMinor(form.amount) ?? undefined,
+          payment_paid_at: dateInputToIso(form.date),
+          payment_method: form.method } : {}),
+      }),
+    onSuccess: () => { invalidatePaymentQueries(qc); onDone(); },
+  });
+  return <Modal title={`Mark won: ${deal.title}`} onClose={onClose}>
+    <form onSubmit={e => { e.preventDefault(); save.mutate(); }} className="space-y-4">
+      <ErrorBox error={save.error} />
+      <p className="text-sm text-[#555]">Moving to{" "}
+        <b className="text-[#2E2E2E]">{targetStageName || "Won"}</b>. Has the client paid?
+        Recording a payment adds it to Finance as collected revenue; you can change
+        this later in the deal.</p>
+      <PaymentFields deal={deal} form={form} setForm={setForm} namePrefix="won" />
+      <div className="flex justify-end gap-2">
+        <button type="button" className="btn-ghost text-sm" onClick={onClose}>Cancel</button>
+        <button className="btn-primary text-sm"
+          disabled={!paymentFormValid(deal, form) || save.isPending}>
+          {save.isPending ? "Saving…" : "Mark won"}</button>
+      </div>
+    </form>
+  </Modal>;
+}
 
 /** Pipeline/contact create: shared DealForm (components/DealForm.tsx),
     submitted to the standard deal endpoint. */
@@ -162,6 +340,87 @@ function DealDescriptionField({ description, saving, onSave }: {
   </div>;
 }
 
+function DealPaymentSection({ businessId, deal, saved, setSaved }: { businessId: string;
+  deal: Deal; saved: string; setSaved: (msg: string) => void }) {
+  const qc = useQueryClient();
+  const status = paymentStatusOf(deal);
+  const [form, setForm] = useState<PaymentFormState>({
+    status,
+    amount: minorToMajorInput(paidMinor(deal) > 0 ? paidMinor(deal) : dueMinor(deal)),
+    date: deal.paid_at ? deal.paid_at.slice(0, 10) : todayInput(),
+    method: PAYMENT_METHODS.some(m => m.value === deal.payment_method)
+      ? deal.payment_method as PaymentMethod : "bank" });
+  const [confirmReverse, setConfirmReverse] = useState(false);
+  const save = useMutation({
+    mutationFn: (body: Record<string, unknown>) => api.post<Deal>(
+      `/api/v1/businesses/${businessId}/deals/${deal.id}/payment-status`, body),
+    onSuccess: (_data, body) => { invalidatePaymentQueries(qc);
+      setConfirmReverse(false);
+      setSaved(body.status === "unpaid" && status !== "unpaid"
+        ? "Reversed to unpaid — the linked payment was voided."
+        : "Payment updated."); },
+  });
+  if (deal.status !== "won")
+    return deal.status === "open"
+      ? <div className="border border-[#E5E7EB] rounded-2xl p-4 text-sm text-[#555]">
+          <span className="font-semibold text-[#2E2E2E]">Payment</span> — tracking starts
+          when this deal is won. Move it to a Won stage to record whether the client
+          has paid.</div>
+      : null;
+  const submit = () => save.mutate({
+    status: form.status,
+    ...(form.status !== "unpaid" ? {
+      amount_minor: parseMajorToMinor(form.amount) ?? undefined,
+      paid_at: dateInputToIso(form.date), method: form.method } : {}),
+  });
+  return <div className="border border-[#E5E7EB] rounded-2xl p-4 space-y-4">
+    <div className="flex flex-wrap items-center gap-2">
+      <h3 className="font-semibold text-sm">Payment</h3>
+      <PaymentBadge deal={deal} />
+      {(deal.payment_method || deal.paid_at) && status !== "unpaid" &&
+        <span className="text-xs text-[#555]">
+          {[paymentMethodLabel(deal.payment_method),
+            deal.paid_at ? new Date(deal.paid_at).toLocaleDateString() : ""]
+            .filter(Boolean).join(" · ")}</span>}
+    </div>
+    <ErrorBox error={save.error} />
+    <div className="grid grid-cols-3 gap-3 text-sm">
+      {([["Due", dueMinor(deal)], ["Paid", paidMinor(deal)],
+        ["Outstanding", outstandingMinor(deal)]] as const).map(([label, minor]) =>
+        <div key={label} className="bg-[#F7F7F7] rounded-xl px-3 py-2.5">
+          <div className="text-xs text-[#777]">{label}</div>
+          <div className={`font-semibold tabular-nums ${
+            label === "Outstanding" && minor > 0 ? "text-[#B45309]" : ""}`}>
+            {money(minor, deal.currency)}</div>
+        </div>)}
+    </div>
+    <PaymentFields deal={deal} form={form} setForm={setForm} namePrefix="drawer" />
+    {saved && <p className="text-sm text-[#007A38]" role="status">{saved}</p>}
+    <div className="flex flex-wrap items-center gap-2">
+      <button className="btn-primary text-sm"
+        disabled={!paymentFormValid(deal, form) || save.isPending}
+        onClick={submit}>{save.isPending ? "Saving…" : "Save payment"}</button>
+      {status !== "unpaid" && !confirmReverse &&
+        <button className="btn-ghost text-sm text-[#B91C1C]"
+          onClick={() => setConfirmReverse(true)}>Reverse to unpaid</button>}
+    </div>
+    {confirmReverse && <div className="bg-[#FEF2F2] border border-[#FEE2E2] rounded-xl p-3.5 text-sm">
+      <p className="text-[#555]">Reverse this deal to <b className="text-[#2E2E2E]">unpaid</b>?
+        The linked payment in Finance will be voided and removed from collected
+        revenue (payments recorded separately, e.g. via an invoice, are not
+        affected). The deal stays won.</p>
+      <div className="flex gap-2 mt-3">
+        <button className="btn-primary text-sm !bg-[#DC2626] hover:!bg-[#B91C1C]"
+          disabled={save.isPending}
+          onClick={() => save.mutate({ status: "unpaid" })}>
+          {save.isPending ? "Reversing…" : "Yes, reverse to unpaid"}</button>
+        <button className="btn-ghost text-sm" onClick={() => setConfirmReverse(false)}>
+          Keep payment</button>
+      </div>
+    </div>}
+  </div>;
+}
+
 function DealDrawer({ businessId, dealId, pipeline, onClose }: { businessId: string;
   dealId: string; pipeline?: PipelineT; onClose: () => void }) {
   const qc = useQueryClient();
@@ -172,6 +431,11 @@ function DealDrawer({ businessId, dealId, pipeline, onClose }: { businessId: str
   const [items, setItems] = useState<LineItem[] | null>(null);
   const [note, setNote] = useState(""); const [activity, setActivity] = useState("");
   const [exitType, setExitType] = useState<string | null>(null);
+  const [wonStage, setWonStage] = useState<Stage | null>(null);
+  /* Kept in the drawer so it survives the payment section remounting
+     with fresh amounts after a save. */
+  const [paymentMsg, setPaymentMsg] = useState("");
+  useEffect(() => { setPaymentMsg(""); }, [dealId]);
   const invalidate = () => { qc.invalidateQueries({ queryKey: ["deal"] });
     qc.invalidateQueries({ queryKey: ["board"] }); qc.invalidateQueries({ queryKey: ["deals"] }); };
   const patch = useMutation({ mutationFn: (body: Record<string, unknown>) =>
@@ -213,6 +477,7 @@ function DealDrawer({ businessId, dealId, pipeline, onClose }: { businessId: str
       {d && <div className="space-y-5">
         <div className="flex flex-wrap gap-2 items-center">
           <span className={`px-2.5 py-1 rounded-full text-xs font-semibold ${statusBadge(d.status)}`}>{d.status}</span>
+          <PaymentBadge deal={d} />
           <span className="px-2.5 py-1 rounded-full text-xs font-semibold bg-[#E3FAF5] text-[#007A38]">
             {money(d.mrr_minor, d.currency)} MRR</span>
           <span className="px-2.5 py-1 rounded-full text-xs font-semibold bg-[#F0F2F1]">
@@ -224,13 +489,19 @@ function DealDrawer({ businessId, dealId, pipeline, onClose }: { businessId: str
           {d.project_status && <span className="text-xs text-[#555]">
             Project: {d.project_status.replace("_", " ")}</span>}
         </div>
+        <DealPaymentSection
+          key={`${d.id}-${d.status}-${paymentStatusOf(d)}-${paidMinor(d)}-` +
+            `${d.paid_at ?? ""}-${d.payment_method ?? ""}`}
+          businessId={businessId} deal={d} saved={paymentMsg} setSaved={setPaymentMsg} />
         <DealDescriptionField key={d.id + (d.description ?? "")} description={d.description}
           saving={patch.isPending}
           onSave={description => patch.mutate({ description })} />
         <div className="grid grid-cols-2 gap-3">
           <Field label="Stage"><select className="input" value={d.stage_id}
             onChange={e => { const s = pipeline?.stages.find(x => x.id === e.target.value);
-              if (s?.is_lost) setExitType("lost"); else move.mutate(e.target.value); }}>
+              if (s?.is_lost) setExitType("lost");
+              else if (s?.is_won && d.status !== "won") setWonStage(s);
+              else move.mutate(e.target.value); }}>
             {pipeline?.stages.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
           </select></Field>
           <Field label="Owner"><select className="input" value={d.owner_user_id || ""}
@@ -328,18 +599,35 @@ function DealDrawer({ businessId, dealId, pipeline, onClose }: { businessId: str
       {exitType && d && <ExitModal businessId={businessId} deal={d} exitType={exitType}
         targetStageId={exitType === "lost" ? pipeline?.stages.find(s => s.is_lost)?.id : undefined}
         onClose={() => setExitType(null)} onDone={() => setExitType(null)} />}
+      {wonStage && d && <WonModal businessId={businessId} deal={d}
+        targetStageId={wonStage.id} targetStageName={wonStage.name}
+        onClose={() => setWonStage(null)} onDone={() => setWonStage(null)} />}
     </div>
   </div>;
 }
 
-function DealCard({ deal, onOpen }: { deal: Deal; onOpen: () => void }) {
+function DealCard({ deal, onOpen, selected, onToggleSelect }: { deal: Deal;
+  onOpen: () => void; selected?: boolean; onToggleSelect?: () => void }) {
   const overdue = deal.next_action_date && deal.status === "open" &&
     new Date(deal.next_action_date) < new Date();
+  const alreadyPaid = deal.status === "won" && paymentStatusOf(deal) === "paid";
   return <div draggable onDragStart={e => e.dataTransfer.setData("text/deal-id", deal.id)}
     onClick={onOpen} role="button" tabIndex={0}
     onKeyDown={e => e.key === "Enter" && onOpen()}
-    className="bg-white border border-[#E5E7EB] rounded-2xl p-3.5 mb-2.5 cursor-grab hover:border-[#00B14F] shadow-[0_1px_2px_rgba(15,23,42,.05)]">
+    className={`bg-white border rounded-2xl p-3.5 mb-2.5 cursor-grab hover:border-[#00B14F] shadow-[0_1px_2px_rgba(15,23,42,.05)] ${
+      selected ? "border-[#00B14F] ring-1 ring-[#00B14F] bg-[#F7FAF8]" : "border-[#E5E7EB]"}`}>
     <div className="flex items-start gap-1.5">
+      {deal.status === "won" && onToggleSelect &&
+        <input type="checkbox" draggable={false} checked={!!selected}
+          disabled={alreadyPaid}
+          aria-label={alreadyPaid ? `${deal.title} already paid`
+            : `Select ${deal.title} for bulk mark paid`}
+          title={alreadyPaid ? "Already paid" : "Select for bulk mark paid"}
+          className="mt-0.5 shrink-0 accent-[#00B14F] disabled:opacity-40"
+          onClick={e => e.stopPropagation()}
+          onMouseDown={e => e.stopPropagation()}
+          onKeyDown={e => e.stopPropagation()}
+          onChange={onToggleSelect} />}
       <GripVertical size={14} className="text-[#C9C9C9] mt-0.5 shrink-0" />
       <div className="flex-1 min-w-0">
         <div className="font-semibold text-sm truncate">{deal.company_name || deal.title}</div>
@@ -352,6 +640,7 @@ function DealCard({ deal, onOpen }: { deal: Deal; onOpen: () => void }) {
     {deal.description?.trim() && <p title={deal.description}
       className="text-xs text-[#555] leading-snug mt-1.5 line-clamp-2">
       {deal.description}</p>}
+    {deal.status === "won" && <div className="mt-2"><PaymentBadge deal={deal} /></div>}
     <div className="flex flex-wrap gap-1 mt-2">
       {deal.line_items.slice(0, 3).map((li, i) => <span key={i}
         className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-[#E3FAF5] text-[#007A38]">
@@ -481,10 +770,16 @@ export default function PipelinePage() {
   const [view, setView] = useState<"board" | "list">("board");
   const [search, setSearch] = useState(""); const [owner, setOwner] = useState("");
   const [source, setSource] = useState(""); const [overdue, setOverdue] = useState(false);
+  const [wonUnpaid, setWonUnpaid] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [bulkMethod, setBulkMethod] = useState<PaymentMethod>("bank");
+  const [bulkDate, setBulkDate] = useState(todayInput());
+  const [bulkMsg, setBulkMsg] = useState("");
   const [showCreate, setShowCreate] = useState(params.get("new") === "1");
   const [showStages, setShowStages] = useState(false);
   const [openDealId, setOpenDealId] = useState<string | null>(params.get("deal_id"));
   const [lostDrop, setLostDrop] = useState<{ deal: Deal; stageId: string } | null>(null);
+  const [wonDrop, setWonDrop] = useState<{ deal: Deal; stage: Stage } | null>(null);
   const [dropError, setDropError] = useState<unknown>(null);
   const isAll = businessId === "all";
   const pipelines = useQuery({ queryKey: ["pipelines", businessId], enabled: !isAll,
@@ -495,7 +790,8 @@ export default function PipelinePage() {
     queryFn: () => api.members(businessId) });
   const filterQs = new URLSearchParams({ ...(owner ? { owner_user_id: owner } : {}),
     ...(search ? { search } : {}), ...(source ? { source } : {}),
-    ...(overdue ? { overdue: "true" } : {}) }).toString();
+    ...(overdue ? { overdue: "true" } : {}),
+    ...(wonUnpaid ? { payment_status: "outstanding" } : {}) }).toString();
   const board = useQuery({ queryKey: ["board", businessId, pipeline?.id, filterQs],
     enabled: !isAll && !!pipeline,
     queryFn: () => api.get<Board>(
@@ -505,7 +801,8 @@ export default function PipelinePage() {
   const [extraDeals, setExtraDeals] = useState<Record<string, Deal[]>>({});
   const [stagePages, setStagePages] = useState<Record<string, number>>({});
   const [loadingStage, setLoadingStage] = useState("");
-  useEffect(() => { setExtraDeals({}); setStagePages({}); },
+  useEffect(() => { setExtraDeals({}); setStagePages({});
+      setSelectedIds(new Set()); setBulkMsg(""); },
     [businessId, pipeline?.id, filterQs]);
   const loadMoreStage = async (col: BoardColumn) => {
     if (!pipeline || loadingStage) return;
@@ -544,9 +841,13 @@ export default function PipelinePage() {
   const moveDeal = async (dealId: string, stage: Stage) => {
     const key = ["board", businessId, pipeline?.id, filterQs];
     const snapshot = qc.getQueryData<Board>(key);
-    const deal = snapshot?.columns.flatMap(c => c.deals).find(d => d.id === dealId);
+    const deal = snapshot?.columns.flatMap(c => c.deals).find(d => d.id === dealId)
+      ?? Object.values(extraDeals).flat().find(d => d.id === dealId);
     if (!deal || deal.stage_id === stage.id) return;
     if (stage.is_lost) { setLostDrop({ deal, stageId: stage.id }); return; }
+    /* Won asks about payment first; no optimistic move, so cancelling
+       the modal leaves the card exactly where it was. */
+    if (stage.is_won && deal.status !== "won") { setWonDrop({ deal, stage }); return; }
     setDropError(null);
     // optimistic move with rollback on failure
     qc.setQueryData<Board>(key, old => old && { ...old, columns: old.columns.map(c => ({
@@ -558,6 +859,31 @@ export default function PipelinePage() {
       qc.invalidateQueries({ queryKey: ["board"] }); qc.invalidateQueries({ queryKey: ["deals"] });
     } catch (e) { qc.setQueryData(key, snapshot); setDropError(e); }
   };
+  const toggleSelected = (dealId: string) => setSelectedIds(prev => {
+    const next = new Set(prev);
+    if (next.has(dealId)) next.delete(dealId); else next.add(dealId);
+    return next;
+  });
+  const bulkMarkPaid = useMutation({
+    mutationFn: () => api.post<{ results?: Record<string, unknown>[];
+      updated?: number; skipped?: number }>(
+      `/api/v1/businesses/${businessId}/deals/bulk-payment-status`, {
+        deal_ids: [...selectedIds], status: "paid",
+        paid_at: dateInputToIso(bulkDate), method: bulkMethod }),
+    onSuccess: data => {
+      const results = data?.results ?? [];
+      const failed = data?.skipped ?? results.filter(r =>
+        r && (r.error || r.ok === false || r.success === false)).length;
+      const count = selectedIds.size;
+      invalidatePaymentQueries(qc);
+      /* Appended load-more pages may now be stale (e.g. outstanding
+         filter) — drop them so the refetched board is the truth. */
+      setExtraDeals({}); setStagePages({});
+      if (failed) setBulkMsg(`Marked ${count - failed} of ${count} deal(s) as paid; ` +
+        `${failed} could not be updated — refresh and try those again.`);
+      else { setBulkMsg(`Marked ${count} deal(s) as paid.`); setSelectedIds(new Set()); }
+    },
+  });
   const businessName = me?.memberships.find(m => m.business_id === businessId)?.business_name;
   if (isAll) return <div>
     <h1 className="text-[26px] font-semibold mb-1">Pipeline</h1>
@@ -576,7 +902,13 @@ export default function PipelinePage() {
       <button className="btn-primary text-sm flex items-center gap-1" disabled={!pipeline}
         onClick={() => setShowCreate(true)}><Plus size={16} /> New Deal</button>
     </div>
-    <ErrorBox error={pipelines.error || board.error || dropError || createPipeline.error} />
+    <ErrorBox error={pipelines.error || board.error || dropError || createPipeline.error
+      || bulkMarkPaid.error} />
+    {bulkMsg && <div className="card px-4 py-2.5 mb-3 flex items-center gap-3 text-sm"
+      role="status">
+      <span className="text-[#007A38] font-medium">{bulkMsg}</span>
+      <button className="btn-ghost text-sm ml-auto" onClick={() => setBulkMsg("")}>Dismiss</button>
+    </div>}
     {stageFilter && <div className="card px-4 py-2.5 mb-3 flex items-center gap-3 text-sm">
       <span>Showing stage: <b>{pipeline?.stages.find(s => s.id === stageFilter)?.name || "selected"}</b>
         {" "}(from funnel)</span>
@@ -606,6 +938,11 @@ export default function PipelinePage() {
       <label className="flex items-center gap-1.5 text-sm font-medium">
         <input type="checkbox" checked={overdue} onChange={e => setOverdue(e.target.checked)} />
         Overdue</label>
+      <label className="flex items-center gap-1.5 text-sm font-medium"
+        title="Show only won deals with money still outstanding">
+        <input type="checkbox" className="accent-[#00B14F]" checked={wonUnpaid}
+          onChange={e => setWonUnpaid(e.target.checked)} />
+        Won but unpaid</label>
       <div className="flex bg-white border border-[#E5E7EB] rounded-full p-1">
         <button aria-label="Board view" onClick={() => setView("board")}
           className={`p-1.5 rounded-full ${view === "board" ? "bg-[#00B14F] text-white" : ""}`}>
@@ -626,7 +963,7 @@ export default function PipelinePage() {
       : view === "list"
       ? <div className="card overflow-x-auto"><table className="w-full text-sm">
           <thead><tr className="text-left text-xs text-[#777] border-b border-[#E5E7EB]">
-            {["Deal", "Company / contact", "Stage", "Status", "MRR", "One-time", "Owner", "Next action"]
+            {["Deal", "Company / contact", "Stage", "Status", "Payment", "MRR", "One-time", "Owner", "Next action"]
               .map(h => <th key={h} className="px-4 py-3 font-semibold">{h}</th>)}</tr></thead>
           <tbody>{allDeals.map(d => <tr key={d.id} className="border-b border-[#F0F2F1] hover:bg-[#F7FAF8] cursor-pointer"
             onClick={() => setOpenDealId(d.id)}>
@@ -637,11 +974,13 @@ export default function PipelinePage() {
             <td className="px-4 py-3">{d.company_name || d.contact_name || "—"}</td>
             <td className="px-4 py-3">{d.stage_name}</td>
             <td className="px-4 py-3"><span className={`px-2 py-0.5 rounded-full text-xs font-semibold ${statusBadge(d.status)}`}>{d.status}</span></td>
+            <td className="px-4 py-3">{d.status === "won"
+              ? <PaymentBadge deal={d} /> : <span className="text-[#777]">—</span>}</td>
             <td className="px-4 py-3 text-right tabular-nums">{money(d.mrr_minor, d.currency)}</td>
             <td className="px-4 py-3 text-right tabular-nums">{money(d.one_time_minor + d.setup_fee_minor, d.currency)}</td>
             <td className="px-4 py-3">{d.owner_name || "—"}</td>
             <td className="px-4 py-3">{d.next_action || "—"}</td></tr>)}
-            {!allDeals.length && <tr><td colSpan={8} className="px-4 py-8 text-center text-[#777]">
+            {!allDeals.length && <tr><td colSpan={9} className="px-4 py-8 text-center text-[#777]">
               No deals match. Create the first deal.</td></tr>}
           </tbody></table></div>
       : <div className="flex gap-3 overflow-x-auto pb-4 items-start">
@@ -660,7 +999,10 @@ export default function PipelinePage() {
               <div className="text-xs text-[#555] mt-1 tabular-nums">
                 {money(col.mrr_minor)} MRR · {money(col.one_time_minor)} one-time</div>
             </header>
-            {columnDeals(col).map(d => <DealCard key={d.id} deal={d} onOpen={() => setOpenDealId(d.id)} />)}
+            {columnDeals(col).map(d => <DealCard key={d.id} deal={d}
+              onOpen={() => setOpenDealId(d.id)}
+              selected={selectedIds.has(d.id)}
+              onToggleSelect={() => toggleSelected(d.id)} />)}
             {!col.deals.length && <div className="text-xs text-[#777] text-center py-4">No deals</div>}
             {columnDeals(col).length < col.total &&
               <button className="w-full btn-ghost text-sm mb-2" disabled={loadingStage === col.id}
@@ -681,6 +1023,27 @@ export default function PipelinePage() {
     {lostDrop && <ExitModal businessId={businessId} deal={lostDrop.deal} exitType="lost"
       targetStageId={lostDrop.stageId} onClose={() => setLostDrop(null)}
       onDone={() => setLostDrop(null)} />}
+    {wonDrop && <WonModal businessId={businessId} deal={wonDrop.deal}
+      targetStageId={wonDrop.stage.id} targetStageName={wonDrop.stage.name}
+      onClose={() => setWonDrop(null)}
+      onDone={() => { setWonDrop(null); setExtraDeals({}); setStagePages({}); }} />}
+    {selectedIds.size > 0 && <div role="region" aria-label="Bulk payment actions"
+      className="fixed bottom-20 md:bottom-4 left-1/2 -translate-x-1/2 z-20 flex flex-wrap items-center gap-2 bg-white border border-[#E5E7EB] rounded-[24px] md:rounded-full shadow-[0_12px_32px_rgba(15,23,42,.12)] px-4 py-2.5 max-w-[calc(100vw-2rem)]">
+      <span className="text-sm font-semibold whitespace-nowrap">
+        {selectedIds.size} won deal{selectedIds.size === 1 ? "" : "s"} selected</span>
+      <select aria-label="Bulk payment method" className="input !w-36 !h-9"
+        value={bulkMethod} onChange={e => setBulkMethod(e.target.value as PaymentMethod)}>
+        {PAYMENT_METHODS.map(m => <option key={m.value} value={m.value}>{m.label}</option>)}
+      </select>
+      <input type="date" aria-label="Bulk paid date" className="input !w-40 !h-9"
+        value={bulkDate} onChange={e => setBulkDate(e.target.value)} />
+      <button className="btn-primary text-sm whitespace-nowrap"
+        disabled={bulkMarkPaid.isPending || !bulkDate}
+        onClick={() => bulkMarkPaid.mutate()}>
+        {bulkMarkPaid.isPending ? "Marking…" : "Mark paid"}</button>
+      <button className="btn-ghost text-sm" onClick={() => setSelectedIds(new Set())}>
+        Clear</button>
+    </div>}
   </div>;
 }
 
@@ -710,6 +1073,7 @@ export function ContactDeals({ businessId, contactId }: { businessId: string; co
                 className="block text-xs text-[#555] line-clamp-2">{d.description}</span>}
               <span className="block text-xs text-[#777]">{d.stage_name} · {d.days_in_stage}d in stage</span></span>
             <span className={`px-2.5 py-1 rounded-full text-xs font-semibold ${statusBadge(d.status)}`}>{d.status}</span>
+            <PaymentBadge deal={d} />
             <span className="font-semibold tabular-nums">{money(d.mrr_minor, d.currency)} MRR</span>
             <span className="text-[#555] tabular-nums">
               {money(d.one_time_minor + d.setup_fee_minor, d.currency)} one-time</span>

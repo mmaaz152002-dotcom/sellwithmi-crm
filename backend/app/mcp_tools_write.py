@@ -1,7 +1,10 @@
 """MCP P2: contacts/companies/deals/pipelines write tools
 (docs/MCP.md section 3.2-3.3, docs/MCP-PROMPTS.md P2) - 20 tools plus
 the write side of crm_exit_reasons (registered in mcp_tools_read.py
-as a dual-mode tool; its write handler lives here).
+as a dual-mode tool; its write handler lives here). Won-deal Paid
+(2027-01-02) added crm_set_deal_payment_status here and payment_*
+args on crm_mark_deal_won + crm_create_deal (into a Won stage),
+over app/deal_payments.py.
 
 Thin adapter rule: handlers reuse the existing router/service logic
 (contacts create_cb/set_tags_lists/_bulk_for_business/merge rules,
@@ -1218,30 +1221,48 @@ def _create_deal_parse(ctx, args):
     data = {k: v for k, v in args.items() if k in _DEAL_FIELDS}
     body = _parse(DealIn, {**data, "pipeline_id": pipeline.id,
                            "stage_id": stage.id})
-    return business_id, pipeline, stage, body
+    # Won-deal payment parity with REST DealIn: payment_* applies only
+    # when created into a Won stage; a paid/partial status on an open
+    # stage is a 422 exactly like REST create_deal.
+    payment = _payment_args(args)
+    if payment and not stage.is_won and payment["status"] != "unpaid":
+        raise _bad("payment_status can only be set on a won deal")
+    return business_id, pipeline, stage, body, payment
 
 
 def _create_deal_preview(ctx, args):
+    import uuid as _uuid
     from .routers.contacts import check_company, check_owner, get_cb
     from .routers.deals import build_line_items
-    business_id, pipeline, stage, body = _create_deal_parse(ctx, args)
+    business_id, pipeline, stage, body, payment = \
+        _create_deal_parse(ctx, args)
     if body.contact_business_id:
         get_cb(ctx.db, business_id, body.contact_business_id)
     check_company(ctx.db, business_id, body.company_id)
     check_owner(ctx.db, business_id, body.owner_user_id)
-    build_line_items(ctx.db, business_id, body.currency, body.line_items)
-    return {"business_id": business_id, "pipeline_id": pipeline.id,
-            "stage_id": stage.id, "stage_name": stage.name,
-            "title": body.title, "currency": body.currency,
-            "line_items": len(body.line_items),
-            "marks_won": bool(stage.is_won)}
+    items = build_line_items(ctx.db, business_id, body.currency,
+                             body.line_items)
+    out = {"business_id": business_id, "pipeline_id": pipeline.id,
+           "stage_id": stage.id, "stage_name": stage.name,
+           "title": body.title, "currency": body.currency,
+           "line_items": len(body.line_items),
+           "marks_won": bool(stage.is_won)}
+    if payment and stage.is_won:
+        # Transient deal (fresh id, never added) so due/paid math is
+        # exact with zero already-collected money.
+        transient = Deal(id=str(_uuid.uuid4()),
+                         business_id=business_id, currency=body.currency)
+        transient.line_items = items
+        out["payment"] = _payment_preview(ctx, transient, payment)
+    return out
 
 
 def _create_deal(ctx, args):
     from .routers.contacts import check_company, check_owner, get_cb
     from .routers.deals import (apply_won, build_line_items,
                                 record_history, set_deal_tags, timeline)
-    business_id, pipeline, stage, body = _create_deal_parse(ctx, args)
+    business_id, pipeline, stage, body, payment = \
+        _create_deal_parse(ctx, args)
     if body.contact_business_id:
         get_cb(ctx.db, business_id, body.contact_business_id)
     check_company(ctx.db, business_id, body.company_id)
@@ -1275,13 +1296,17 @@ def _create_deal(ctx, args):
                 "deal_id": deal.id, "pipeline_id": pipeline.id,
                 "stage_id": stage.id, "stage_name": stage.name},
                event_key=f"deal_created:{deal.id}", actor_id=_actor(ctx))
+    payment_result = None
     if stage.is_won:
         apply_won(ctx.db, deal, _actor(ctx))
+        if payment:
+            payment_result = _apply_payment(ctx, deal, payment)
     audit(ctx.db, business_id=business_id, actor_id=_actor(ctx),
           action="deal.create", entity_type="deal", entity_id=deal.id,
           details={"via": ctx.source})
     ctx.db.flush()
-    return _deal_out(ctx.db, deal, created=True)
+    return _deal_out(ctx.db, deal, created=True,
+                     payment=payment_result)
 
 
 def _update_deal_parse(ctx, args):
@@ -1329,6 +1354,111 @@ def _update_deal(ctx, args):
     return _deal_out(ctx.db, deal, updated=True)
 
 
+def _payment_args(args, required=False):
+    """Won-deal payment payload (same fields as REST move/payment-status):
+    payment_status unpaid|partial|paid (+ partially_paid alias),
+    payment_amount_minor = TOTAL paid toward the deal (required for
+    partial, defaults to amount due for paid), payment_paid_at ISO,
+    payment_method bank|cash|card|other. Returns None when absent
+    (unless required); amount/date/method without a status is invalid,
+    exactly like REST _apply_payment_payload."""
+    from .deal_payments import (DealPaymentError, normalize_method,
+                                normalize_status)
+    status_raw = _str(args, "payment_status", 30)
+    amount = args.get("payment_amount_minor")
+    paid_at_raw = _str(args, "payment_paid_at", 64)
+    method_raw = _str(args, "payment_method", 30)
+    if not status_raw:
+        if amount is not None or paid_at_raw or method_raw:
+            raise _bad("payment_status is required with payment "
+                       "amount/date/method")
+        if required:
+            raise _bad("payment_status is required")
+        return None
+    try:
+        status = normalize_status(status_raw)
+        method = normalize_method(method_raw)
+    except DealPaymentError as exc:
+        raise _bad(str(exc)) from exc
+    if amount is not None and (isinstance(amount, bool)
+                               or not isinstance(amount, int)
+                               or amount < 0 or amount > 10**12):
+        raise _bad("payment_amount_minor must be an integer between "
+                   "0 and 1000000000000 (minor units, never a float)")
+    if status == "partial" and not amount:
+        raise _bad("Partially paid requires payment_amount_minor")
+    paid_at = None
+    if paid_at_raw:
+        try:
+            paid_at = datetime.fromisoformat(
+                paid_at_raw.replace("Z", "+00:00"))
+        except ValueError:
+            raise _bad("payment_paid_at must be an ISO date/datetime")
+    return {"status": status, "amount_minor": amount,
+            "paid_at": paid_at, "method": method}
+
+
+def _payment_preview(ctx, deal, payment):
+    """Exact payment outcome for confirm previews (no writes): amount
+    due, target total paid, outstanding after. Validates the cases
+    set_deal_payment would reject so a token is never issued for them."""
+    from .deal_payments import due_minor, paid_minor
+    due = due_minor(deal)
+    if payment["status"] == "paid" and payment["amount_minor"] == 0 \
+            and due > 0:
+        raise _bad("payment_amount_minor must be greater than 0")
+    target = {"unpaid": 0,
+              "partial": payment["amount_minor"] or 0,
+              "paid": payment["amount_minor"]
+              if payment["amount_minor"] is not None else due,
+              }[payment["status"]]
+    # Invoice/manual money already collected cannot be un-collected;
+    # set_deal_payment only tops up the difference.
+    already = paid_minor(ctx.db, deal)
+    effective = max(already, target)
+    return {
+        "payment_status": payment["status"],
+        "payment_method": payment["method"],
+        "payment_paid_at": payment["paid_at"].isoformat()
+        if payment["paid_at"] else None,
+        "amount_due_minor": due,
+        "amount_paid_minor": effective,
+        "amount_outstanding_minor": max(0, due - effective),
+        "currency": deal.currency,
+        "note": "Paid/partial creates a real succeeded Payment "
+                "(source='deal') so collected revenue moves; recurring "
+                "lines start an active won_deal subscription (MRR). "
+                "Unpaid voids the deal payment and cancels those "
+                "subscriptions. Invoice payments count toward the "
+                "total and are never double-counted.",
+    }
+
+
+def _apply_payment(ctx, deal, payment):
+    from .deal_payments import DealPaymentError, set_deal_payment
+    try:
+        return set_deal_payment(ctx.db, deal, _actor(ctx),
+                                payment["status"],
+                                amount_minor=payment["amount_minor"],
+                                paid_at=payment["paid_at"],
+                                method=payment["method"])
+    except DealPaymentError as exc:
+        raise _bad(str(exc)) from exc
+
+
+def _reverse_payment_if_any(ctx, deal, reason):
+    """Leaving Won (move to open stage / lost / delete) reverses the
+    won-deal payment like REST: void source='deal' payments, cancel
+    won_deal subscriptions, reset to unpaid. Also cleans up a stale
+    paid status on a non-won deal. No-op when nothing was paid."""
+    if deal.status == "won" or \
+            (getattr(deal, "payment_status", None) or "unpaid") != "unpaid":
+        from .deal_payments import reverse_deal_payment
+        return reverse_deal_payment(ctx.db, deal, _actor(ctx),
+                                    reason=reason)
+    return None
+
+
 def _move_deal_parse(ctx, args):
     business_id = _bid(ctx)
     deal = _get_deal(ctx, business_id, args)
@@ -1350,7 +1480,11 @@ def _move_deal_preview(ctx, args):
     return {"business_id": business_id, "deal_id": deal.id,
             "from_stage": current.name if current else None,
             "to_stage": target.name, "already_there":
-                target.id == deal.stage_id}
+                target.id == deal.stage_id,
+            "reverses_payment": target.id != deal.stage_id and (
+                deal.status == "won" or
+                (deal.payment_status or "unpaid") != "unpaid"),
+            "payment_status": deal.payment_status or "unpaid"}
 
 
 def _move_deal(ctx, args):
@@ -1360,6 +1494,9 @@ def _move_deal(ctx, args):
         return _deal_out(ctx.db, deal, moved=False)
     record_history(ctx.db, deal, current, target, _actor(ctx),
                    note=_str(args, "note", 500))
+    # Moving out of Won reverses the won-deal payment (REST parity).
+    payment_reversal = _reverse_payment_if_any(
+        ctx, deal, reason="Deal moved out of Won")
     deal.stage_id = target.id
     deal.stage_entered_at = _now()
     deal.probability = target.probability
@@ -1381,7 +1518,8 @@ def _move_deal(ctx, args):
           action="deal.move", entity_type="deal", entity_id=deal.id,
           details={"via": ctx.source, "to_stage_id": target.id})
     ctx.db.flush()
-    return _deal_out(ctx.db, deal, moved=True)
+    return _deal_out(ctx.db, deal, moved=True,
+                     payment_reversal=payment_reversal)
 
 
 def _won_stage(ctx, deal):
@@ -1395,29 +1533,42 @@ def _mark_won_preview(ctx, args):
     from .routers.deals import line_totals
     business_id = _bid(ctx)
     deal = _get_deal(ctx, business_id, args)
+    payment = _payment_args(args)
     stage = _won_stage(ctx, deal)
     if not stage:
         raise _bad("Pipeline has no Won stage")
     items = list(deal.line_items)
     recurring = [i for i in items
                  if i.interval in ("monthly", "yearly")]
+    paid = payment and payment["status"] in ("partial", "paid")
     return {"business_id": business_id, "deal_id": deal.id,
             "title": deal.title, "already_won": deal.status == "won",
             "won_stage": stage.name, "currency": deal.currency,
             "totals": line_totals(items),
-            "subscription": "pending_setup" if recurring else None,
+            "payment": _payment_preview(ctx, deal, payment)
+            if payment else None,
+            "subscription": ("active" if paid else "pending_setup")
+            if recurring else None,
             "project": "pending_setup",
-            "note": "Won sets subscription/project to pending_setup; "
-                    "creating the subscription/invoice/project records "
-                    "stays an explicit finance/project step."}
+            "note": "Without payment_status the won deal stays unpaid "
+                    "(subscription/project pending_setup). With "
+                    "payment_status paid/partial a real Payment is "
+                    "recorded and recurring lines start an active "
+                    "won_deal subscription; project creation stays an "
+                    "explicit project step."}
 
 
 def _mark_won(ctx, args):
     from .routers.deals import apply_won, record_history, timeline
     business_id = _bid(ctx)
     deal = _get_deal(ctx, business_id, args)
+    payment = _payment_args(args)
     if deal.status == "won":
-        return _deal_out(ctx.db, deal, already_won=True)
+        # Already won: a payment payload still applies (same service
+        # as crm_set_deal_payment_status); without one it is a no-op.
+        result = _apply_payment(ctx, deal, payment) if payment else None
+        ctx.db.flush()
+        return _deal_out(ctx.db, deal, already_won=True, payment=result)
     stage = _won_stage(ctx, deal)
     if not stage:
         raise _bad("Pipeline has no Won stage")
@@ -1441,8 +1592,34 @@ def _mark_won(ctx, args):
                    actor_id=_actor(ctx))
     apply_won(ctx.db, deal, _actor(ctx),
               _str(args, "won_reason", 500))
+    result = _apply_payment(ctx, deal, payment) if payment else None
     ctx.db.flush()
-    return _deal_out(ctx.db, deal, won=True)
+    return _deal_out(ctx.db, deal, won=True, payment=result)
+
+
+def _set_payment_parse(ctx, args):
+    business_id = _bid(ctx)
+    deal = _get_deal(ctx, business_id, args)
+    payment = _payment_args(args, required=True)
+    if deal.status != "won":
+        raise _bad("Only a won deal can have a payment status; "
+                   "move it to Won first (crm_mark_deal_won)")
+    return business_id, deal, payment
+
+
+def _set_payment_preview(ctx, args):
+    business_id, deal, payment = _set_payment_parse(ctx, args)
+    return {"business_id": business_id, "deal_id": deal.id,
+            "title": deal.title,
+            "current_payment_status": deal.payment_status or "unpaid",
+            **_payment_preview(ctx, deal, payment)}
+
+
+def _set_payment(ctx, args):
+    business_id, deal, payment = _set_payment_parse(ctx, args)
+    result = _apply_payment(ctx, deal, payment)
+    ctx.db.flush()
+    return _deal_out(ctx.db, deal, payment=result)
 
 
 def _exit_payload(ctx, args, exit_type):
@@ -1472,6 +1649,9 @@ def _mark_lost_preview(ctx, args):
             "reason": reason.name if reason else category,
             "category": category,
             "competitor": payload.competitor,
+            "reverses_payment": deal.status == "won" or
+            (deal.payment_status or "unpaid") != "unpaid",
+            "payment_status": deal.payment_status or "unpaid",
             "already_closed": deal.status in
             ("lost", "disqualified", "archived")}
 
@@ -1493,9 +1673,15 @@ def _mark_lost(ctx, args):
         deal.probability = lost_stage.probability
         timeline(ctx.db, deal, _actor(ctx), "deal_stage_changed",
                  f"Deal moved: {deal.title} → {lost_stage.name}")
+    # Leaving Won reverses the won-deal payment (apply_exit also does
+    # this for won deals; doing it here covers a stale paid status on
+    # a non-won deal, and the second reversal is a no-op).
+    payment_reversal = _reverse_payment_if_any(
+        ctx, deal, reason=f"Deal {payload.exit_type}")
     apply_exit(ctx.db, deal, payload, _actor(ctx), from_stage=current)
     ctx.db.flush()
-    return _deal_out(ctx.db, deal, closed=True)
+    return _deal_out(ctx.db, deal, closed=True,
+                     payment_reversal=payment_reversal)
 
 
 def _delete_deal_parse(ctx, args):
@@ -1514,6 +1700,9 @@ def _delete_deal_preview(ctx, args):
             "title": deal.title, "soft_delete": True,
             "reason": reason.name if reason else category,
             "category": category,
+            "reverses_payment": deal.status == "won" or
+            (deal.payment_status or "unpaid") != "unpaid",
+            "payment_status": deal.payment_status or "unpaid",
             "line_items": len(list(deal.line_items)),
             "subscriptions": ctx.db.query(func.count(Subscription.id))
             .filter_by(business_id=business_id, deal_id=deal.id)
@@ -1527,10 +1716,13 @@ def _delete_deal(ctx, args):
     from .routers.deals import apply_exit
     business_id, deal, payload, reason, category = \
         _delete_deal_parse(ctx, args)
+    payment_reversal = _reverse_payment_if_any(
+        ctx, deal, reason="Deal deleted")
     apply_exit(ctx.db, deal, payload, _actor(ctx))
     ctx.db.flush()
     return {"ok": True, "deal_id": deal.id, "soft_deleted": True,
-            "business_id": business_id}
+            "business_id": business_id,
+            "payment_reversal": payment_reversal}
 
 
 def _pipeline_actions_parse(ctx, args):
@@ -1722,6 +1914,13 @@ def _manage_stages(ctx, args):
         for deal in deals:
             record_history(db, deal, stage, target, _actor(ctx),
                            note="Stage deleted; deal moved")
+            if not target.is_won:
+                # Bulk move out of Won reverses won-deal payments
+                # (REST delete_stage parity).
+                _reverse_payment_if_any(
+                    ctx, deal, reason="Deal moved out of Won")
+                if deal.status == "won":
+                    deal.status = "open"; deal.won_at = None
             deal.stage_id = target.id
             deal.stage_entered_at = _now()
             if target.is_won and deal.status == "open":
@@ -2090,15 +2289,36 @@ _reg("crm_merge_contacts", "contacts", "contacts.delete", "confirm",
       "target_contact_business_id": _s("Alias for target_id.")},
      _merge_contacts, _merge_preview)
 
+_PAYMENT_PROPS = {
+    "payment_status": {"type": "string",
+                       "enum": ["unpaid", "partial", "partially_paid",
+                                "paid"],
+                       "description": "Won-deal payment status. Omit "
+                                      "on crm_mark_deal_won to stay "
+                                      "unpaid."},
+    "payment_amount_minor": _i(
+        "TOTAL paid toward the deal, integer minor units (required "
+        "for partial; defaults to amount due for paid; >= due "
+        "becomes paid)."),
+    "payment_paid_at": _s("ISO date/datetime the money arrived."),
+    "payment_method": {"type": "string",
+                       "enum": ["bank", "cash", "card", "other",
+                                "bank_transfer", "manual", "stripe"],
+                       "description": "How it was paid."},
+}
 _reg("crm_create_deal", "deals", "deals.edit", "auto",
      "Create a deal with contact/company/products and price "
      "snapshots. Pipeline defaults to the business default, stage "
      "to its first stage; a Won stage marks it won, a Lost stage is "
-     "rejected (use crm_mark_deal_lost).",
+     "rejected (use crm_mark_deal_lost). Creating into a Won stage "
+     "accepts payment_status paid/partial (+ payment_amount_minor/"
+     "payment_paid_at/payment_method) exactly like REST, recording "
+     "a real succeeded Payment; paid/partial on an open stage is "
+     "rejected.",
      {"pipeline_id": _s("Pipeline id."),
       "pipeline_name": _s("Pipeline name."),
       "stage_id": _s("Stage id."), "stage_name": _s("Stage name."),
-      **_DEAL_FIELDS},
+      **_DEAL_FIELDS, **_PAYMENT_PROPS},
      _create_deal, _create_deal_preview, required=("title",))
 _reg("crm_update_deal", "deals", "deals.edit", "auto",
      "Update deal title/value fields/probability/close date/owner/"
@@ -2108,7 +2328,9 @@ _reg("crm_update_deal", "deals", "deals.edit", "auto",
      _update_deal, _update_deal_preview, required=("deal_id",))
 _reg("crm_move_deal_stage", "deals", "deals.edit", "auto",
      "Move a deal to another open stage; writes immutable stage "
-     "history and emits deal_stage_changed. Won/Lost stages are "
+     "history and emits deal_stage_changed. Moving out of Won "
+     "reverses the won-deal payment (voids the deal Payment, cancels "
+     "won_deal subscriptions, back to unpaid). Won/Lost stages are "
      "rejected here (confirm-tier won/lost tools).",
      {"deal_id": _s("Deal id."), "stage_id": _s("Target stage id."),
       "stage_name": _s("Target stage name."),
@@ -2125,15 +2347,33 @@ _EXIT_PROPS = {
     "follow_up_date": _s("ISO follow-up date/datetime."),
 }
 _reg("crm_mark_deal_won", "deals", "deals.edit", "confirm",
-     "Mark a deal won (confirm; preview shows totals and the "
-     "subscription/project pending_setup outcome). Moves to the "
-     "pipeline Won stage with stage history.",
-     {"deal_id": _s("Deal id."), "won_reason": _s("Won reason.")},
+     "Mark a deal won (confirm; preview shows totals, the "
+     "subscription/project outcome and any payment). Moves to the "
+     "pipeline Won stage with stage history. Optional payment_status "
+     "paid/partial (+ payment_amount_minor/payment_paid_at/"
+     "payment_method) records a real succeeded Payment so collected "
+     "revenue moves and recurring lines start an active won_deal "
+     "subscription (MRR); omitted = won but unpaid. On an already-won "
+     "deal a payment payload still applies.",
+     {"deal_id": _s("Deal id."), "won_reason": _s("Won reason."),
+      **_PAYMENT_PROPS},
      _mark_won, _mark_won_preview, required=("deal_id",))
+_reg("crm_set_deal_payment_status", "deals", "deals.edit", "confirm",
+     "Set a WON deal's payment status (confirm; preview shows amount "
+     "due / paid / outstanding after). paid/partial creates a real "
+     "succeeded Payment (source='deal', top-up only when invoice "
+     "money already counts) and starts active won_deal subscriptions "
+     "for recurring lines; unpaid voids the deal payment and cancels "
+     "those subscriptions. payment_amount_minor is the TOTAL paid "
+     "toward the deal (required for partial).",
+     {"deal_id": _s("Deal id (must be won)."), **_PAYMENT_PROPS},
+     _set_payment, _set_payment_preview,
+     required=("deal_id", "payment_status"))
 _reg("crm_mark_deal_lost", "deals", "deals.edit", "confirm",
      "Mark a deal lost/disqualified/archived (confirm) with a "
      "required exit reason (+ optional competitor/follow-up). Moves "
-     "to the Lost stage with stage history and a DealExit record.",
+     "to the Lost stage with stage history and a DealExit record. "
+     "Leaving Won reverses the won-deal payment first.",
      {"deal_id": _s("Deal id."),
       "exit_type": {"type": "string",
                     "enum": ["lost", "disqualified", "archived"]},

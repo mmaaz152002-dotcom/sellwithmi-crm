@@ -30,6 +30,9 @@ from ..models import (Business, Company, Contact, ContactBusiness, Deal, Expense
                       Invoice, InvoiceLineItem, InvoiceSequence, Membership, Payment,
                       Product, Subscription, SubscriptionEvent, User)
 from ..permissions import has_permission
+from ..deal_payments import (deal_outstanding_by_currency,
+                             reconcile_deal_payments_to_invoice,
+                             sync_deal_payment_status)
 from .contacts import check_company, check_owner, event, get_cb
 from .deals import get_deal, get_product
 from ..automation_service import emit_event
@@ -160,6 +163,7 @@ class InvoicePatch(BaseModel):
 class PaymentIn(BaseModel):
     invoice_id: str | None = None
     subscription_id: str | None = None
+    deal_id: str | None = None
     contact_business_id: str | None = None
     company_id: str | None = None
     owner_user_id: str | None = None
@@ -374,6 +378,7 @@ def serialize_payment(db, pay: Payment) -> dict:
         "invoice_id": pay.invoice_id, "invoice_number": inv.number if inv else None,
         "subscription_id": pay.subscription_id,
         "subscription_name": sub.name if sub else None,
+        "deal_id": getattr(pay, "deal_id", None),
         "contact_business_id": pay.contact_business_id,
         "contact_name": contact_name(db, pay.contact_business_id),
         "company_id": pay.company_id, "company_name": company_name(db, pay.company_id),
@@ -593,6 +598,7 @@ def finance_summary(db, business_ids: list[str], preloaded: dict | None = None) 
     currencies: dict[str, dict] = defaultdict(lambda: {
         "mrr_minor": 0, "arr_minor": 0, "collected_total_minor": 0,
         "collected_month_minor": 0, "outstanding_minor": 0, "overdue_minor": 0,
+        "won_deal_outstanding_minor": 0,
         "expenses_total_minor": 0, "expenses_month_minor": 0,
         "pending_income_minor": 0, "pending_income_month_minor": 0,
         "pending_expenses_minor": 0, "pending_expenses_month_minor": 0,
@@ -618,6 +624,12 @@ def finance_summary(db, business_ids: list[str], preloaded: dict | None = None) 
             currencies[inv.currency]["outstanding_minor"] += invoice_balance(inv)
             if invoice_is_overdue(inv):
                 currencies[inv.currency]["overdue_minor"] += invoice_balance(inv)
+    # Won-but-unpaid deals are outstanding too, unless an open invoice
+    # for the deal already counts that balance above (no double count).
+    for currency, amount in deal_outstanding_by_currency(
+            db, business_ids).items():
+        currencies[currency]["outstanding_minor"] += amount
+        currencies[currency]["won_deal_outstanding_minor"] += amount
     for pay in payments:
         bucket = currencies[pay.currency]
         if pay.status == "pending":
@@ -819,7 +831,8 @@ def contact_finance(db, business_id, cb_id) -> dict:
                 .order_by(Payment.paid_at.desc()).all())
     per_currency: dict[str, dict] = defaultdict(lambda: {
         "ltv_minor": 0, "total_paid_minor": 0, "mrr_minor": 0,
-        "outstanding_minor": 0, "last_payment_at": None, "next_billing_at": None})
+        "outstanding_minor": 0, "won_deal_outstanding_minor": 0,
+        "last_payment_at": None, "next_billing_at": None})
     for pay in payments:
         amount = collected_amount(pay)
         bucket = per_currency[pay.currency]
@@ -839,6 +852,10 @@ def contact_finance(db, business_id, cb_id) -> dict:
     for inv in invoices:
         if inv.status in {"sent", "partially_paid", "overdue"}:
             per_currency[inv.currency]["outstanding_minor"] += invoice_balance(inv)
+    for currency, amount in deal_outstanding_by_currency(
+            db, [business_id], contact_business_id=cb_id).items():
+        per_currency[currency]["outstanding_minor"] += amount
+        per_currency[currency]["won_deal_outstanding_minor"] += amount
     primary = "EUR" if "EUR" in per_currency else (
         next(iter(per_currency)) if per_currency else "EUR")
     if primary not in per_currency:
@@ -857,6 +874,7 @@ def contact_finance(db, business_id, cb_id) -> dict:
                        for cur, vals in per_currency.items()},
         "ltv_minor": bucket["ltv_minor"], "total_paid_minor": bucket["total_paid_minor"],
         "mrr_minor": bucket["mrr_minor"], "outstanding_minor": bucket["outstanding_minor"],
+        "won_deal_outstanding_minor": bucket["won_deal_outstanding_minor"],
         "last_payment_at": iso(bucket["last_payment_at"]),
         "next_billing_at": iso(bucket["next_billing_at"]),
         "customer_since": iso(first_payment or cb.created_at),
@@ -1151,27 +1169,49 @@ def create_finance_from_deal(business_id: str, deal_id: str,
                              m: Membership = Depends(require_permission("finance.edit")),
                              db: Session = Depends(get_db)):
     """Won deal -> subscriptions (recurring lines) + draft invoice
-    (setup fees, one-time lines, first period of non-trial subscriptions)."""
+    (setup fees, one-time lines, first period of non-trial subscriptions).
+
+    Subscriptions already created by marking the deal paid are reused
+    (only the invoice is created then; paying it reconciles against the
+    deal payment instead of double-counting). A second invoice for the
+    deal is still a 409."""
     deal = get_deal(db, business_id, deal_id)
     if deal.status != "won":
         raise HTTPException(422, "Only a won deal can create subscriptions/invoices")
     existing = (db.query(Subscription).filter_by(business_id=business_id, deal_id=deal.id)
                 .filter(Subscription.deleted_at.is_(None)).all())
-    if existing:
+    existing_invoice = (db.query(Invoice).filter_by(business_id=business_id,
+                                                     deal_id=deal.id)
+                        .filter(Invoice.deleted_at.is_(None),
+                                Invoice.status != "void").first())
+    if existing_invoice:
         raise HTTPException(409, "Finance already created for this deal")
     subscriptions, invoice_lines = [], []
+    _used_sub_ids: set[str] = set()
     for item in sorted(deal.line_items, key=lambda x: x.sort_order):
         product = db.get(Product, item.product_id) if item.product_id else None
         vat = product.vat_rate_bps if product else 0
         if item.interval in SUB_INTERVALS:
-            sub = create_subscription_record(
-                db, business_id, name=item.name, interval=item.interval,
-                unit_price_minor=item.unit_price_minor, quantity=item.quantity,
-                discount_percent=item.discount_percent, currency=deal.currency,
-                vat_rate_bps=vat, contact_business_id=deal.contact_business_id,
-                company_id=deal.company_id, product_id=item.product_id,
-                deal_id=deal.id, owner_user_id=deal.owner_user_id,
-                trial_days=item.trial_days, source="won_deal", actor_id=user.id)
+            sub = next((cand for cand in existing
+                        if cand.id not in _used_sub_ids
+                        and cand.status != "cancelled"
+                        and cand.product_id == item.product_id
+                        and cand.interval == item.interval
+                        and cand.name == item.name
+                        and cand.unit_price_minor == item.unit_price_minor
+                        and cand.quantity == item.quantity
+                        and cand.discount_percent == item.discount_percent),
+                       None)
+            if sub is None:
+                sub = create_subscription_record(
+                    db, business_id, name=item.name, interval=item.interval,
+                    unit_price_minor=item.unit_price_minor, quantity=item.quantity,
+                    discount_percent=item.discount_percent, currency=deal.currency,
+                    vat_rate_bps=vat, contact_business_id=deal.contact_business_id,
+                    company_id=deal.company_id, product_id=item.product_id,
+                    deal_id=deal.id, owner_user_id=deal.owner_user_id,
+                    trial_days=item.trial_days, source="won_deal", actor_id=user.id)
+            _used_sub_ids.add(sub.id)
             subscriptions.append(sub)
             if item.setup_fee_minor:
                 invoice_lines.append(InvoiceLineIn(
@@ -1204,7 +1244,9 @@ def create_finance_from_deal(business_id: str, deal_id: str,
             subscription_id=subscriptions[0].id if subscriptions else None,
             deal_id=deal.id, owner_user_id=deal.owner_user_id, source="won_deal")
     if subscriptions:
-        deal.subscription_status = "created"
+        deal.subscription_status = (
+            "active" if (getattr(deal, "payment_status", None)
+                         in ("partial", "paid")) else "created")
     finance_timeline(db, business_id, deal.contact_business_id, deal.company_id, user.id,
                      "finance_created",
                      f"Won deal converted: {len(subscriptions)} subscription(s)"
@@ -1464,6 +1506,35 @@ def create_payment(business_id: str, payload: PaymentIn,
         raise HTTPException(422, "Payment currency must match subscription currency")
     if inv and payload.status == "succeeded" and payload.amount_minor > invoice_balance(inv):
         raise HTTPException(422, "Payment exceeds invoice balance")
+    deal = None
+    deal_id = payload.deal_id or (inv.deal_id if inv else None) \
+        or (sub.deal_id if sub else None)
+    if deal_id:
+        deal = get_deal(db, business_id, deal_id)
+        if payload.currency != deal.currency:
+            raise HTTPException(422, "Payment currency must match deal currency")
+    # Double-count guard: if this invoice belongs to a deal that was
+    # already marked paid, the existing source='deal' payment is linked
+    # to the invoice (reconciled) instead of collecting the money again.
+    # Only the uncovered remainder becomes a new payment.
+    reconciled_minor = 0
+    reconciled_payment_ids: list[str] = []
+    if inv and deal and inv.deal_id == deal.id and payload.status == "succeeded":
+        rec = reconcile_deal_payments_to_invoice(
+            db, deal, inv, payload.amount_minor, actor_id=user.id)
+        reconciled_minor = rec["covered_minor"]
+        reconciled_payment_ids = rec["payment_ids"]
+        if reconciled_minor >= payload.amount_minor:
+            sync_deal_payment_status(db, deal, user.id)
+            linked = db.get(Payment, reconciled_payment_ids[0])
+            if payload.external_id and not linked.external_id:
+                # Keep external-id replay idempotent for reconciled pays.
+                linked.external_id = payload.external_id
+            db.commit()
+            out = serialize_payment(db, linked)
+            out["reconciled_minor"] = reconciled_minor
+            out["requested_amount_minor"] = payload.amount_minor
+            return out
     cb_id = payload.contact_business_id or (inv.contact_business_id if inv else None) \
         or (sub.contact_business_id if sub else None)
     company_id = payload.company_id or (inv.company_id if inv else None) \
@@ -1481,8 +1552,10 @@ def create_payment(business_id: str, payload: PaymentIn,
     pay = Payment(
         business_id=business_id, invoice_id=payload.invoice_id,
         subscription_id=payload.subscription_id or (inv.subscription_id if inv else None),
+        deal_id=deal_id,
         contact_business_id=cb_id, company_id=company_id, owner_user_id=owner_id,
-        amount_minor=payload.amount_minor, currency=payload.currency,
+        amount_minor=payload.amount_minor - reconciled_minor,
+        currency=payload.currency,
         method=payload.method, status=payload.status,
         paid_at=aware(payload.paid_at) or now(), external_id=payload.external_id,
         description=payload.description, source="manual",
@@ -1518,6 +1591,10 @@ def create_payment(business_id: str, payload: PaymentIn,
         sub_event(db, linked_sub, "payment_recovered", user.id, {"payment_id": pay.id})
     if inv:
         recompute_invoice(db, inv)
+    if deal and payload.status == "succeeded":
+        # Invoice/manual money moves the won deal's payment status too
+        # (and starts its subscriptions once collected).
+        sync_deal_payment_status(db, deal, user.id)
     title = (f"Payment {payload.status}: {money_text(pay.amount_minor, pay.currency)}"
              + (f" for {inv.number}" if inv else ""))
     finance_timeline(db, business_id, cb_id, company_id, user.id,
@@ -1542,7 +1619,11 @@ def create_payment(business_id: str, payload: PaymentIn,
                     "product_id": linked_sub.product_id if linked_sub else None},
                    event_key=f"payment_{pay.status}:{pay.id}", actor_id=user.id)
     db.commit()
-    return serialize_payment(db, pay)
+    out = serialize_payment(db, pay)
+    if reconciled_minor:
+        out["reconciled_minor"] = reconciled_minor
+        out["requested_amount_minor"] = payload.amount_minor
+    return out
 
 
 @router.post("/api/v1/businesses/{business_id}/payments/{payment_id}/refund", status_code=201)
@@ -1563,6 +1644,7 @@ def refund_payment(business_id: str, payment_id: str, payload: RefundIn,
     refund = Payment(
         business_id=business_id, invoice_id=original.invoice_id,
         subscription_id=original.subscription_id,
+        deal_id=getattr(original, "deal_id", None),
         contact_business_id=original.contact_business_id,
         company_id=original.company_id, owner_user_id=original.owner_user_id,
         amount_minor=amount, currency=original.currency, method=original.method,
@@ -1575,6 +1657,16 @@ def refund_payment(business_id: str, payment_id: str, payload: RefundIn,
     db.flush()
     if original.invoice_id:
         recompute_invoice(db, get_invoice(db, business_id, original.invoice_id))
+    _refund_deal_id = getattr(original, "deal_id", None)
+    if not _refund_deal_id and original.invoice_id:
+        _inv = db.get(Invoice, original.invoice_id)
+        _refund_deal_id = _inv.deal_id if _inv else None
+    if _refund_deal_id:
+        _deal = db.query(Deal).filter_by(id=_refund_deal_id,
+                                         business_id=business_id).first()
+        if _deal is not None:
+            refund.deal_id = _deal.id
+            sync_deal_payment_status(db, _deal, user.id)
     finance_timeline(db, business_id, original.contact_business_id, original.company_id,
                      user.id, "payment_refunded",
                      f"Refund: {money_text(amount, original.currency)}",

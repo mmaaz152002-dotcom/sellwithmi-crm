@@ -39,6 +39,7 @@ from ..models import (AuditLog, Business, ContactBusiness, Deal, DealExit,
                       TaskAssignee, TimelineEvent, User)
 from ..permissions import has_permission
 from .deals import line_totals
+from ..deal_payments import deal_outstanding_by_currency
 from ..finance_ledger import expense_display_status, finance_analytics
 from .finance import (collected_amount, finance_summary, invoice_balance,
                       invoice_is_overdue, subscription_mrr)
@@ -225,6 +226,7 @@ def dashboard_data(db, business_ids, finance_ids, start, end, prev_start, prev_e
         "collected_prev_minor": 0, "collected_delta_percent": None,
         "recurring_collected_minor": 0, "one_time_collected_minor": 0,
         "expenses_minor": 0, "profit_minor": 0, "outstanding_minor": 0,
+        "won_deal_outstanding_minor": 0,
         "pending_income_minor": 0, "pending_expenses_minor": 0,
         "overdue_expenses_minor": 0,
         "overdue_minor": 0, "open_pipeline_mrr_minor": 0,
@@ -260,6 +262,13 @@ def dashboard_data(db, business_ids, finance_ids, start, end, prev_start, prev_e
             currencies[inv.currency]["outstanding_minor"] += invoice_balance(inv)
             if invoice_is_overdue(inv):
                 currencies[inv.currency]["overdue_minor"] += invoice_balance(inv)
+    # Won-but-unpaid deals (finance-authorized businesses only, deals
+    # with an open invoice excluded to avoid double-counting).
+    if finance_ids:
+        for currency, amount in deal_outstanding_by_currency(
+                db, finance_ids).items():
+            currencies[currency]["outstanding_minor"] += amount
+            currencies[currency]["won_deal_outstanding_minor"] += amount
     open_deals = [d for d in deals if d.status == "open"]
     for deal in open_deals:
         totals = deal_value(deal)
