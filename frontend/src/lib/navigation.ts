@@ -22,36 +22,39 @@
  *   in a specific business only that membership counts.
  */
 
-export const ROLES = ["owner", "admin", "manager", "sales", "team",
+export const ROLES = ["owner", "admin", "manager", "cfo", "sales", "team",
   "finance", "viewer"] as const;
 export type Role = (typeof ROLES)[number];
 
 /* Mirror of backend/app/permissions.py PERMISSIONS. Owner is "*". */
+const ALL_PERMS = ["dashboard.view","contacts.view","contacts.edit","contacts.delete",
+  "deals.view","deals.edit","deals.delete","products.view","products.manage",
+  "pipelines.manage","inbox.view","inbox.edit","inbox.send","email.view",
+  "email.edit","email.send","email.brand.manage","automations.view","automations.edit",
+  "projects.view","projects.edit","finance.view","finance.edit","ai.view",
+  "ai.use","ai.manage","business.view","business.manage","settings.edit",
+  "email.accounts.manage","logs.view","logs.manage","mcp.manage",
+  "api_keys.manage","users.view","users.manage","roles.manage","audit.view",
+  "booking.manage"];
+const CORE = ["ai.manage","email.accounts.manage","logs.view","logs.manage",
+  "mcp.manage","api_keys.manage","users.manage","roles.manage",
+  "business.manage","settings.edit"];
 export const ROLE_PERMISSIONS: Record<Role, readonly string[]> = {
   owner: ["*"],
-  admin: ["business.view", "settings.edit", "users.manage", "contacts.view",
-    "contacts.edit", "contacts.delete", "deals.view", "deals.edit",
-    "deals.delete", "products.view", "products.manage", "pipelines.manage",
-    "email.view", "email.edit", "email.send", "email.accounts.manage",
-    "inbox.view", "inbox.edit", "inbox.send", "automations.view",
-    "automations.edit", "projects.view", "projects.edit", "finance.view",
-    "finance.edit", "api_keys.manage", "booking.manage", "ai.view", "ai.use",
-    "ai.manage", "audit.view"],
-  manager: ["business.view", "users.view", "contacts.view", "contacts.edit",
-    "deals.view", "deals.edit", "deals.delete", "products.view",
-    "products.manage", "pipelines.manage", "email.view", "email.edit",
-    "email.send", "email.accounts.manage", "inbox.view", "inbox.edit",
-    "inbox.send", "automations.view", "automations.edit", "projects.view",
-    "projects.edit", "finance.view", "booking.manage", "ai.view", "ai.use"],
-  sales: ["business.view", "contacts.view", "contacts.edit", "deals.view",
-    "deals.edit", "products.view", "email.view", "email.edit", "email.send",
-    "inbox.view", "inbox.edit", "inbox.send", "automations.view",
-    "projects.view", "booking.manage", "ai.view", "ai.use"],
-  team: ["business.view", "contacts.view", "projects.view", "projects.edit"],
-  finance: ["business.view", "contacts.view", "deals.view", "products.view",
-    "finance.view", "finance.edit", "projects.view"],
-  viewer: ["business.view", "contacts.view", "deals.view", "products.view",
-    "projects.view"],
+  admin: ALL_PERMS,
+  manager: ALL_PERMS.filter((p) => !CORE.includes(p)),
+  cfo: ALL_PERMS.filter((p) => !CORE.includes(p)
+    && !["email.edit","email.send","automations.edit","email.brand.manage"].includes(p)),
+  sales: ["business.view","dashboard.view","contacts.view","contacts.edit",
+    "deals.view","deals.edit","products.view","email.view","email.edit",
+    "email.send","inbox.view","inbox.edit","inbox.send","automations.view",
+    "projects.view","booking.manage","ai.view","ai.use"],
+  team: ["business.view","dashboard.view","contacts.view","projects.view",
+    "projects.edit"],
+  finance: ["business.view","dashboard.view","contacts.view","deals.view",
+    "products.view","finance.view","finance.edit","projects.view"],
+  viewer: ["business.view","dashboard.view","contacts.view","deals.view",
+    "products.view","projects.view"],
 };
 
 export function hasPermission(role: string, permission: string): boolean {
@@ -63,6 +66,7 @@ export type MembershipLike = {
   business_id: string;
   business_name?: string;
   role: string;
+  permissions?: readonly string[];
 };
 
 export type NavContext = "all" | "business" | "both";
@@ -124,10 +128,19 @@ const permissionList = (item: NavItem): readonly string[] =>
     : typeof item.permission === "string" ? [item.permission]
     : item.permission;
 
-const roleGrants = (role: string, item: NavItem): boolean => {
+const roleGrants = (role: string, item: NavItem,
+    membership?: MembershipLike): boolean => {
   const needed = permissionList(item);
-  return needed.length === 0 || needed.some((p) => hasPermission(role, p));
+  if (needed.length === 0) return true;
+  /* Server-configured permissions (custom roles) win over defaults. */
+  if (membership?.permissions) {
+    return needed.some((p) => membership.permissions!.includes(p));
+  }
+  return needed.some((p) => hasPermission(role, p));
 };
+export const membershipHas = (m: MembershipLike, permission: string): boolean =>
+  m.permissions ? m.permissions.includes(permission)
+    : hasPermission(m.role, permission);
 
 /** Membership for the selected business, or undefined in All/unknown. */
 export function currentMembership(
@@ -152,13 +165,13 @@ export function navAccess(
   }
   if (permissionList(item).length === 0) return { allowed: true, item };
   if (isAll) {
-    return memberships.some((m) => roleGrants(m.role, item))
+    return memberships.some((m) => roleGrants(m.role, item, m))
       ? { allowed: true, item }
       : { allowed: false, item, reason: "permission" };
   }
   const membership = currentMembership(businessId, memberships);
   if (!membership) return { allowed: false, item, reason: "unknown-business" };
-  return roleGrants(membership.role, item)
+  return roleGrants(membership.role, item, membership)
     ? { allowed: true, item }
     : { allowed: false, item, reason: "permission" };
 }
@@ -226,25 +239,38 @@ export function mobileNavItems(visible: readonly NavItem[]): NavItem[] {
 export const isAdminAnywhere = (
   memberships: readonly MembershipLike[],
 ): boolean =>
-  memberships.some((m) => m.role === "owner" || m.role === "admin");
+  memberships.some((m) => membershipHas(m, "users.manage"));
 
 /* Settings submenus: General always (personal profile/2FA/notifications
  * live there in every context); Email and Logs are Owner/Admin in the
  * All Businesses context only, because both span every business.
  * Per-business sections inside General (team, AI, API, audit) render
  * only in a specific-business context — see Settings.tsx. */
-export type SettingsTab = "general" | "email" | "logs" | "llm" | "mcp";
+export type SettingsTab = "general" | "users" | "roles" | "email" | "logs" | "llm" | "mcp";
 export function visibleSettingsTabs(
   businessId: string, memberships: readonly MembershipLike[],
 ): { id: SettingsTab; label: string }[] {
   const tabs: { id: SettingsTab; label: string }[] =
     [{ id: "general", label: "General" }];
-  if (memberships.some((m) => hasPermission(m.role, "ai.view"))) {
-    tabs.push({ id: "llm", label: "LLM" });
+  if (businessId === "all") {
+    if (memberships.some((m) => membershipHas(m, "users.manage"))) {
+      tabs.push({ id: "users", label: "Users" });
+    }
+    if (memberships.some((m) => membershipHas(m, "roles.manage"))) {
+      tabs.push({ id: "roles", label: "User Roles" });
+    }
+    if (memberships.some((m) => membershipHas(m, "email.accounts.manage"))) {
+      tabs.push({ id: "email", label: "Email" });
+    }
+    if (memberships.some((m) => membershipHas(m, "logs.view"))) {
+      tabs.push({ id: "logs", label: "Logs" });
+    }
+    if (memberships.some((m) => membershipHas(m, "mcp.manage"))) {
+      tabs.push({ id: "mcp", label: "MCP" });
+    }
   }
-  if (businessId === "all" && isAdminAnywhere(memberships)) {
-    tabs.push({ id: "email", label: "Email" }, { id: "logs", label: "Logs" },
-      { id: "mcp", label: "MCP" });
+  if (memberships.some((m) => membershipHas(m, "ai.view"))) {
+    tabs.push({ id: "llm", label: "LLM" });
   }
   return tabs;
 }

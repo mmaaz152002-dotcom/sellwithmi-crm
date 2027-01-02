@@ -2,7 +2,7 @@ import re
 from datetime import datetime, timedelta, timezone
 from fastapi import APIRouter, Cookie, Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 import json
 from sqlalchemy.orm import Session
 from ..audit import audit
@@ -31,9 +31,16 @@ def set_cookies(resp: Response, db: Session, user: User, request: Request | None
     resp.set_cookie("refresh_token", refresh, max_age=settings.refresh_token_days*86400, **kw)
 
 def me_payload(db, user):
+    from ..permissions import expand, role_permissions
+    from ..users_service import ensure_default_roles, sync_memberships
+    ensure_default_roles(db)
+    if user.business_access_all:
+        sync_memberships(db, user); db.commit()
     rows = db.query(Membership, Business).join(Business).filter(Membership.user_id==user.id, Business.deleted_at.is_(None)).all()
-    return MeOut(user=UserOut.model_validate(user), memberships=[
-        MembershipOut(business_id=b.id, business_name=b.name, business_slug=b.slug, role=m.role, color=b.color, currency=b.currency)
+    uo = UserOut.model_validate(user)
+    uo.permissions = expand(role_permissions(user.role_key))
+    return MeOut(user=uo, memberships=[
+        MembershipOut(business_id=b.id, business_name=b.name, business_slug=b.slug, role=m.role, color=b.color, currency=b.currency, permissions=uo.permissions)
         for m,b in rows])
 
 @router.post("/register", response_model=MeOut, status_code=201)
@@ -41,11 +48,11 @@ def register(body: RegisterIn, resp: Response, db: Session = Depends(get_db)):
     """First-owner registration only; later users join via invite."""
     if db.query(User).first():
         raise HTTPException(403, "Registration closed; ask an admin for an invite")
-    user = User(name=body.name, email=body.email.lower(), password_hash=hash_password(body.password))
+    user = User(name=body.name, email=body.email.lower(), password_hash=hash_password(body.password), role_key="admin", business_access_all=True)
     db.add(user); db.flush()
     for name in ["Khutbif AI", "Sellwithmi", "Agency Services"]:
         b = Business(name=name, slug=SLUG(name)); db.add(b); db.flush()
-        db.add(Membership(user_id=user.id, business_id=b.id, role="owner"))
+        db.add(Membership(user_id=user.id, business_id=b.id, role="admin"))
     audit(db, actor_id=user.id, action="auth.register_owner", entity_type="user", entity_id=user.id)
     set_cookies(resp, db, user); db.commit(); db.refresh(user)
     return me_payload(db, user)
@@ -69,6 +76,7 @@ def login(body: LoginIn, resp: Response, request: Request, db: Session = Depends
     if user.totp_enabled and not _check_2fa(db, user, body.totp_code):
         if body.totp_code: raise HTTPException(401, "Invalid two-factor code")
         return JSONResponse({"requires_2fa": True, "challenge_token": create_2fa_challenge(user.id)})
+    user.last_login_at = now()
     audit(db, actor_id=user.id, action="auth.login", entity_type="user", entity_id=user.id)
     set_cookies(resp, db, user, request); db.commit()
     return me_payload(db, user)
@@ -81,6 +89,7 @@ def twofa_verify(body: TwoFAVerifyIn, resp: Response, request: Request, db: Sess
     user = db.get(User, uid) if uid else None
     if not user or not user.is_active or not user.totp_enabled or not _check_2fa(db, user, body.code):
         raise HTTPException(401, "Invalid or expired two-factor challenge")
+    user.last_login_at = now()
     audit(db, actor_id=user.id, action="auth.login_2fa", entity_type="user", entity_id=user.id)
     set_cookies(resp, db, user, request); db.commit()
     return me_payload(db, user)
@@ -265,6 +274,19 @@ def logout(resp: Response, db: Session = Depends(get_db), user: User = Depends(c
 def me(user: User = Depends(current_user), db: Session = Depends(get_db)):
     return me_payload(db, user)
 
+class ChangePasswordIn(BaseModel):
+    current_password: str
+    new_password: str = Field(min_length=8, max_length=200)
+@router.post("/change-password")
+def change_password(body: ChangePasswordIn, db: Session = Depends(get_db),
+                    user: User = Depends(current_user)):
+    if not verify_password(body.current_password, user.password_hash):
+        raise HTTPException(401, "Current password is incorrect")
+    user.password_hash = hash_password(body.new_password)
+    user.must_change_password = False
+    audit(db, actor_id=user.id, action="auth.password_changed", entity_type="user", entity_id=user.id)
+    db.commit(); return {"ok": True}
+
 @router.post("/password-reset/request")
 def reset_request(body: ResetRequestIn, db: Session = Depends(get_db)):
     user = db.query(User).filter_by(email=body.email.lower()).first()
@@ -285,7 +307,7 @@ def reset_confirm(body: ResetIn, db: Session = Depends(get_db)):
         raise HTTPException(400, "Invalid or expired reset token")
     user = db.query(User).filter_by(email=rec.email).first()
     if not user: raise HTTPException(400, "Invalid or expired reset token")
-    user.password_hash = hash_password(body.password); rec.used_at = now()
+    user.password_hash = hash_password(body.password); user.must_change_password = False; rec.used_at = now()
     db.query(RefreshToken).filter_by(user_id=user.id, revoked_at=None).update({"revoked_at": now()})
     audit(db, actor_id=user.id, action="auth.password_reset", entity_type="user", entity_id=user.id)
     db.commit(); return {"ok": True}
@@ -298,9 +320,14 @@ def invite_accept(body: InviteAcceptIn, resp: Response, db: Session = Depends(ge
     user = db.query(User).filter_by(email=rec.email).first()
     if user:
         raise HTTPException(409, "Account already exists; log in and ask an admin to add you")
-    user = User(name=body.name, email=rec.email, password_hash=hash_password(body.password))
+    data = json.loads(rec.data or "{}")
+    user = User(name=body.name, email=rec.email, password_hash=hash_password(body.password),
+                role_key=rec.role or "viewer",
+                business_access_all=bool(data.get("business_access_all", False)))
     db.add(user); db.flush()
-    db.add(Membership(user_id=user.id, business_id=rec.business_id, role=rec.role or "viewer"))
+    from ..users_service import set_business_access
+    ids = data.get("business_ids") or ([rec.business_id] if rec.business_id else [])
+    set_business_access(db, user, user.business_access_all, ids)
     rec.used_at = now()
     audit(db, business_id=rec.business_id, actor_id=user.id, action="invite.accept", entity_type="user", entity_id=user.id)
     set_cookies(resp, db, user); db.commit(); db.refresh(user)

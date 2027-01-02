@@ -34,13 +34,9 @@ PAGE_SIZES = (10, 50, 100)
 def require_owner_admin(user: User = Depends(current_user),
                         db: Session = Depends(get_db)) -> User:
     """Owner/admin of ANY (non-deleted) business; everyone else 403."""
-    member = (db.query(Membership)
-              .join(Business, Business.id == Membership.business_id)
-              .filter(Membership.user_id == user.id,
-                      Membership.role.in_(("owner", "admin")),
-                      Business.deleted_at.is_(None)).first())
-    if member is None:
-        raise HTTPException(403, "Admin logs are available to owner/admin only")
+    from ..users_service import user_has_permission
+    if not user_has_permission(db, user, "logs.view"):
+        raise HTTPException(403, "Missing permission: logs.view")
     return user
 
 

@@ -273,23 +273,21 @@ def mcp_get_not_supported():
 # ------------------------------------------------------------- admin plane
 def require_mcp_admin(user: User = Depends(current_user),
                       db: Session = Depends(get_db)) -> User:
-    member = (db.query(Membership)
-              .join(Business, Business.id == Membership.business_id)
-              .filter(Membership.user_id == user.id,
-                      Membership.role.in_(("owner", "admin")),
-                      Business.deleted_at.is_(None)).first())
-    if member is None:
-        raise HTTPException(403, "MCP settings are owner/admin only")
+    from ..users_service import user_has_permission
+    if not user_has_permission(db, user, "mcp.manage"):
+        raise HTTPException(403, "Missing permission: mcp.manage")
     return user
 
 
 def _admin_businesses(db, user) -> list:
-    return (db.query(Business)
+    from ..permissions import has_permission
+    rows = (db.query(Business, Membership)
             .join(Membership, Membership.business_id == Business.id)
             .filter(Membership.user_id == user.id,
-                    Membership.role.in_(("owner", "admin")),
                     Business.deleted_at.is_(None))
             .order_by(Business.name).all())
+    return [b for b, m in rows if has_permission(m.role, "mcp.manage")
+            or has_permission(user.role_key, "mcp.manage")]
 
 
 def _settings_payload(db, user) -> dict:

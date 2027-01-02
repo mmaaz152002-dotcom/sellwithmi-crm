@@ -160,8 +160,9 @@ def _require_global_read(db, user):
 
 def _require_global_admin(db, user):
     """Owner/admin in any business (ai.manage is owner/admin-only)."""
-    if not any(m.role in ("owner", "admin")
-               for m in _memberships(db, user)):
+    if not (has_permission(user.role_key, "ai.manage") or
+            any(has_permission(m.role, "ai.manage")
+                for m in _memberships(db, user))):
         raise HTTPException(403, "Missing permission: ai.manage")
 
 

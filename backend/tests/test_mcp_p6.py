@@ -542,11 +542,11 @@ def test_api_keys_lifecycle_secret_once():
                        db.query(McpCallLog).all()])
     assert full not in audit_blob and full not in usage_blob
     db.close()
-    # Scope wider than the caller (admin lacks users.view) rejected.
+    # Unknown/wider scope rejected (admin now has all permissions).
     assert err("crm_manage_api_key",
                {"action": "create", "business_id": s["a"],
-                "name": "wide", "scopes": ["crm:users.view"]},
-               token=s["admin_token"]) == "forbidden_permission"
+                "name": "wide", "scopes": ["crm:unknown.view"]},
+               token=s["admin_token"]) == "validation_failed"
     # Rotate: old revoked, new secret once. Then revoke the new one.
     done, first = confirm(
         "crm_manage_api_key",

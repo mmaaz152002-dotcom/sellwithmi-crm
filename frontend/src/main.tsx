@@ -4,6 +4,7 @@ import { BrowserRouter, Routes, Route, Navigate, Link, useNavigate } from "react
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import "./index.css";
 import { AuthProvider, useAuth } from "./lib/auth";
+import { api } from "./lib/api";
 import { registerPwa } from "./lib/pwa";
 import Shell from "./components/Shell";
 import NavGuard from "./components/NavGuard";
@@ -94,11 +95,37 @@ function publicPage(element: React.ReactNode) {
     </main>}>{element}</Suspense>;
 }
 
+function ForcePasswordChange() {
+  const { setMe } = useAuth();
+  const [current, setCurrent] = React.useState("");
+  const [next, setNext] = React.useState("");
+  const [err, setErr] = React.useState("");
+  return <main className="min-h-screen grid place-items-center p-4">
+    <form className="card p-6 max-w-md w-full space-y-3"
+      onSubmit={(e) => { e.preventDefault();
+        api.changePassword(current, next)
+          .then(() => api.me()).then(setMe)
+          .catch((x: any) => setErr(x.message)); }}>
+      <h1 className="text-xl font-semibold">Set a new password</h1>
+      <p className="text-sm text-[#555]">An admin set a temporary password
+        for you. Choose your own password to continue.</p>
+      {err && <p className="text-sm text-[#DC2626]">{err}</p>}
+      <input className="input" type="password" required
+        placeholder="Temporary password" value={current}
+        onChange={(e) => setCurrent(e.target.value)} />
+      <input className="input" type="password" required minLength={8}
+        placeholder="New password (min 8 characters)" value={next}
+        onChange={(e) => setNext(e.target.value)} />
+      <button className="btn-primary w-full">Save new password</button>
+    </form></main>;
+}
+
 function Protected() {
   const { me, loading } = useAuth();
   if (loading) return <main className="min-h-screen p-6 max-w-5xl mx-auto">
     <PageSkeleton variant="dashboard" label="Loading your workspace" /></main>;
   if (!me) return <Navigate to="/login" replace />;
+  if (me.user.must_change_password) return <ForcePasswordChange />;
   return <Shell />;
 }
 

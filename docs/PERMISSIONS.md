@@ -1,7 +1,11 @@
-# Permission matrix (backend-enforced, per business)
+# Permission matrix (backend-enforced)
 
-Roles: owner (all), admin, manager, sales, team, finance, viewer.
-Source of truth: `backend/app/permissions.py`; also `GET /api/v1/roles`.
+Roles are DB-configurable in All Businesses -> Settings -> User Roles
+(migration 0027): owner/admin (all), manager (all except core settings),
+cfo (manager minus marketing create/send), sales, team, finance, viewer,
+plus custom roles. One global role per user; business access per user.
+Source of truth: `user_roles` table seeded from `backend/app/permissions.py`;
+also `GET /api/v1/admin/roles`. Table below is the legacy default snapshot.
 
 | Permission | owner | admin | manager | sales | team | finance | viewer |
 |---|---|---|---|---|---|---|---|

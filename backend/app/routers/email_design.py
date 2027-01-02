@@ -45,7 +45,7 @@ def _can_view(m): return any(has_permission(m.role, p) for p in
 def _can_create(m): return any(has_permission(m.role, p) for p in
     ("email.edit", "inbox.send", "inbox.edit"))
 def _can_manage(m): return any(has_permission(m.role, p) for p in
-    ("settings.edit", "email.accounts.manage"))
+    ("settings.edit", "email.accounts.manage", "email.brand.manage"))
 
 
 def _require(db, business_id, user, check, label):
@@ -137,7 +137,7 @@ def put_brand_kit(business_id: str, body: BrandKitIn,
                   user: User = Depends(current_user),
                   db: Session = Depends(get_db)):
     _require(db, business_id, user, _can_manage,
-             "settings.edit or email.accounts.manage")
+             "email.brand.manage")
     from ..email_design import FONTS
     for field in ("primary_color", "secondary_color", "background_color",
                   "text_color", "link_color", "button_background", "button_color"):

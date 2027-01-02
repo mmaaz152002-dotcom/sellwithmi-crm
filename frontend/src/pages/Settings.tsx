@@ -4,9 +4,10 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../lib/api";
 import { useAuth } from "../lib/auth";
 import {
-  canSeeSettingsTab, currentMembership, hasPermission, isAdminAnywhere,
+  canSeeSettingsTab, currentMembership, isAdminAnywhere, membershipHas,
   visibleSettingsTabs,
 } from "../lib/navigation";
+import { RolesSettings, UsersSettings } from "../components/UsersRoles";
 import LlmSettings from "../components/LlmSettings";
 import McpSettings from "../components/McpSettings";
 import { ApiSettingsSection } from "../components/ApiSettings";
@@ -15,7 +16,6 @@ import SecuritySettings from "../components/SecuritySettings";
 import EmailConnections from "../components/EmailConnections";
 import AdminLogs from "../components/AdminLogs";
 
-const ROLES = ["admin", "manager", "sales", "team", "finance", "viewer"];
 
 /* Settings matrix (see lib/navigation.ts):
  * - General tab always: profile, 2FA/sessions and notifications are
@@ -31,14 +31,14 @@ export default function Settings() {
   const { businessId, setBusinessId, me } = useAuth();
   const [params, setParams] = useSearchParams();
   const tabParam = params.get("tab");
-  const tab = tabParam === "email" ? "email"
+  const tab = tabParam === "users" ? "users"
+    : tabParam === "roles" ? "roles"
+    : tabParam === "email" ? "email"
     : tabParam === "logs" ? "logs"
     : tabParam === "llm" ? "llm"
     : tabParam === "mcp" ? "mcp" : "general";
   const setTab = (t: string) => setParams(t === "general" ? {} : { tab: t });
   const [name, setName] = useState("");
-  const [email, setEmail] = useState("");
-  const [role, setRole] = useState("sales");
   const [msg, setMsg] = useState("");
   const { data: businesses = [] } = useQuery({
     queryKey: ["businesses"], queryFn: api.businesses });
@@ -52,12 +52,11 @@ export default function Settings() {
   const showMcpTab = canSeeSettingsTab("mcp", businessId, memberships);
   const membership = currentMembership(businessId, memberships);
   const can = (permission: string) =>
-    Boolean(membership && hasPermission(membership.role, permission));
+    Boolean(membership && membershipHas(membership, permission));
+  const showUsersTab = canSeeSettingsTab("users", businessId, memberships);
+  const showRolesTab = canSeeSettingsTab("roles", businessId, memberships);
   const activeId = isAll ? undefined : businessId;
   const active = businesses.find((b) => b.id === activeId);
-  const { data: members = [] } = useQuery({
-    queryKey: ["members", activeId],
-    queryFn: () => api.members(activeId!), enabled: !!activeId });
   const { data: audit = [] } = useQuery({
     queryKey: ["audit", activeId],
     queryFn: () => api.audit(activeId!),
@@ -67,12 +66,6 @@ export default function Settings() {
     onSuccess: () => { setName("");
       qc.invalidateQueries({ queryKey: ["businesses"] });
       setMsg("Business created."); },
-    onError: (e: any) => setMsg(e.message) });
-  const invite = useMutation({
-    mutationFn: () => api.invite(activeId!, email, role),
-    onSuccess: () => { setEmail("");
-      qc.invalidateQueries({ queryKey: ["members", activeId] });
-      setMsg("Invite sent (Mailpit locally) or existing user added."); },
     onError: (e: any) => setMsg(e.message) });
 
   const hiddenTab = (label: string) => <section className="card p-5">
@@ -97,11 +90,15 @@ export default function Settings() {
           ? "Admin error and warning logs across all businesses (Owner/Admin only)."
         : tab === "llm"
           ? "OpenRouter models per AI task — global defaults with per-business overrides."
+        : tab === "users"
+          ? "All users, their role and business access (Admin only)."
+        : tab === "roles"
+          ? "Configurable roles and the permission matrix (Admin only)."
         : tab === "mcp"
           ? "MCP + chatbot tools: master/group/tool toggles, approval tiers and usage."
           : isAll
             ? "Your profile, security and notifications — plus every business you can access."
-            : `Your profile and security, plus ${active?.name ?? "this business"} team and integrations.`}</p></div>
+            : `Your profile and security, plus ${active?.name ?? "this business"} integrations.`}</p></div>
     <div className="flex gap-1 overflow-x-auto" role="tablist"
       aria-label="Settings sections">
       {tabs.map(({ id, label }) =>
@@ -109,7 +106,11 @@ export default function Settings() {
           onClick={() => setTab(id)}
           className={`px-4 py-2 rounded-full text-sm font-semibold whitespace-nowrap ${tab === id ? "bg-[#2E2E2E] text-white" : "bg-white border border-[#E5E7EB]"}`}>{label}</button>)}
     </div>
-    {tab === "email"
+    {tab === "users"
+      ? (showUsersTab ? <UsersSettings /> : hiddenTab("Users"))
+      : tab === "roles"
+        ? (showRolesTab ? <RolesSettings /> : hiddenTab("User Roles"))
+      : tab === "email"
       ? (showEmailTab
           ? <EmailConnections activeBusinessId={businesses[0]?.id}
               businesses={businesses} />
@@ -151,60 +152,19 @@ export default function Settings() {
               <span className="text-[#777]">({b.slug} · {b.currency})</span></span>
             <span className="capitalize text-[#007A38] font-semibold">{b.role}</span>
           </li>)}</ul>
+        {memberships.some((m) => membershipHas(m, "business.manage")) &&
         <form className="flex gap-2 mt-4"
           onSubmit={(e) => { e.preventDefault(); create.mutate(); }}>
           <input className="input" placeholder="New business name" value={name}
             onChange={(e) => setName(e.target.value)} required />
           <button className="btn-primary shrink-0" disabled={create.isPending}>
-            Add</button></form>
+            Add</button></form>}
       </section>
-      {!isAll && <section className="card p-5">
-        <h2 className="font-semibold">Team — {active?.name || "—"}</h2>
-        <ul className="mt-3 space-y-2">{members.map((m) =>
-          <li key={m.membership_id}
-            className="flex items-center justify-between gap-2 text-sm">
-            <span><span className="font-medium">{m.name}</span>{" "}
-              <span className="text-[#777]">{m.email}</span></span>
-            {can("users.manage")
-              ? <span className="flex items-center gap-2">
-                  <select className="border rounded-full px-2 py-1 capitalize"
-                    value={m.role} aria-label={`Role for ${m.name}`}
-                    onChange={(e) => api.patchRole(activeId!, m.membership_id,
-                      e.target.value)
-                      .then(() => qc.invalidateQueries(
-                        { queryKey: ["members", activeId] }))
-                      .catch((x: any) => setMsg(x.message))}>
-                    {["owner", ...ROLES].map((r) =>
-                      <option key={r} value={r}>{r}</option>)}
-                  </select>
-                  <button className="text-[#DC2626] font-semibold"
-                    onClick={() => api.removeMember(activeId!, m.membership_id)
-                      .then(() => qc.invalidateQueries(
-                        { queryKey: ["members", activeId] }))
-                      .catch((x: any) => setMsg(x.message))}>Remove</button>
-                </span>
-              : <span className="capitalize text-[#007A38] font-semibold">
-                  {m.role}</span>}
-          </li>)}</ul>
-        {can("users.manage")
-          ? <form className="flex flex-wrap gap-2 mt-4"
-              onSubmit={(e) => { e.preventDefault(); invite.mutate(); }}>
-              <input className="input flex-1 min-w-[180px]" type="email"
-                placeholder="teammate@email.com" value={email}
-                onChange={(e) => setEmail(e.target.value)} required />
-              <select className="border rounded-full px-3 capitalize"
-                value={role} aria-label="Invite role"
-                onChange={(e) => setRole(e.target.value)}>
-                {ROLES.map((r) => <option key={r} value={r}>{r}</option>)}</select>
-              <button className="btn-primary" disabled={invite.isPending}>
-                Invite</button></form>
-          : <p className="text-sm text-[#777] mt-3">
-              Only owners and admins can invite people or change roles.</p>}
-      </section>}
       {isAll && memberships.length > 0 && <section className="card p-5">
         <h2 className="font-semibold">Per-business settings</h2>
         <p className="text-sm text-[#555] mt-2">
-          Team, AI, API keys/webhooks and the audit log belong to one
+          AI, API keys/webhooks and the audit log belong to one.
+          Users and roles live under All Businesses → Settings → Users.
           business. Select a business to manage them:</p>
         <div className="mt-4 flex flex-wrap gap-2">
           {memberships.map((m) => <button key={m.business_id}

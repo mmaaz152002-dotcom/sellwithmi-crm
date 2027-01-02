@@ -610,7 +610,7 @@ def _can_view_email(m): return any(has_permission(m.role, p) for p in
 def _can_create_template(m): return any(has_permission(m.role, p) for p in
     ("email.edit", "inbox.send", "inbox.edit"))
 def _can_manage_shared(m): return any(has_permission(m.role, p) for p in
-    ("settings.edit", "email.accounts.manage"))
+    ("settings.edit", "email.accounts.manage", "email.brand.manage"))
 
 def _require_view(db, business_id, user):
     m = get_membership(db, user, business_id)

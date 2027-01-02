@@ -49,8 +49,10 @@ def iso(v):
 
 # ---------- admin scope ----------
 def admin_business_ids(db: Session, user: User) -> set[str]:
+    from .permissions import has_permission
     return {m.business_id for m in db.query(Membership).filter_by(user_id=user.id).all()
-            if m.role in ADMIN_ROLES
+            if (has_permission(m.role, "email.accounts.manage")
+                or has_permission(user.role_key, "email.accounts.manage"))
             and (b := db.get(Business, m.business_id)) and not b.deleted_at}
 
 
@@ -60,7 +62,12 @@ def membership(db: Session, user_id: str, business_id: str) -> Membership | None
 
 def is_admin_of(db: Session, user_id: str, business_id: str) -> bool:
     m = membership(db, user_id, business_id)
-    return bool(m and m.role in ADMIN_ROLES)
+    if not m:
+        return False
+    from .permissions import has_permission
+    u = db.get(User, user_id)
+    return has_permission(m.role, "email.accounts.manage") or \
+        bool(u and has_permission(u.role_key, "email.accounts.manage"))
 
 
 def assignments_of(db: Session, identity_id: str) -> list[EmailIdentityAssignment]:

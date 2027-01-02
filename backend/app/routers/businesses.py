@@ -7,7 +7,7 @@ from ..db import get_db
 from ..deps import current_user, get_membership, require_permission
 from ..models import ActionToken, AuditLog, Business, Membership, User, now
 from datetime import datetime, timedelta, timezone
-from ..permissions import PERMISSIONS, ROLES
+from ..permissions import PERMISSIONS, ROLES, expand, has_permission, role_permissions
 from ..schemas import AuditOut, BusinessIn, BusinessOut, BusinessPatch, InviteIn, MemberOut, RolePatch
 from ..security import hash_token, new_opaque_token, send_email
 
@@ -17,20 +17,25 @@ def out(b, role): return BusinessOut(id=b.id,name=b.name,slug=b.slug,color=b.col
 
 @router.get("/businesses", response_model=list[BusinessOut])
 def list_businesses(user: User = Depends(current_user), db: Session = Depends(get_db)):
+    if user.business_access_all:
+        from ..users_service import sync_memberships
+        sync_memberships(db, user); db.commit()
     rows = db.query(Membership, Business).join(Business).filter(Membership.user_id==user.id, Business.deleted_at.is_(None)).order_by(Business.name).all()
     return [out(b,m.role) for m,b in rows]
 
 @router.post("/businesses", response_model=BusinessOut, status_code=201)
 def create_business(body: BusinessIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    if not has_permission(user.role_key, "business.manage"):
+        raise HTTPException(403, "Missing permission: business.manage")
     slug = body.slug or re.sub(r"[^a-z0-9]+","-",body.name.lower()).strip("-")
     if db.query(Business).filter_by(slug=slug).first():
         raise HTTPException(409, "Business slug already exists")
     b = Business(name=body.name, slug=slug, color=body.color, currency=body.currency.upper(), timezone=body.timezone)
     db.add(b); db.flush()
-    db.add(Membership(user_id=user.id, business_id=b.id, role="owner"))
+    db.add(Membership(user_id=user.id, business_id=b.id, role=user.role_key))
     audit(db, business_id=b.id, actor_id=user.id, action="business.create", entity_type="business", entity_id=b.id)
     db.commit(); db.refresh(b)
-    return out(b, "owner")
+    return out(b, user.role_key)
 
 @router.get("/businesses/{business_id}", response_model=BusinessOut)
 def get_business(business_id: str, m: Membership = Depends(require_permission("business.view")), db: Session = Depends(get_db)):
@@ -47,7 +52,7 @@ def patch_business(business_id: str, body: BusinessPatch, m: Membership = Depend
 
 @router.delete("/businesses/{business_id}")
 def delete_business(business_id: str, m: Membership = Depends(require_permission("settings.edit")), db: Session = Depends(get_db)):
-    if m.role != "owner": raise HTTPException(403, "Only an owner can delete a business")
+    if not has_permission(m.role, "business.manage"): raise HTTPException(403, "Missing permission: business.manage")
     b = db.get(Business, business_id); b.deleted_at = now(); b.status = "archived"
     audit(db, business_id=b.id, actor_id=m.user_id, action="business.delete", entity_type="business", entity_id=b.id)
     db.commit(); return {"ok": True}
@@ -64,12 +69,19 @@ def invite(business_id: str, body: InviteIn, m: Membership = Depends(require_per
     if existing:
         if db.query(Membership).filter_by(user_id=existing.id, business_id=business_id).first():
             raise HTTPException(409, "User is already a member")
-        db.add(Membership(user_id=existing.id, business_id=business_id, role=body.role))
+        existing.role_key = body.role
+        if not existing.business_access_all:
+            db.add(Membership(user_id=existing.id, business_id=business_id, role=body.role))
+        from ..users_service import sync_memberships
+        db.flush(); sync_memberships(db, existing)
         audit(db, business_id=business_id, actor_id=m.user_id, action="member.add_existing", entity_type="user", entity_id=existing.id, details={"role":body.role})
         db.commit(); return {"ok": True, "added_existing_user": True}
     token = new_opaque_token()
+    import json as _json
     db.add(ActionToken(kind="invite", email=email, token_hash=hash_token(token), business_id=business_id,
-        role=body.role, invited_by=m.user_id, expires_at=datetime.now(timezone.utc)+timedelta(days=7)))
+        role=body.role, invited_by=m.user_id,
+        data=_json.dumps({"business_access_all": False, "business_ids": [business_id]}),
+        expires_at=datetime.now(timezone.utc)+timedelta(days=7)))
     audit(db, business_id=business_id, actor_id=m.user_id, action="member.invite", entity_type="invite", details={"email":email,"role":body.role})
     db.commit()
     from ..email_connections_service import send_system_email
@@ -81,11 +93,14 @@ def invite(business_id: str, body: InviteIn, m: Membership = Depends(require_per
 def patch_member(business_id: str, membership_id: str, body: RolePatch, m: Membership = Depends(require_permission("users.manage")), db: Session = Depends(get_db)):
     target = db.query(Membership).filter_by(id=membership_id, business_id=business_id).first()
     if not target: raise HTTPException(404, "Member not found")
-    if target.role == "owner" and body.role != "owner":
-        owners = db.query(Membership).filter_by(business_id=business_id, role="owner").count()
-        if owners <= 1: raise HTTPException(400, "Cannot demote the last owner")
-    if body.role == "owner" and m.role != "owner":
-        raise HTTPException(403, "Only an owner can grant owner role")
+    from ..users_service import active_admin_count, sync_memberships
+    tu = db.get(User, target.user_id)
+    if tu and has_permission(tu.role_key, "users.manage") and \
+            not has_permission(body.role, "users.manage") and \
+            active_admin_count(db, exclude_user_id=tu.id) == 0:
+        raise HTTPException(400, "Cannot demote the last admin")
+    if tu:
+        tu.role_key = body.role; db.flush(); sync_memberships(db, tu)
     target.role = body.role
     audit(db, business_id=business_id, actor_id=m.user_id, action="member.role_change", entity_type="membership", entity_id=target.id, details={"role":body.role})
     db.commit()
@@ -96,8 +111,9 @@ def patch_member(business_id: str, membership_id: str, body: RolePatch, m: Membe
 def remove_member(business_id: str, membership_id: str, m: Membership = Depends(require_permission("users.manage")), db: Session = Depends(get_db)):
     target = db.query(Membership).filter_by(id=membership_id, business_id=business_id).first()
     if not target: raise HTTPException(404, "Member not found")
-    if target.role == "owner" and db.query(Membership).filter_by(business_id=business_id, role="owner").count() <= 1:
-        raise HTTPException(400, "Cannot remove the last owner")
+    tu = db.get(User, target.user_id)
+    if tu and tu.business_access_all:
+        raise HTTPException(400, "User has access to all businesses; change it in Settings -> Users")
     audit(db, business_id=business_id, actor_id=m.user_id, action="member.remove", entity_type="membership", entity_id=target.id)
     db.delete(target); db.commit(); return {"ok": True}
 
@@ -108,5 +124,10 @@ def audit_logs(business_id: str, m: Membership = Depends(require_permission("aud
         entity_type=r.entity_type,entity_id=r.entity_id,details=r.details,created_at=r.created_at.isoformat()) for r in rows]
 
 @router.get("/roles")
-def roles(user: User = Depends(current_user)):
-    return {"roles": ROLES, "permissions": {r: sorted(p) for r,p in PERMISSIONS.items()}}
+def roles(user: User = Depends(current_user), db: Session = Depends(get_db)):
+    from ..users_service import ensure_default_roles, role_dict
+    from ..models import UserRole
+    ensure_default_roles(db)
+    roles = db.query(UserRole).order_by(UserRole.sort_order).all()
+    return {"roles": [r.key for r in roles],
+            "permissions": {r.key: expand(role_permissions(r.key)) for r in roles}}

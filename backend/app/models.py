@@ -18,8 +18,27 @@ class User(Base):
     totp_secret_encrypted: Mapped[str | None] = mapped_column(Text, nullable=True)
     totp_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
     totp_recovery_hashes: Mapped[str | None] = mapped_column(Text, nullable=True)  # JSON list of sha256 hashes
+    # Users module (0027): one global role; business access is per user
+    # (all businesses by default, else Membership rows = allowed set).
+    role_key: Mapped[str] = mapped_column(String(50), default="viewer", index=True)
+    business_access_all: Mapped[bool] = mapped_column(Boolean, default=False)
+    must_change_password: Mapped[bool] = mapped_column(Boolean, default=False)
+    last_login_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
     memberships = relationship("Membership", back_populates="user", cascade="all, delete-orphan")
+
+class UserRole(Base):
+    """Configurable role: permission keys JSON (see permissions.py)."""
+    __tablename__ = "user_roles"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    key: Mapped[str] = mapped_column(String(50), unique=True, index=True)
+    name: Mapped[str] = mapped_column(String(100))
+    description: Mapped[str] = mapped_column(String(500), default="")
+    permissions: Mapped[str] = mapped_column(Text, default="[]")  # JSON list
+    is_system: Mapped[bool] = mapped_column(Boolean, default=False)
+    sort_order: Mapped[int] = mapped_column(Integer, default=99)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
 
 class Business(Base):
     __tablename__ = "businesses"
@@ -40,7 +59,7 @@ class Membership(Base):
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
     user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
     business_id: Mapped[str] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), index=True)
-    role: Mapped[str] = mapped_column(String(20), default="viewer")
+    role: Mapped[str] = mapped_column(String(50), default="viewer")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
     user = relationship("User", back_populates="memberships")
     business = relationship("Business", back_populates="memberships")
@@ -65,8 +84,9 @@ class ActionToken(Base):
     email: Mapped[str] = mapped_column(String(320), index=True)
     token_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
     business_id: Mapped[str | None] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), nullable=True)
-    role: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    role: Mapped[str | None] = mapped_column(String(50), nullable=True)
     invited_by: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    data: Mapped[str | None] = mapped_column(Text, nullable=True)  # JSON invite payload (business access)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)

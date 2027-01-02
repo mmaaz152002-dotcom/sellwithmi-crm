@@ -1,5 +1,5 @@
-export type Membership = { business_id:string; business_name:string; business_slug:string; role:string; color:string; currency:string };
-export type Me = { user:{id:string;name:string;email:string;is_active:boolean}; memberships:Membership[] };
+export type Membership = { business_id:string; business_name:string; business_slug:string; role:string; color:string; currency:string; permissions?:string[] };
+export type Me = { user:{id:string;name:string;email:string;is_active:boolean;role_key?:string;business_access_all?:boolean;must_change_password?:boolean;permissions?:string[]}; memberships:Membership[] };
 export type Business = { id:string;name:string;slug:string;color:string;currency:string;timezone:string;status:string;role:string };
 export type Member = { membership_id:string;user_id:string;name:string;email:string;role:string };
 
@@ -141,4 +141,5 @@ export const api = {
   patchRole:(id:string,mid:string,role:string)=>req<Member>(`/api/v1/businesses/${id}/members/${mid}`,{method:"PATCH",body:JSON.stringify({role})}),
   removeMember:(id:string,mid:string)=>req(`/api/v1/businesses/${id}/members/${mid}`,{method:"DELETE"}),
   audit:(id:string)=>req<any[]>(`/api/v1/businesses/${id}/audit-logs`),
+  changePassword:(current_password:string,new_password:string)=>req("/api/v1/auth/change-password",{method:"POST",body:JSON.stringify({current_password,new_password})}),
 };

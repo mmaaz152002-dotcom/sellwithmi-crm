@@ -10,9 +10,13 @@ class LoginIn(BaseModel):
     totp_code: str | None = None
 class UserOut(BaseModel):
     id: str; name: str; email: str; is_active: bool
+    role_key: str = "viewer"; business_access_all: bool = False
+    must_change_password: bool = False
+    permissions: list[str] = []
     model_config = {"from_attributes": True}
 class MembershipOut(BaseModel):
     business_id: str; business_name: str; business_slug: str; role: str; color: str; currency: str
+    permissions: list[str] = []
 class MeOut(BaseModel):
     user: UserOut; memberships: list[MembershipOut]
 class BusinessIn(BaseModel):
@@ -31,9 +35,9 @@ class BusinessOut(BaseModel):
     id: str; name: str; slug: str; color: str; currency: str; timezone: str; status: str; role: str
 class InviteIn(BaseModel):
     email: EmailStr
-    role: str = Field(pattern=r"^(admin|manager|sales|team|finance|viewer)$")
+    role: str = Field(default="viewer", max_length=50)
 class RolePatch(BaseModel):
-    role: str = Field(pattern=r"^(owner|admin|manager|sales|team|finance|viewer)$")
+    role: str = Field(max_length=50)
 class MemberOut(BaseModel):
     membership_id: str; user_id: str; name: str; email: str; role: str
 class ResetRequestIn(BaseModel): email: EmailStr

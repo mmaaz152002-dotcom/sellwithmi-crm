@@ -1576,3 +1576,31 @@ Management permission api_keys.manage (owner/admin only).
   smart_link (email.edit auto, slug auto from name on create),
   crm_delete_smart_link (email.edit confirm floor) — thin
   adapter over the router/service, handlers flush only.
+
+## Users + User Roles (2027-01-02, migration 0027)
+
+- Users + User Roles module (2027-01-02, migration 0027): All Businesses
+  -> Settings -> Users and Settings -> User Roles, admin only
+  (users.manage / roles.manage); per-business Team UI removed (legacy
+  member endpoints kept, syncing global role/access). One global role per
+  user (users.role_key -> user_roles, DB-configurable permission matrix
+  by menu group View/Create-Edit/Delete/Configure; custom roles
+  create/clone/delete with in-use/system guards). System roles:
+  Owner/Admin (all), Manager (all except core settings: LLM ai.manage,
+  Email SMTP email.accounts.manage, Logs, MCP, Users/Roles, API keys,
+  business/settings manage), CFO (Manager minus marketing create/send:
+  email.edit/send, automations.edit, email.brand.manage; view-only
+  campaigns, inbox + finance full), Sales/Team/Finance/Viewer kept.
+  Business access is per USER (business_access_all default for new
+  users, else selected businesses; Membership rows = allowed set,
+  Membership.role synced to global role so REST + MCP permission checks
+  enforce the matrix; nav uses server permissions from /me). Users:
+  list/search, add/invite (payload role+access), edit name/email/role/
+  access, temporary password (force change next login, sessions
+  revoked), password recovery email via system SMTP, 2FA reset, revoke
+  sessions, deactivate/reactivate, last login, pending invites
+  resend/revoke, effective-access preview, last-admin + self-demote/
+  deactivate guards, Admin cannot lose users/roles permissions, audit
+  log on all changes. Migration derives global role = highest legacy
+  membership (owner -> admin), access from existing memberships
+  (access_all only for admins already in every business).

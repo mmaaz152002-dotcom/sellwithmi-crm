@@ -18,7 +18,12 @@ test("permission mirror matches backend roles", () => {
   assert.equal(hasPermission("owner", "anything.at.all"), true);
   assert.equal(hasPermission("admin", "finance.view"), true);
   assert.equal(hasPermission("manager", "finance.view"), true);
-  assert.equal(hasPermission("manager", "finance.edit"), false);
+  assert.equal(hasPermission("manager", "finance.edit"), true);
+  assert.equal(hasPermission("manager", "users.manage"), false);
+  assert.equal(hasPermission("manager", "ai.manage"), false);
+  assert.equal(hasPermission("cfo", "email.view"), true);
+  assert.equal(hasPermission("cfo", "email.edit"), false);
+  assert.equal(hasPermission("cfo", "finance.edit"), true);
   assert.equal(hasPermission("sales", "finance.view"), false);
   assert.equal(hasPermission("sales", "automations.view"), true);
   assert.equal(hasPermission("sales", "automations.edit"), false);
@@ -128,7 +133,7 @@ test("mobile bottom nav fills gaps from visible items", () => {
 test("settings tabs: Email + Logs only Owner/Admin in All Businesses", () => {
   const admin = [m("a", "admin")];
   assert.deepEqual(visibleSettingsTabs("all", admin).map((t) => t.id),
-    ["general", "llm", "email", "logs", "mcp"]);
+    ["general", "users", "roles", "email", "logs", "mcp", "llm"]);
   assert.deepEqual(visibleSettingsTabs("a", admin).map((t) => t.id),
     ["general", "llm"]);
   assert.deepEqual(visibleSettingsTabs("all", [m("a", "manager")])

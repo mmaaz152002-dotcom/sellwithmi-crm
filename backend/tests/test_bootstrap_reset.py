@@ -52,7 +52,7 @@ def test_bootstrap_creates_no_sample_records(tmp_path):
     bootstrap(db, _settings())  # idempotent
     assert db.query(User).count() == 1
     assert db.query(Business).count() == 3
-    assert db.query(Membership).filter_by(role="owner").count() == 3
+    assert db.query(Membership).filter_by(role="admin").count() == 3
     assert db.query(Pipeline).count() == 5
     assert db.query(PipelineStage).count() > 0
     assert db.query(FinanceCategory).count() > 0

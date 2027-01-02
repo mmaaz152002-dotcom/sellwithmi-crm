@@ -60,7 +60,8 @@ def bootstrap(db, settings=None) -> User:
     user = db.query(User).filter_by(email=s.seed_owner_email.lower()).first()
     if not user:
         user = User(name=s.seed_owner_name, email=s.seed_owner_email.lower(),
-                    password_hash=hash_password(s.seed_owner_password))
+                    password_hash=hash_password(s.seed_owner_password),
+                    role_key="admin", business_access_all=True)
         db.add(user)
         db.flush()
         print(f"created owner {user.email}")
@@ -73,8 +74,10 @@ def bootstrap(db, settings=None) -> User:
             db.flush()
             print(f"created business {name}")
         if not db.query(Membership).filter_by(user_id=user.id, business_id=b.id).first():
-            db.add(Membership(user_id=user.id, business_id=b.id, role="owner"))
+            db.add(Membership(user_id=user.id, business_id=b.id, role=user.role_key))
         ensure_defaults(db, b)
+    from .users_service import ensure_default_roles
+    ensure_default_roles(db)
     db.commit()
     print("bootstrap complete (owner + businesses + defaults, no sample data)")
     return user

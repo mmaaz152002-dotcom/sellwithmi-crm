@@ -25,7 +25,7 @@ def test_register_owner_login_me_and_businesses():
 def test_create_business_and_csrf_guard():
     assert client.post("/api/v1/businesses", json={"name":"New SaaS"}).status_code == 403  # no CSRF header
     r = client.post("/api/v1/businesses", json={"name":"New SaaS"}, headers=H)
-    assert r.status_code == 201 and r.json()["role"] == "owner"
+    assert r.status_code == 201 and r.json()["role"] == "admin"
 
 def test_invite_isolation_and_permission_denial():
     biz = client.get("/api/v1/businesses").json()

@@ -8,7 +8,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from .config import get_settings, validate_settings
 from .routers import (admin_logs, ai, analytics, auth, automations, businesses,
                       contacts, deals, email, email_connections, email_design, finance,
-                      inbox, mcp, projects, productivity, public_api, smart_links)
+                      inbox, mcp, projects, productivity, public_api, smart_links, users)
 from .system_log_service import log_system_event, log_warning
 
 settings = get_settings()
@@ -190,3 +190,4 @@ app.include_router(productivity.router)
 app.include_router(public_api.router)
 app.include_router(mcp.router)
 app.include_router(smart_links.router)
+app.include_router(users.router)
