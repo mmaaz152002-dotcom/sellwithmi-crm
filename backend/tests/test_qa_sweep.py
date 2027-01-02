@@ -111,3 +111,14 @@ def test_ai_transport_ignores_proxy_env(monkeypatch):
     captured.clear()
     assert ai._default_get_transport("/models", {}, 5) == {"ok": True}
     assert captured.get("trust_env") is False
+
+
+def test_placeholder_email_body_blocks_publish_validation():
+    from app.automation_service import _has_email_body
+    assert not _has_email_body({})
+    assert not _has_email_body(
+        {"body_text": "Write something…\n\nYou are receiving this email "
+                      "because you subscribed or contacted us."})
+    assert not _has_email_body({"body_html": "<p>Write something…</p>"})
+    assert _has_email_body({"body_text": "Real welcome text"})
+    assert _has_email_body({"body_html": "<p>Hello</p>"})

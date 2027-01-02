@@ -508,6 +508,22 @@ def _validate_condition_refs(db, business_id, conditions, path, step_path,
                     bad(f"Unknown email activity: {v}")
 
 
+def _has_email_body(cfg) -> bool:
+    """True when a custom email body has real content. The block
+    editor's starter placeholder ("Write something…") alone does not
+    count — opening the panel autosaves it, and publishing must not
+    send placeholder text to contacts."""
+    text = str(cfg.get("body_text") or "")
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()
+             and not ln.strip().startswith("You are receiving this email")]
+    if lines:
+        return lines != ["Write something…"]
+    html = str(cfg.get("body_html") or "")
+    if html:
+        return "Write something" not in html
+    return bool(cfg.get("design_json"))
+
+
 def _exists(db, model, business_id, row_id=None, name=None, **extra):
     q = db.query(model).filter_by(business_id=business_id, **extra)
     if row_id:
@@ -676,11 +692,10 @@ def _validate_step_refs(db, business_id, steps, step_path, errors):
         elif kind == "send_custom_email":
             if not cfg.get("subject"):
                 bad("subject", "Write a subject for the custom email")
-            if not (cfg.get("body_html") or cfg.get("body_text") or cfg.get("design_json")):
+            if not _has_email_body(cfg):
                 bad("body_text", "Write the custom email body")
         elif kind == "send_email":
-            has_custom = bool(cfg.get("subject") or cfg.get("body_html")
-                              or cfg.get("body_text") or cfg.get("design_json"))
+            has_custom = _has_email_body(cfg)
             if cfg.get("template_id") or cfg.get("template_name"):
                 q = db.query(EmailTemplate).filter_by(
                     business_id=business_id, visibility="shared").filter(
@@ -693,6 +708,8 @@ def _validate_step_refs(db, business_id, steps, step_path, errors):
                         "Shared email template not found in this business")
             elif not has_custom:
                 bad("template_name", "Choose an email template or write a custom email")
+            elif not cfg.get("subject"):
+                bad("subject", "Write a subject for the custom email")
         elif kind in ("enroll_sequence", "stop_sequence"):
             if cfg.get("sequence_id") or cfg.get("sequence_name"):
                 q = db.query(EmailSequence).filter_by(business_id=business_id).filter(

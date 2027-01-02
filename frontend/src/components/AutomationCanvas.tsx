@@ -1057,8 +1057,13 @@ function SendEmailForm({ businessId, cfg, set, shared, template,
   set: (patch: Record<string, unknown>) => void;
   shared: EmailTemplate[]; template?: EmailTemplate;
   templatesLoading: boolean; templatesFailed: boolean }) {
+  // Default to template unless the step already carries custom
+  // content: opening the panel must not turn an unconfigured step
+  // into a "custom email" holding the editor's starter placeholder.
   const [mode, setMode] = useState<"template" | "custom">(
-    cfg.template_id || cfg.template_name ? "template" : "custom");
+    cfg.template_id || cfg.template_name ? "template"
+    : cfg.subject || cfg.body_html || cfg.body_text || cfg.design_json
+      ? "custom" : "template");
   const previewText = template
     ? (template.body_text || (template.body_html || "")
         .replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim()) : "";

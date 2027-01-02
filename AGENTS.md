@@ -150,7 +150,16 @@ Contact/Company → Deal (sales Kanban, product line items with prices)
   (lifecycle etc.) showed "unknown field" — normalized in builder;
   (7) campaign Continue disabled with no hint when name empty — hint
   added. Regression tests: backend/tests/test_qa_sweep.py + funnel/
-  chatbot assertions updated.
+  chatbot assertions updated. Pass 2 (same day): LLM per-task Test,
+  MCP toggles, Logs delete, API keys rotate/revoke UI, contacts bulk
+  Organize menu, inbox duplicate-deal warning (409 dialog), Finance
+  Save & Close, campaign Save-as-draft verified. Bug fixed: opening
+  an unconfigured send_email panel defaulted to custom mode and the
+  block editor autosaved its "Write something…" starter, so Publish
+  succeeded and would send placeholder text — panel defaults to
+  template mode unless custom content exists; backend validation
+  treats placeholder-only bodies as empty and custom email requires
+  a subject. First QA push: 978c39d.
 
 - Navigation white-flash fix + transitions (2027-01-02, frontend
   only): root cause was the top-level Suspense in main.tsx wrapping
