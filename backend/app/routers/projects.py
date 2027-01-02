@@ -16,7 +16,7 @@ from pathlib import Path
 
 from fastapi import (APIRouter, Depends, File, HTTPException, UploadFile)
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.orm import Session
 
 from ..audit import audit
@@ -32,7 +32,7 @@ from ..permissions import has_permission
 from ..project_service import (DEFAULT_STAGES, create_stages, create_task_record,
                                ensure_templates, instantiate_template, notify,
                                parse_mentions, scan_overdue_tasks,
-                               spawn_recurring)
+                               spawn_recurring, validate_template_payload)
 from .finance import collected_amount
 
 router = APIRouter(tags=["projects"])
@@ -67,11 +67,64 @@ def iso(dt):
     return aware(dt).isoformat() if dt else None
 
 
+# Money columns are 32-bit integers in Postgres; unbounded input used to
+# 500 there (and render absurd budgets in the UI). Cap well below int32.
+MAX_MINOR = 2_000_000_000
+COLOR_PATTERN = r"^#[0-9A-Fa-f]{6}$"
+CURRENCY_PATTERN = r"^[A-Za-z]{3}$"
+
+
+def _strip_required(value):
+    """Trim names/titles. Whitespace-only is rejected by the field's
+    pattern=r"\S" (a ValueError here would carry a non-JSON-serializable
+    ctx through the global validation handler and turn 422 into 500)."""
+    return str(value).strip() if value is not None else value
+
+
+def _json_list(raw) -> list:
+    """Defensive JSON-column read: legacy/malformed values must not crash
+    serialization or the frontend (labels.map on a string broke the UI)."""
+    try:
+        value = json.loads(raw or "[]")
+    except (ValueError, TypeError):
+        return []
+    return value if isinstance(value, list) else []
+
+
+def _json_dict(raw) -> dict:
+    try:
+        value = json.loads(raw or "{}")
+    except (ValueError, TypeError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _reject_nulls(data: dict, fields: tuple[str, ...]):
+    """Explicit null for a non-nullable column used to 500 at commit."""
+    for field in fields:
+        if field in data and data[field] is None:
+            raise HTTPException(422, f"{field} must not be null")
+
+
+def _check_date_order(start_at, due_at):
+    if start_at and due_at and aware(start_at) > aware(due_at):
+        raise HTTPException(422, "start_at must not be after due_at")
+
+
+def _parse_dt(value: str, field: str) -> datetime:
+    try:
+        return aware(datetime.fromisoformat(value))
+    except (ValueError, TypeError):
+        raise HTTPException(422, f"{field} must be an ISO date/datetime")
+
+
 class ProjectIn(BaseModel):
-    name: str = Field(min_length=1, max_length=240)
+    name: str = Field(min_length=1, max_length=240, pattern=r"\S")
     description: str | None = Field(default=None, max_length=5000)
     status: str = "planned"
-    color: str = "#00B14F"
+    color: str = Field(default="#00B14F", pattern=COLOR_PATTERN)
+
+    _name = field_validator("name")(_strip_required)
     owner_user_id: str | None = None
     member_user_ids: list[str] = []
     contact_business_id: str | None = None
@@ -81,17 +134,18 @@ class ProjectIn(BaseModel):
     start_at: datetime | None = None
     due_at: datetime | None = None
     budget_minutes: int = Field(default=0, ge=0, le=10_000_000)
-    budget_amount_minor: int = Field(default=0, ge=0)
-    hourly_rate_minor: int = Field(default=0, ge=0)
-    cost_rate_minor: int = Field(default=0, ge=0)
-    currency: str = Field(default="EUR", min_length=3, max_length=3)
+    budget_amount_minor: int = Field(default=0, ge=0, le=MAX_MINOR)
+    hourly_rate_minor: int = Field(default=0, ge=0, le=MAX_MINOR)
+    cost_rate_minor: int = Field(default=0, ge=0, le=MAX_MINOR)
+    currency: str = Field(default="EUR", pattern=CURRENCY_PATTERN)
 
 
 class ProjectPatch(BaseModel):
-    name: str | None = Field(default=None, min_length=1, max_length=240)
+    name: str | None = Field(default=None, min_length=1, max_length=240, pattern=r"\S")
     description: str | None = Field(default=None, max_length=5000)
     status: str | None = None
-    color: str | None = None
+    color: str | None = Field(default=None, pattern=COLOR_PATTERN)
+    _name = field_validator("name")(_strip_required)
     owner_user_id: str | None = None
     member_user_ids: list[str] | None = None
     contact_business_id: str | None = None
@@ -101,46 +155,53 @@ class ProjectPatch(BaseModel):
     start_at: datetime | None = None
     due_at: datetime | None = None
     budget_minutes: int | None = Field(default=None, ge=0, le=10_000_000)
-    budget_amount_minor: int | None = Field(default=None, ge=0)
-    hourly_rate_minor: int | None = Field(default=None, ge=0)
-    cost_rate_minor: int | None = Field(default=None, ge=0)
-    currency: str | None = Field(default=None, min_length=3, max_length=3)
+    budget_amount_minor: int | None = Field(default=None, ge=0, le=MAX_MINOR)
+    hourly_rate_minor: int | None = Field(default=None, ge=0, le=MAX_MINOR)
+    cost_rate_minor: int | None = Field(default=None, ge=0, le=MAX_MINOR)
+    currency: str | None = Field(default=None, pattern=CURRENCY_PATTERN)
 
 
 class TemplateIn(BaseModel):
-    name: str = Field(min_length=1, max_length=200)
+    name: str = Field(min_length=1, max_length=200, pattern=r"\S")
+    _name = field_validator("name")(_strip_required)
     description: str | None = Field(default=None, max_length=2000)
     stages: list[dict] = []
     tasks: list[dict] = []
 
 
 class InstantiateIn(BaseModel):
-    name: str | None = Field(default=None, max_length=240)
+    name: str | None = Field(default=None, max_length=240, pattern=r"\S")
     contact_business_id: str | None = None
     company_id: str | None = None
     deal_id: str | None = None
     subscription_id: str | None = None
     owner_user_id: str | None = None
     start_at: datetime | None = None
+    # The UI always sent due_at; it was silently dropped (no such field).
+    due_at: datetime | None = None
+    _name = field_validator("name")(_strip_required)
 
 
 class FromDealIn(BaseModel):
     template_id: str | None = None
     template_key: str | None = None
-    name: str | None = Field(default=None, max_length=240)
+    name: str | None = Field(default=None, max_length=240, pattern=r"\S")
     owner_user_id: str | None = None
+    _name = field_validator("name")(_strip_required)
 
 
 class StageIn(BaseModel):
-    name: str = Field(min_length=1, max_length=160)
-    color: str = "#9CA3AF"
+    name: str = Field(min_length=1, max_length=160, pattern=r"\S")
+    color: str = Field(default="#9CA3AF", pattern=COLOR_PATTERN)
     is_done: bool = False
+    _name = field_validator("name")(_strip_required)
 
 
 class StagePatch(BaseModel):
-    name: str | None = Field(default=None, min_length=1, max_length=160)
-    color: str | None = None
+    name: str | None = Field(default=None, min_length=1, max_length=160, pattern=r"\S")
+    color: str | None = Field(default=None, pattern=COLOR_PATTERN)
     is_done: bool | None = None
+    _name = field_validator("name")(_strip_required)
 
 
 class ReorderIn(BaseModel):
@@ -148,7 +209,8 @@ class ReorderIn(BaseModel):
 
 
 class TaskIn(BaseModel):
-    title: str = Field(min_length=1, max_length=300)
+    title: str = Field(min_length=1, max_length=300, pattern=r"\S")
+    _title = field_validator("title")(_strip_required)
     description: str | None = Field(default=None, max_length=10000)
     project_id: str | None = None
     stage_id: str | None = None
@@ -169,7 +231,8 @@ class TaskIn(BaseModel):
 
 
 class TaskPatch(BaseModel):
-    title: str | None = Field(default=None, min_length=1, max_length=300)
+    title: str | None = Field(default=None, min_length=1, max_length=300, pattern=r"\S")
+    _title = field_validator("title")(_strip_required)
     description: str | None = Field(default=None, max_length=10000)
     project_id: str | None = None
     stage_id: str | None = None
@@ -195,12 +258,14 @@ class MoveTaskIn(BaseModel):
 
 
 class ChecklistIn(BaseModel):
-    title: str = Field(min_length=1, max_length=300)
+    title: str = Field(min_length=1, max_length=300, pattern=r"\S")
+    _title = field_validator("title")(_strip_required)
 
 
 class ChecklistPatch(BaseModel):
-    title: str | None = Field(default=None, min_length=1, max_length=300)
+    title: str | None = Field(default=None, min_length=1, max_length=300, pattern=r"\S")
     is_done: bool | None = None
+    _title = field_validator("title")(_strip_required)
 
 
 class DependencyIn(BaseModel):
@@ -208,7 +273,8 @@ class DependencyIn(BaseModel):
 
 
 class CommentIn(BaseModel):
-    body: str = Field(min_length=1, max_length=5000)
+    body: str = Field(min_length=1, max_length=5000, pattern=r"\S")
+    _body = field_validator("body")(_strip_required)
     mentioned_user_ids: list[str] = []
 
 
@@ -219,9 +285,9 @@ class TimeIn(BaseModel):
     started_at: datetime | None = None
     ended_at: datetime | None = None
     billable: bool = True
-    hourly_rate_minor: int | None = Field(default=None, ge=0)
-    cost_rate_minor: int | None = Field(default=None, ge=0)
-    currency: str | None = Field(default=None, min_length=3, max_length=3)
+    hourly_rate_minor: int | None = Field(default=None, ge=0, le=MAX_MINOR)
+    cost_rate_minor: int | None = Field(default=None, ge=0, le=MAX_MINOR)
+    currency: str | None = Field(default=None, pattern=CURRENCY_PATTERN)
     notes: str | None = Field(default=None, max_length=500)
 
 
@@ -333,9 +399,10 @@ def task_dict(db, t: Task, detail=False) -> dict:
         "title": t.title, "description": t.description, "status": t.status,
         "priority": t.priority, "start_at": iso(t.start_at), "due_at": iso(t.due_at),
         "estimate_minutes": t.estimate_minutes,
-        "labels": json.loads(t.labels or "[]"),
-        "custom_fields": json.loads(t.custom_fields or "{}"),
-        "recurring_rule": json.loads(t.recurring_rule) if t.recurring_rule else None,
+        "labels": [str(x) for x in _json_list(t.labels)],
+        "custom_fields": _json_dict(t.custom_fields),
+        "recurring_rule": (_json_dict(t.recurring_rule)
+                           if t.recurring_rule else None) or None,
         "sort_order": t.sort_order, "source": t.source,
         "assignees": [{"user_id": a.user_id, "name": user_name(db, a.user_id)}
                       for a in assignees],
@@ -366,7 +433,7 @@ def task_dict(db, t: Task, detail=False) -> dict:
         out["comments"] = [{
             "id": c.id, "author_user_id": c.author_user_id,
             "author_name": user_name(db, c.author_user_id), "body": c.body,
-            "mentioned_user_ids": json.loads(c.mentioned_user_ids or "[]"),
+            "mentioned_user_ids": [str(x) for x in _json_list(c.mentioned_user_ids)],
             "created_at": iso(c.created_at)}
             for c in db.query(TaskComment).filter_by(task_id=t.id)
             .order_by(TaskComment.created_at).all()]
@@ -394,8 +461,13 @@ def time_dict(db, e: TimeEntry) -> dict:
     running_seconds = None
     if not e.ended_at:
         running_seconds = max(0, int((now() - aware(e.started_at)).total_seconds()))
+    task = db.get(Task, e.task_id) if e.task_id else None
+    project = db.get(Project, e.project_id) if e.project_id else None
     return {"id": e.id, "business_id": e.business_id, "task_id": e.task_id,
-            "project_id": e.project_id, "user_id": e.user_id,
+            "task_title": task.title if task and not task.deleted_at else None,
+            "project_id": e.project_id,
+            "project_name": project.name if project else None,
+            "user_id": e.user_id,
             "user_name": user_name(db, e.user_id),
             "started_at": iso(e.started_at), "ended_at": iso(e.ended_at),
             "duration_seconds": e.duration_seconds if e.ended_at else running_seconds,
@@ -528,6 +600,78 @@ def project_detail(db, p: Project, role: str) -> dict:
     return out
 
 
+def _stop_running_timers(db, *, task_ids=(), project_id=None) -> int:
+    """Deleting a task/project must not leave a timer running on a record
+    that no longer exists (header pill kept counting, stop was confusing)."""
+    q = (db.query(TimeEntry).filter(TimeEntry.ended_at.is_(None),
+                                    TimeEntry.deleted_at.is_(None)))
+    if project_id:
+        q = q.filter((TimeEntry.project_id == project_id)
+                     | (TimeEntry.task_id.in_(list(task_ids) or [""])))
+    elif task_ids:
+        q = q.filter(TimeEntry.task_id.in_(list(task_ids)))
+    else:
+        return 0
+    stopped = 0
+    for entry in q.all():
+        entry.ended_at = now()
+        entry.duration_seconds = max(
+            1, int((entry.ended_at - aware(entry.started_at)).total_seconds()))
+        stopped += 1
+    return stopped
+
+
+def _task_descendants(db, task_id: str) -> list[Task]:
+    """All subtasks below a task (breadth-first, cycle-safe)."""
+    out, seen, frontier = [], {task_id}, [task_id]
+    while frontier:
+        children = (db.query(Task).filter(Task.parent_task_id.in_(frontier))
+                    .filter(Task.deleted_at.is_(None)).all())
+        frontier = []
+        for child in children:
+            if child.id not in seen:
+                seen.add(child.id)
+                out.append(child)
+                frontier.append(child.id)
+    return out
+
+
+def _apply_stage_completion(db, task, stage, actor_id):
+    """Moving a task into a Done stage completes it (spawning the next
+    recurring occurrence); moving it back out reopens it. One rule for
+    board drag, stage-delete moves and create-in-stage."""
+    spawned = None
+    if stage is not None and stage.is_done and task.status != "done":
+        task.status = "done"
+        task.completed_at = now()
+        task.completed_by_user_id = actor_id
+        spawned = spawn_recurring(db, task, actor_id=actor_id)
+    elif stage is not None and not stage.is_done and task.status == "done":
+        task.status = "open"
+        task.completed_at = None
+        task.completed_by_user_id = None
+    return spawned
+
+
+def _sync_stage_to_status(db, task):
+    """Status edited directly (drawer select / create with status=done):
+    keep the board column in agreement instead of a done task sitting
+    in To Do (or an open task sitting in Done)."""
+    if not task.project_id:
+        return
+    stages = (db.query(ProjectStage).filter_by(project_id=task.project_id)
+              .order_by(ProjectStage.sort_order).all())
+    current = next((s for s in stages if s.id == task.stage_id), None)
+    if task.status == "done" and not (current and current.is_done):
+        done_stage = next((s for s in stages if s.is_done), None)
+        if done_stage:
+            task.stage_id = done_stage.id
+    elif task.status != "done" and current and current.is_done:
+        open_stage = next((s for s in stages if not s.is_done), None)
+        if open_stage:
+            task.stage_id = open_stage.id
+
+
 # ---------------------------------------------------------------- templates
 @router.get(B + "/project-templates")
 def list_templates(business_id: str,
@@ -540,8 +684,10 @@ def list_templates(business_id: str,
             .order_by(ProjectTemplate.created_at).all())
     return [{"id": t.id, "business_id": t.business_id, "template_key": t.template_key,
              "name": t.name, "description": t.description,
-             "stages": json.loads(t.stages or "[]"),
-             "tasks": json.loads(t.tasks or "[]"), "source": t.source}
+             "stages": [x for x in _json_list(t.stages)
+                        if isinstance(x, dict)],
+             "tasks": [x for x in _json_list(t.tasks)
+                       if isinstance(x, dict)], "source": t.source}
             for t in rows]
 
 
@@ -549,13 +695,18 @@ def list_templates(business_id: str,
 def create_template(business_id: str, body: TemplateIn,
                     m: Membership = Depends(require_permission("projects.edit")),
                     user: User = Depends(current_user), db: Session = Depends(get_db)):
+    try:
+        stages, tasks = validate_template_payload(
+            body.stages or DEFAULT_STAGES, body.tasks)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc))
     key = re.sub(r"[^a-z0-9]+", "_", body.name.lower()).strip("_")[:70] or "template"
     if db.query(ProjectTemplate).filter_by(business_id=business_id, template_key=key).first():
         key = f"{key}_{uuid.uuid4().hex[:6]}"
     t = ProjectTemplate(business_id=business_id, template_key=key, name=body.name,
                         description=body.description,
-                        stages=json.dumps(body.stages or DEFAULT_STAGES),
-                        tasks=json.dumps(body.tasks), source="manual",
+                        stages=json.dumps(stages),
+                        tasks=json.dumps(tasks), source="manual",
                         created_by_user_id=user.id)
     db.add(t)
     db.commit()
@@ -576,6 +727,7 @@ def instantiate(business_id: str, template_id: str, body: InstantiateIn,
     if not template or template.deleted_at:
         raise HTTPException(404, "Project template not found")
     data = body.model_dump(exclude_none=True)
+    _check_date_order(body.start_at, body.due_at)
     check_links(db, business_id, data)
     check_member(db, business_id, body.owner_user_id)
     project = instantiate_template(db, business_id, template, actor_id=user.id, **data)
@@ -592,6 +744,8 @@ def list_projects(business_id: str, status: str | None = None,
                   contact_business_id: str | None = None,
                   m: Membership = Depends(require_permission("projects.view")),
                   db: Session = Depends(get_db)):
+    if status and status not in STATUSES:
+        raise HTTPException(422, f"status must be one of {sorted(STATUSES)}")
     q = (db.query(Project).filter_by(business_id=business_id)
          .filter(Project.deleted_at.is_(None)))
     if status:
@@ -621,10 +775,15 @@ def create_project(business_id: str, body: ProjectIn,
         raise HTTPException(422, f"status must be one of {sorted(STATUSES)}")
     data = body.model_dump()
     members = data.pop("member_user_ids")
+    _check_date_order(body.start_at, body.due_at)
     check_links(db, business_id, data)
     check_member(db, business_id, body.owner_user_id)
     for uid_ in members:
         check_member(db, business_id, uid_)
+    # "Owner: Me" in the UI sends no owner; the creator IS the owner.
+    # Previously owner_user_id stayed null and cards showed "No owner"
+    # even though the creator was added as the owner member.
+    data["owner_user_id"] = body.owner_user_id or user.id
     data["start_at"] = aware(data.get("start_at"))
     data["due_at"] = aware(data.get("due_at"))
     data["currency"] = data["currency"].upper()
@@ -707,6 +866,13 @@ def patch_project(business_id: str, project_id: str, body: ProjectPatch,
     project = get_project(db, business_id, project_id)
     data = body.model_dump(exclude_unset=True)
     members = data.pop("member_user_ids", None)
+    _reject_nulls(data, ("name", "status", "color", "currency",
+                         "budget_minutes", "budget_amount_minor",
+                         "hourly_rate_minor", "cost_rate_minor"))
+    if "member_user_ids" in body.model_fields_set and members is None:
+        raise HTTPException(422, "member_user_ids must not be null")
+    _check_date_order(data.get("start_at", project.start_at),
+                      data.get("due_at", project.due_at))
     if data.get("status") and data["status"] not in STATUSES:
         raise HTTPException(422, f"status must be one of {sorted(STATUSES)}")
     check_links(db, business_id, {k: v for k, v in data.items() if v})
@@ -720,6 +886,10 @@ def patch_project(business_id: str, project_id: str, body: ProjectPatch,
     if members is not None:
         for uid_ in members:
             check_member(db, business_id, uid_)
+        # The owner is always a member; an empty list used to orphan
+        # the project (no members at all, owner not among them).
+        if project.owner_user_id and project.owner_user_id not in members:
+            members = [project.owner_user_id, *members]
         db.query(ProjectMember).filter_by(project_id=project.id).delete()
         for uid_ in dict.fromkeys(members):
             db.add(ProjectMember(business_id=business_id, project_id=project.id,
@@ -735,11 +905,23 @@ def delete_project(business_id: str, project_id: str,
                    m: Membership = Depends(require_permission("projects.edit")),
                    user: User = Depends(current_user), db: Session = Depends(get_db)):
     project = get_project(db, business_id, project_id)
-    project.deleted_at = now()
+    # Cascade: its tasks used to survive as orphans in My Tasks / calendar
+    # / task lists, pointing at a deleted project. Soft-delete them too
+    # and stop any running timer on them.
+    tasks = (db.query(Task).filter_by(project_id=project.id)
+             .filter(Task.deleted_at.is_(None)).all())
+    stopped = _stop_running_timers(
+        db, task_ids=[t.id for t in tasks], project_id=project.id)
+    moment = now()
+    for task in tasks:
+        task.deleted_at = moment
+    project.deleted_at = moment
     project.status = "archived"
-    audit(db, business_id=business_id, actor_id=user.id, action="project.deleted", entity_type="project", entity_id=project.id)
+    audit(db, business_id=business_id, actor_id=user.id, action="project.deleted", entity_type="project", entity_id=project.id,
+          details={"deleted_tasks": len(tasks), "stopped_timers": stopped})
     db.commit()
-    return {"ok": True}
+    return {"ok": True, "deleted_tasks": len(tasks),
+            "stopped_timers": stopped}
 
 
 @router.get(B + "/projects/{project_id}/board")
@@ -752,12 +934,24 @@ def project_board(business_id: str, project_id: str,
     tasks = (db.query(Task).filter_by(project_id=project.id)
              .filter(Task.deleted_at.is_(None), Task.parent_task_id.is_(None))
              .order_by(Task.sort_order, Task.created_at).all())
+    # task_count includes subtasks: the stage manager's delete guard must
+    # match the backend, which refuses to delete a stage holding any task.
+    stage_counts: dict[str, int] = {}
+    for (sid,) in (db.query(Task.stage_id)
+                   .filter_by(project_id=project.id)
+                   .filter(Task.deleted_at.is_(None),
+                           Task.stage_id.isnot(None)).all()):
+        stage_counts[sid] = stage_counts.get(sid, 0) + 1
+    stage_ids = {s.id for s in stages}
     return {"project": project_detail(db, project, m.role),
             "stages": [{**{"id": s.id, "name": s.name, "color": s.color,
-                           "sort_order": s.sort_order, "is_done": s.is_done},
+                           "sort_order": s.sort_order, "is_done": s.is_done,
+                           "task_count": stage_counts.get(s.id, 0)},
                         "tasks": [task_dict(db, t) for t in tasks if t.stage_id == s.id]}
                        for s in stages],
-            "unassigned_tasks": [task_dict(db, t) for t in tasks if not t.stage_id]}
+            # A task whose stage vanished (legacy data) must still show.
+            "unassigned_tasks": [task_dict(db, t) for t in tasks
+                                 if t.stage_id not in stage_ids]}
 
 
 @router.get(B + "/projects/{project_id}/profitability")
@@ -783,10 +977,11 @@ def add_stage(business_id: str, project_id: str, body: StageIn,
               m: Membership = Depends(require_permission("projects.edit")),
               db: Session = Depends(get_db)):
     project = get_project(db, business_id, project_id)
-    count = db.query(ProjectStage).filter_by(project_id=project.id).count()
+    last = (db.query(ProjectStage).filter_by(project_id=project.id)
+            .order_by(ProjectStage.sort_order.desc()).first())
     stage = ProjectStage(business_id=business_id, project_id=project.id,
                          name=body.name, color=body.color, is_done=body.is_done,
-                         sort_order=count)
+                         sort_order=(last.sort_order + 1) if last else 0)
     db.add(stage)
     db.commit()
     return {"id": stage.id, "name": stage.name, "color": stage.color,
@@ -802,7 +997,9 @@ def patch_stage(business_id: str, project_id: str, stage_id: str, body: StagePat
         id=stage_id, project_id=project_id, business_id=business_id).first()
     if not stage:
         raise HTTPException(404, "Stage not found")
-    for field, value in body.model_dump(exclude_unset=True).items():
+    data = body.model_dump(exclude_unset=True)
+    _reject_nulls(data, ("name", "color", "is_done"))
+    for field, value in data.items():
         setattr(stage, field, value)
     db.commit()
     return {"id": stage.id, "name": stage.name, "color": stage.color,
@@ -816,7 +1013,8 @@ def reorder_stages(business_id: str, project_id: str, body: ReorderIn,
     get_project(db, business_id, project_id)
     stages = {s.id: s for s in db.query(ProjectStage)
               .filter_by(project_id=project_id, business_id=business_id).all()}
-    if set(body.stage_ids) != set(stages):
+    if len(body.stage_ids) != len(set(body.stage_ids)) \
+            or set(body.stage_ids) != set(stages):
         raise HTTPException(422, "stage_ids must contain every stage exactly once")
     for idx, sid in enumerate(body.stage_ids):
         stages[sid].sort_order = idx
@@ -828,12 +1026,15 @@ def reorder_stages(business_id: str, project_id: str, body: ReorderIn,
 def delete_stage(business_id: str, project_id: str, stage_id: str,
                  move_to_stage_id: str | None = None,
                  m: Membership = Depends(require_permission("projects.edit")),
+                 user: User = Depends(current_user),
                  db: Session = Depends(get_db)):
     get_project(db, business_id, project_id)
     stage = db.query(ProjectStage).filter_by(
         id=stage_id, project_id=project_id, business_id=business_id).first()
     if not stage:
         raise HTTPException(404, "Stage not found")
+    if db.query(ProjectStage).filter_by(project_id=project_id).count() <= 1:
+        raise HTTPException(422, "A project needs at least one stage")
     tasks = db.query(Task).filter_by(stage_id=stage_id) \
         .filter(Task.deleted_at.is_(None)).all()
     if tasks:
@@ -845,6 +1046,15 @@ def delete_stage(business_id: str, project_id: str, stage_id: str,
             raise HTTPException(422, "move_to_stage_id must be another stage of this project")
         for t in tasks:
             t.stage_id = target.id
+            # Same completion rule as dragging onto the board: the UI
+            # promised "moved into Done = completed" but this path
+            # left tasks open in the Done column.
+            _apply_stage_completion(db, t, target, user.id)
+    # Soft-deleted tasks still reference the stage; clear them so the
+    # hard stage delete cannot hit a foreign-key violation.
+    for t in db.query(Task).filter_by(stage_id=stage_id) \
+            .filter(Task.deleted_at.isnot(None)).all():
+        t.stage_id = None
     db.delete(stage)
     db.flush()
     remaining = (db.query(ProjectStage).filter_by(project_id=project_id)
@@ -857,7 +1067,9 @@ def delete_stage(business_id: str, project_id: str, stage_id: str,
 
 # -------------------------------------------------------------------- tasks
 def _validate_task_links(db, business_id, data):
+    """Validate links; returns the stage row (or None) for adoption."""
     check_links(db, business_id, data)
+    stage = None
     if data.get("stage_id"):
         stage = db.query(ProjectStage).filter_by(
             id=data["stage_id"], business_id=business_id).first()
@@ -872,6 +1084,7 @@ def _validate_task_links(db, business_id, data):
             raise HTTPException(422, "parent_task_id not found in this business")
     for uid_ in data.get("assignee_ids") or []:
         check_member(db, business_id, uid_)
+    return stage
 
 
 @router.get(B + "/tasks")
@@ -879,8 +1092,13 @@ def list_tasks(business_id: str, project_id: str | None = None,
                contact_business_id: str | None = None, deal_id: str | None = None,
                status: str | None = None, assignee_id: str | None = None,
                search: str | None = None, overdue: bool = False,
+               limit: int | None = None,
                m: Membership = Depends(require_permission("projects.view")),
                db: Session = Depends(get_db)):
+    if status and status not in TASK_STATUSES:
+        raise HTTPException(422, f"status must be one of {sorted(TASK_STATUSES)}")
+    if limit is not None and not 1 <= limit <= 1000:
+        raise HTTPException(422, "limit must be 1-1000")
     q = (db.query(Task).filter_by(business_id=business_id)
          .filter(Task.deleted_at.is_(None)))
     if project_id:
@@ -892,7 +1110,9 @@ def list_tasks(business_id: str, project_id: str | None = None,
     if status:
         q = q.filter_by(status=status)
     if search:
-        q = q.filter(Task.title.ilike(f"%{search}%"))
+        escaped = (search.replace("\\", "\\\\").replace("%", "\\%")
+                   .replace("_", "\\_"))
+        q = q.filter(Task.title.ilike(f"%{escaped}%", escape="\\"))
     rows = q.order_by(Task.due_at.is_(None), Task.due_at, Task.created_at).all()
     if assignee_id:
         ids = {a.task_id for a in db.query(TaskAssignee)
@@ -901,12 +1121,18 @@ def list_tasks(business_id: str, project_id: str | None = None,
     if overdue:
         rows = [t for t in rows if t.due_at and aware(t.due_at) < now()
                 and t.status in ("open", "in_progress")]
+    # The task picker always sent ?limit=200; it was silently ignored and
+    # every task in the business was serialized (N+1 each) on drawer open.
+    if limit is not None:
+        rows = rows[:limit]
     return [task_dict(db, t) for t in rows]
 
 
 @router.get("/api/v1/my-tasks")
 def my_tasks(status: str | None = None, user: User = Depends(current_user),
              db: Session = Depends(get_db)):
+    if status and status not in TASK_STATUSES:
+        raise HTTPException(422, f"status must be one of {sorted(TASK_STATUSES)}")
     memberships = db.query(Membership).filter_by(user_id=user.id).all()
     ids = [m.business_id for m in memberships if has_permission(m.role, "projects.view")]
     if not ids:
@@ -925,11 +1151,12 @@ def my_tasks(status: str | None = None, user: User = Depends(current_user),
 @router.get("/api/v1/tasks/calendar")
 def tasks_calendar(date_from: str, date_to: str,
                    user: User = Depends(current_user), db: Session = Depends(get_db)):
-    try:
-        start = aware(datetime.fromisoformat(date_from))
-        end = aware(datetime.fromisoformat(date_to))
-    except ValueError:
-        raise HTTPException(422, "date_from/date_to must be ISO dates")
+    start = _parse_dt(date_from, "date_from")
+    end = _parse_dt(date_to, "date_to")
+    if end <= start:
+        raise HTTPException(422, "date_to must be after date_from")
+    if (end - start).days > 366:
+        raise HTTPException(422, "calendar range must be at most 366 days")
     memberships = db.query(Membership).filter_by(user_id=user.id).all()
     ids = [m.business_id for m in memberships if has_permission(m.role, "projects.view")]
     if not ids:
@@ -947,11 +1174,19 @@ def create_task(business_id: str, body: TaskIn,
                 user: User = Depends(current_user), db: Session = Depends(get_db)):
     data = body.model_dump()
     validate_task_fields(data)
-    _validate_task_links(db, business_id, data)
+    _check_date_order(body.start_at, body.due_at)
+    stage = _validate_task_links(db, business_id, data)
+    if stage is not None and not data.get("project_id"):
+        # A stage implies its project; otherwise the task was standalone
+        # with a stage and invisible on that project's board.
+        data["project_id"] = stage.project_id
     task = create_task_record(db, business_id, actor_id=user.id, source="manual", **data)
     if task.status == "done":
         task.completed_at = now()
         task.completed_by_user_id = user.id
+        _sync_stage_to_status(db, task)
+    elif stage is not None and stage.is_done:
+        _apply_stage_completion(db, task, stage, user.id)
     audit(db, business_id=business_id, actor_id=user.id, action="task.created", entity_type="task", entity_id=task.id)
     db.commit()
     return task_dict(db, task, detail=True)
@@ -971,6 +1206,28 @@ def patch_task(business_id: str, task_id: str, body: TaskPatch,
     task = get_task(db, business_id, task_id)
     data = body.model_dump(exclude_unset=True)
     validate_task_fields(data)
+    _reject_nulls(data, ("title", "status", "priority", "estimate_minutes",
+                         "sort_order"))
+    if "assignee_ids" in body.model_fields_set \
+            and data.get("assignee_ids") is None:
+        raise HTTPException(422, "assignee_ids must not be null")
+    _check_date_order(data.get("start_at", task.start_at),
+                      data.get("due_at", task.due_at))
+    # Project/stage coherence: clearing the project clears its stage
+    # (was: standalone task still showing the old project's stage);
+    # moving to another project without a stage lands in its first
+    # stage (was: 422 because the merged old stage mismatched).
+    if "project_id" in data and data["project_id"] != task.project_id:
+        if data["project_id"] is None:
+            if data.get("stage_id"):
+                raise HTTPException(
+                    422, "stage_id requires a project_id")
+            data["stage_id"] = None
+        elif "stage_id" not in data:
+            first = (db.query(ProjectStage)
+                     .filter_by(project_id=data["project_id"])
+                     .order_by(ProjectStage.sort_order).first())
+            data["stage_id"] = first.id if first else None
     merged = {"project_id": data.get("project_id", task.project_id),
               "stage_id": data.get("stage_id", task.stage_id),
               "contact_business_id": data.get("contact_business_id",
@@ -1010,6 +1267,8 @@ def patch_task(business_id: str, task_id: str, body: TaskPatch,
     elif task.status != "done":
         task.completed_at = None
         task.completed_by_user_id = None
+    if "status" in data and "stage_id" not in body.model_fields_set:
+        _sync_stage_to_status(db, task)
     audit(db, business_id=business_id, actor_id=user.id, action="task.updated", entity_type="task", entity_id=task.id)
     db.commit()
     out = task_dict(db, task, detail=True)
@@ -1033,16 +1292,7 @@ def move_task(business_id: str, task_id: str, body: MoveTaskIn,
         task.project_id = stage.project_id
     if body.sort_order is not None:
         task.sort_order = body.sort_order
-    spawned = None
-    if stage.is_done and task.status != "done":
-        task.status = "done"
-        task.completed_at = now()
-        task.completed_by_user_id = user.id
-        spawned = spawn_recurring(db, task, actor_id=user.id)
-    elif not stage.is_done and task.status == "done":
-        task.status = "open"
-        task.completed_at = None
-        task.completed_by_user_id = None
+    spawned = _apply_stage_completion(db, task, stage, user.id)
     db.commit()
     out = task_dict(db, task, detail=True)
     out["recurring_spawned_task_id"] = spawned.id if spawned else None
@@ -1077,10 +1327,26 @@ def delete_task(business_id: str, task_id: str,
                 m: Membership = Depends(require_permission("projects.edit")),
                 user: User = Depends(current_user), db: Session = Depends(get_db)):
     task = get_task(db, business_id, task_id)
-    task.deleted_at = now()
-    audit(db, business_id=business_id, actor_id=user.id, action="task.deleted", entity_type="task", entity_id=task.id)
+    # Cascade to subtasks (they used to survive as orphans on the board),
+    # stop running timers on any of them, and drop dependency rows so
+    # other tasks are not "blocked by" a deleted task forever.
+    descendants = _task_descendants(db, task.id)
+    all_ids = [task.id] + [t.id for t in descendants]
+    stopped = _stop_running_timers(db, task_ids=all_ids)
+    db.query(TaskDependency).filter(
+        (TaskDependency.task_id.in_(all_ids))
+        | (TaskDependency.blocked_by_task_id.in_(all_ids))).delete(
+            synchronize_session=False)
+    moment = now()
+    task.deleted_at = moment
+    for child in descendants:
+        child.deleted_at = moment
+    audit(db, business_id=business_id, actor_id=user.id, action="task.deleted", entity_type="task", entity_id=task.id,
+          details={"deleted_subtasks": len(descendants),
+                   "stopped_timers": stopped})
     db.commit()
-    return {"ok": True}
+    return {"ok": True, "deleted_subtasks": len(descendants),
+            "stopped_timers": stopped}
 
 
 @router.post(B + "/tasks/{task_id}/subtasks", status_code=201)
@@ -1097,8 +1363,12 @@ def create_subtask(business_id: str, task_id: str, body: TaskIn,
                  "company_id": data.get("company_id") or parent.company_id,
                  "deal_id": data.get("deal_id") or parent.deal_id})
     validate_task_fields(data)
+    _check_date_order(body.start_at, body.due_at)
     _validate_task_links(db, business_id, data)
     task = create_task_record(db, business_id, actor_id=user.id, source="manual", **data)
+    if task.status == "done":
+        task.completed_at = now()
+        task.completed_by_user_id = user.id
     db.commit()
     return task_dict(db, task, detail=True)
 
@@ -1109,9 +1379,11 @@ def add_checklist(business_id: str, task_id: str, body: ChecklistIn,
                   m: Membership = Depends(require_permission("projects.edit")),
                   db: Session = Depends(get_db)):
     task = get_task(db, business_id, task_id)
-    count = db.query(TaskChecklistItem).filter_by(task_id=task.id).count()
+    last = (db.query(TaskChecklistItem).filter_by(task_id=task.id)
+            .order_by(TaskChecklistItem.sort_order.desc()).first())
     item = TaskChecklistItem(business_id=business_id, task_id=task.id,
-                             title=body.title, sort_order=count)
+                             title=body.title,
+                             sort_order=(last.sort_order + 1) if last else 0)
     db.add(item)
     db.commit()
     return {"id": item.id, "title": item.title, "is_done": item.is_done,
@@ -1128,7 +1400,9 @@ def patch_checklist(business_id: str, task_id: str, item_id: str,
         id=item_id, task_id=task_id, business_id=business_id).first()
     if not item:
         raise HTTPException(404, "Checklist item not found")
-    for field, value in body.model_dump(exclude_unset=True).items():
+    data = body.model_dump(exclude_unset=True)
+    _reject_nulls(data, ("title", "is_done"))
+    for field, value in data.items():
         setattr(item, field, value)
     db.commit()
     return {"id": item.id, "title": item.title, "is_done": item.is_done,
@@ -1255,6 +1529,24 @@ async def upload_attachment(business_id: str, task_id: str,
     if content_type not in ALLOWED_MIMES and not content_type.startswith(
             ALLOWED_MIME_PREFIXES):
         raise HTTPException(422, f"Content type {content_type} is not allowed")
+    # Store the canonical type for the extension, never the uploader's
+    # claim (a .txt uploaded as text/html was stored and served as HTML).
+    content_type = {
+        ".pdf": "application/pdf", ".png": "image/png",
+        ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif",
+        ".webp": "image/webp", ".txt": "text/plain", ".md": "text/markdown",
+        ".csv": "text/csv", ".doc": "application/msword",
+        ".docx": "application/vnd.openxmlformats-officedocument"
+                 ".wordprocessingml.document",
+        ".xls": "application/vnd.ms-excel",
+        ".xlsx": "application/vnd.openxmlformats-officedocument"
+                 ".spreadsheetml.sheet",
+        ".ppt": "application/vnd.ms-powerpoint",
+        ".pptx": "application/vnd.openxmlformats-officedocument"
+                 ".presentationml.presentation",
+        ".zip": "application/zip", ".mp3": "audio/mpeg",
+        ".mp4": "video/mp4",
+    }[ext]
     max_bytes = get_settings().upload_max_bytes
     data = await file.read(max_bytes + 1)
     if len(data) > max_bytes:
@@ -1329,6 +1621,11 @@ def _rates(db, business_id, task_id, project_id, body_rates=(None, None, None)):
     project = None
     if task_id:
         task = get_task(db, business_id, task_id)
+        if project_id and task.project_id and project_id != task.project_id:
+            # Time was booked to a different project than the task's,
+            # corrupting both projects' tracked time / profitability.
+            raise HTTPException(
+                422, "project_id does not match the task's project")
         project_id = project_id or task.project_id
     if project_id:
         project = get_project(db, business_id, project_id)
@@ -1349,6 +1646,9 @@ def create_time_entry(business_id: str, body: TimeIn,
     hourly, cost, currency, project_id = _rates(
         db, business_id, body.task_id, body.project_id,
         (body.hourly_rate_minor, body.cost_rate_minor, body.currency))
+    if body.minutes and body.started_at:
+        raise HTTPException(
+            422, "Provide either minutes or started_at + ended_at, not both")
     if body.minutes:
         ended = aware(body.ended_at) or now()
         started = ended - timedelta(minutes=body.minutes)
@@ -1358,8 +1658,14 @@ def create_time_entry(business_id: str, body: TimeIn,
         duration = int((ended - started).total_seconds())
         if duration <= 0:
             raise HTTPException(422, "ended_at must be after started_at")
+        if duration > 100_000 * 60:
+            raise HTTPException(422, "time entry must be at most 100000 minutes")
     else:
         raise HTTPException(422, "Provide minutes or started_at + ended_at")
+    if ended > now() + timedelta(minutes=5):
+        # Future-dated manual time (year 2999 was accepted) poisons
+        # tracked totals and profitability.
+        raise HTTPException(422, "ended_at must not be in the future")
     entry = TimeEntry(business_id=business_id, task_id=body.task_id,
                       project_id=project_id, user_id=user.id,
                       started_at=started, ended_at=ended,
@@ -1450,10 +1756,10 @@ def list_time_entries(business_id: str, project_id: str | None = None,
         q = q.filter_by(user_id=user_id)
     rows = q.order_by(TimeEntry.started_at.desc()).all()
     if date_from:
-        start = aware(datetime.fromisoformat(date_from))
+        start = _parse_dt(date_from, "date_from")
         rows = [e for e in rows if aware(e.started_at) >= start]
     if date_to:
-        end = aware(datetime.fromisoformat(date_to))
+        end = _parse_dt(date_to, "date_to")
         rows = [e for e in rows if aware(e.started_at) < end]
     return [time_dict(db, e) for e in rows]
 
@@ -1469,6 +1775,8 @@ def delete_time_entry(business_id: str, entry_id: str,
     if entry.user_id != user.id and not has_permission(m.role, "settings.edit") \
             and m.role not in ("owner", "admin", "manager"):
         raise HTTPException(403, "You can only delete your own time entries")
+    if entry.ended_at is None:
+        raise HTTPException(409, "Stop the timer before deleting its entry")
     entry.deleted_at = now()
     db.commit()
     return {"ok": True}
@@ -1483,10 +1791,10 @@ def timesheet(business_id: str, date_from: str | None = None,
             .filter(TimeEntry.deleted_at.is_(None),
                     TimeEntry.ended_at.isnot(None)).all())
     if date_from:
-        start = aware(datetime.fromisoformat(date_from))
+        start = _parse_dt(date_from, "date_from")
         rows = [e for e in rows if aware(e.started_at) >= start]
     if date_to:
-        end = aware(datetime.fromisoformat(date_to))
+        end = _parse_dt(date_to, "date_to")
         rows = [e for e in rows if aware(e.started_at) < end]
 
     def group(key_fn, label_fn):

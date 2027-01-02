@@ -113,14 +113,91 @@ def ensure_templates(db, business_id: str, actor_id: str | None = None):
     return out
 
 
+_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
+_PRIORITIES = {"low", "normal", "high", "urgent"}
+
+
+def _safe_int(value, default=0, lo=0, hi=1_000_000):
+    try:
+        return max(lo, min(hi, int(value)))
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_labels(value):
+    if isinstance(value, str):
+        value = [value]
+    if not isinstance(value, (list, tuple)):
+        return []
+    return [str(x)[:60] for x in value if str(x).strip()][:20]
+
+
+def validate_template_payload(stages, tasks) -> tuple[list[dict], list[dict]]:
+    """Validate/normalize a user-supplied template; ValueError -> 422.
+
+    Malformed templates used to be stored verbatim and then crashed
+    instantiate (500) or broke the board UI (labels as a string).
+    """
+    if not isinstance(stages, list) or len(stages) > 30:
+        raise ValueError("stages must be a list of at most 30 stages")
+    clean_stages = []
+    for s in stages:
+        if not isinstance(s, dict) or not str(s.get("name") or "").strip():
+            raise ValueError("each stage needs a name")
+        color = str(s.get("color") or "#9CA3AF")
+        if not _COLOR_RE.match(color):
+            raise ValueError(f"stage color must be #RRGGBB: {color}")
+        clean_stages.append({"name": str(s["name"]).strip()[:160],
+                             "color": color, "is_done": bool(s.get("is_done"))})
+    if not isinstance(tasks, list) or len(tasks) > 200:
+        raise ValueError("tasks must be a list of at most 200 tasks")
+    clean_tasks = []
+    for t in tasks:
+        if not isinstance(t, dict) or not str(t.get("title") or "").strip():
+            raise ValueError("each template task needs a title")
+        priority = t.get("priority") or "normal"
+        if priority not in _PRIORITIES:
+            raise ValueError(f"task priority must be one of {sorted(_PRIORITIES)}")
+        offset = t.get("due_offset_days")
+        if offset is not None and (not isinstance(offset, (int, float))
+                                   or isinstance(offset, bool)
+                                   or not 0 <= offset <= 3650):
+            raise ValueError("due_offset_days must be a number 0-3650")
+        estimate = t.get("estimate_minutes") or 0
+        if not isinstance(estimate, int) or isinstance(estimate, bool) \
+                or not 0 <= estimate <= 1_000_000:
+            raise ValueError("estimate_minutes must be an integer 0-1000000")
+        labels = t.get("labels") or []
+        if not isinstance(labels, list) or len(labels) > 20 \
+                or any(not isinstance(x, str) or len(x) > 60 for x in labels):
+            raise ValueError("labels: max 20 strings of 60 chars")
+        checklist = t.get("checklist") or []
+        if not isinstance(checklist, list) or len(checklist) > 100 \
+                or any(not isinstance(x, str) for x in checklist):
+            raise ValueError("checklist must be a list of strings")
+        clean_tasks.append({
+            "title": str(t["title"]).strip()[:300],
+            "stage": str(t["stage"])[:160] if t.get("stage") else None,
+            "description": (str(t["description"])[:10000]
+                            if t.get("description") else None),
+            "priority": priority, "due_offset_days": offset,
+            "estimate_minutes": estimate, "labels": labels,
+            "checklist": [x[:300] for x in checklist if x.strip()]})
+    return clean_stages, clean_tasks
+
+
 def create_stages(db, project: Project, stages: list[dict]):
     rows = []
-    for idx, s in enumerate(stages or DEFAULT_STAGES):
+    # Defensive: legacy/malformed template JSON must never 500 instantiate.
+    usable = [s for s in (stages or []) if isinstance(s, dict)] or DEFAULT_STAGES
+    for idx, s in enumerate(usable):
+        color = str(s.get("color") or "#9CA3AF")
         row = ProjectStage(
             business_id=project.business_id, project_id=project.id,
-            name=str(s.get("name") or f"Stage {idx + 1}")[:160],
-            color=str(s.get("color") or "#9CA3AF")[:7], sort_order=idx,
-            is_done=bool(s.get("is_done")))
+            name=str(s.get("name") or f"Stage {idx + 1}").strip()[:160]
+            or f"Stage {idx + 1}",
+            color=color if _COLOR_RE.match(color) else "#9CA3AF",
+            sort_order=idx, is_done=bool(s.get("is_done")))
         db.add(row)
         rows.append(row)
     db.flush()
@@ -156,12 +233,17 @@ def create_task_record(db, business_id: str, *, title: str, actor_id=None,
         business_id=business_id, project_id=project_id, stage_id=stage_id,
         parent_task_id=parent_task_id, contact_business_id=contact_business_id,
         company_id=company_id, deal_id=deal_id,
-        conversation_id=conversation_id, title=str(title)[:300],
-        description=description, status=status, priority=priority,
+        conversation_id=conversation_id,
+        title=str(title).strip()[:300] or "Task",
+        description=description,
+        status=status if status in ("open", "in_progress", "done", "cancelled")
+        else "open",
+        priority=priority if priority in _PRIORITIES else "normal",
         start_at=aware(start_at), due_at=aware(due_at),
-        estimate_minutes=int(estimate_minutes or 0),
-        labels=json.dumps(labels or []),
-        custom_fields=json.dumps(custom_fields or {}),
+        estimate_minutes=_safe_int(estimate_minutes),
+        labels=json.dumps(_safe_labels(labels)),
+        custom_fields=json.dumps(custom_fields if isinstance(custom_fields, dict)
+                                 else {}),
         recurring_rule=json.dumps(recurring_rule) if recurring_rule else None,
         sort_order=sort_order, source=source, created_by_user_id=actor_id)
     db.add(task)
@@ -184,7 +266,7 @@ def instantiate_template(db, business_id: str, template: ProjectTemplate, *,
                          name: str | None = None, actor_id=None,
                          contact_business_id=None, company_id=None,
                          deal_id=None, subscription_id=None,
-                         owner_user_id=None, start_at=None,
+                         owner_user_id=None, start_at=None, due_at=None,
                          source="template") -> Project:
     start = aware(start_at) or now()
     project = Project(
@@ -192,20 +274,37 @@ def instantiate_template(db, business_id: str, template: ProjectTemplate, *,
         company_id=company_id, deal_id=deal_id,
         subscription_id=subscription_id, template_id=template.id,
         owner_user_id=owner_user_id or actor_id,
-        name=(name or template.name)[:240], description=template.description,
-        status="active", start_at=start, source=source,
+        name=(str(name).strip() if name else template.name)[:240],
+        description=template.description,
+        status="active", start_at=start, due_at=aware(due_at), source=source,
         created_by_user_id=actor_id)
     db.add(project)
     db.flush()
-    stages = create_stages(db, project, json.loads(template.stages or "[]"))
+    try:
+        template_stages = json.loads(template.stages or "[]")
+    except (ValueError, TypeError):
+        template_stages = []
+    stages = create_stages(db, project,
+                           template_stages if isinstance(template_stages, list)
+                           else [])
     by_name = {s.name: s for s in stages}
     if project.owner_user_id:
         db.add(ProjectMember(business_id=business_id, project_id=project.id,
                              user_id=project.owner_user_id, role="owner"))
-    for idx, t in enumerate(json.loads(template.tasks or "[]")):
+    try:
+        template_tasks = json.loads(template.tasks or "[]")
+    except (ValueError, TypeError):
+        template_tasks = []
+    if not isinstance(template_tasks, list):
+        template_tasks = []
+    for idx, t in enumerate(template_tasks):
+        if not isinstance(t, dict):
+            continue  # legacy malformed row: skip, never 500 the instantiate
         stage = by_name.get(t.get("stage")) or (stages[0] if stages else None)
-        due = start + timedelta(days=float(t.get("due_offset_days") or 0)) \
-            if t.get("due_offset_days") is not None else None
+        offset = t.get("due_offset_days")
+        due = None
+        if isinstance(offset, (int, float)) and not isinstance(offset, bool):
+            due = start + timedelta(days=max(0, min(3650, offset)))
         task = create_task_record(
             db, business_id, title=t.get("title") or "Task", actor_id=actor_id,
             project_id=project.id, stage_id=stage.id if stage else None,
@@ -216,9 +315,13 @@ def instantiate_template(db, business_id: str, template: ProjectTemplate, *,
             labels=t.get("labels") or [],
             assignee_ids=[project.owner_user_id] if project.owner_user_id else [],
             source=source, sort_order=idx)
-        for c_idx, item in enumerate(t.get("checklist") or []):
-            db.add(TaskChecklistItem(business_id=business_id, task_id=task.id,
-                                     title=str(item)[:300], sort_order=c_idx))
+        checklist = t.get("checklist")
+        for c_idx, item in enumerate(checklist if isinstance(checklist, list)
+                                     else []):
+            if str(item).strip():
+                db.add(TaskChecklistItem(business_id=business_id, task_id=task.id,
+                                         title=str(item).strip()[:300],
+                                         sort_order=c_idx))
     if deal_id:
         from .models import Deal
         deal = db.get(Deal, deal_id)
@@ -230,7 +333,7 @@ def instantiate_template(db, business_id: str, template: ProjectTemplate, *,
 
 def next_recurrence(base: datetime, rule: dict) -> datetime:
     freq = rule.get("freq")
-    interval = max(1, int(rule.get("interval") or 1))
+    interval = _safe_int(rule.get("interval") or 1, default=1, lo=1, hi=52)
     base = aware(base)
     if freq == "daily":
         return base + timedelta(days=interval)
@@ -249,9 +352,23 @@ def spawn_recurring(db, task: Task, actor_id=None) -> Task | None:
     """On completion of a recurring task, create the next occurrence once."""
     if not task.recurring_rule:
         return None
-    rule = json.loads(task.recurring_rule)
+    try:
+        rule = json.loads(task.recurring_rule)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(rule, dict) or rule.get("freq") not in (
+            "daily", "weekly", "monthly"):
+        return None
     base = aware(task.due_at) or now()
     due = next_recurrence(base, rule)
+    # Completing long after the due date must not spawn an already-overdue
+    # occurrence (and then another, forever): skip missed slots to the
+    # first future one.
+    moment = now()
+    for _ in range(10000):
+        if due > moment:
+            break
+        due = next_recurrence(due, rule)
     # Idempotent: same recurrence parent + due date already spawned.
     parent_id = task.recurrence_parent_id or task.id
     existing = (db.query(Task).filter_by(business_id=task.business_id,

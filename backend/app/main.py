@@ -8,7 +8,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from .config import get_settings, validate_settings
 from .routers import (admin_logs, ai, analytics, auth, automations, businesses,
                       contacts, deals, email, email_connections, email_design, finance,
-                      inbox, mcp, projects, productivity, public_api)
+                      inbox, mcp, projects, productivity, public_api, smart_links)
 from .system_log_service import log_system_event, log_warning
 
 settings = get_settings()
@@ -129,9 +129,25 @@ async def unhandled_error(request: Request, exc: Exception):
                         status_code=500,
                         headers={"X-Request-ID": getattr(request.state, "request_id", "")})
 
+def _json_safe(value):
+    """Recursively make a pydantic error detail JSON-serializable.
+    Field validators that raise ValueError land in ctx as the exception
+    object itself (ctx={'error': ValueError(...)}), which crashed this
+    handler with a 500 instead of returning the 422. Non-serializable
+    values become their str()."""
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, dict):
+        return {str(k): _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v) for v in value]
+    return str(value)
+
 @app.exception_handler(RequestValidationError)
 async def validation_error(request: Request, exc: RequestValidationError):
-    return JSONResponse({"error": {"code": "validation_error", "message": "Invalid input", "details": exc.errors()}}, status_code=422)
+    details = [{**err, "ctx": _json_safe(err["ctx"])} if "ctx" in err
+               else err for err in exc.errors()]
+    return JSONResponse({"error": {"code": "validation_error", "message": "Invalid input", "details": _json_safe(details)}}, status_code=422)
 
 @app.get("/health")
 def health(): return {"status": "ok", "service": "agency-crm-backend", "phase": "0-14"}
@@ -173,3 +189,4 @@ app.include_router(ai.router)
 app.include_router(productivity.router)
 app.include_router(public_api.router)
 app.include_router(mcp.router)
+app.include_router(smart_links.router)
