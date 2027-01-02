@@ -1,13 +1,20 @@
-"""MCP P0 endpoints.
+"""MCP endpoints (P0 foundation + P7 resources/prompts/hardening).
 
 - POST /mcp                 Streamable HTTP JSON-RPC (initialize,
-                            tools/list, tools/call, ping), stateless.
+                            tools/list, tools/call, resources/list,
+                            resources/templates/list, resources/read,
+                            prompts/list, prompts/get, ping), stateless.
                             Auth: per-business API key (mcp / crm:* scopes)
                             or user bearer JWT. OAuth-ready: 401 carries
                             WWW-Authenticate pointing at
                             /.well-known/oauth-protected-resource
                             (authorization server not built yet).
-- /api/v1/mcp/settings|tools|usage   owner/admin control plane (7).
+                            Request bodies are capped (413), malformed
+                            JSON-RPC gets structured errors, never a
+                            500 with details.
+- /api/v1/mcp/settings|tools|usage   owner/admin control plane (7);
+                            tools payload also lists resources/prompts
+                            (toggle keys resource:<slug>/prompt:<name>).
 - /api/v1/businesses/{id}/chat[...]  in-CRM chatbot (ai.use), same
                             registry as external MCP.
 """
@@ -19,7 +26,7 @@ from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
-from .. import ai_service, chat_service
+from .. import ai_service, chat_service, mcp_resources
 from ..api_service import MCP_PERMISSIONS, authenticate_api_key, extract_api_key
 from ..audit import audit
 from ..chat_service import ChatError
@@ -39,7 +46,10 @@ from ..security import decode_access_token
 
 router = APIRouter(tags=["mcp"])
 PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
-SERVER_INFO = {"name": "agency-crm-mcp", "version": "0.1.0"}
+SERVER_INFO = {"name": "agency-crm-mcp", "version": "1.0.0"}
+# P7 hardening: hard request-body cap. The largest legitimate call is
+# a ledger import (5 MB file -> ~6.7 MB base64 + JSON overhead).
+MAX_MCP_BODY_BYTES = 10 * 1024 * 1024
 
 
 def _error_response(code, message, status, details=None):
@@ -53,7 +63,14 @@ def _authenticate(db, request):
     """API key (bound business) or user bearer JWT. Returns Caller or None."""
     if extract_api_key(request):
         key = authenticate_api_key(db, request, scope="")
-        return api_key_caller(db, key)
+        caller = api_key_caller(db, key)
+        # Commit the key usage/last-used update now (P7 load
+        # hardening): otherwise its write lock (SQLite) / row lock
+        # (Postgres) is held for the whole tool execution and
+        # concurrent calls with the same key serialize or fail with
+        # "database is locked".
+        db.commit()
+        return caller
     auth = request.headers.get("authorization", "")
     if auth.lower().startswith("bearer "):
         uid = decode_access_token(auth[7:].strip())
@@ -83,7 +100,44 @@ def oauth_protected_resource(request: Request):
 
 
 @router.post("/mcp")
-async def mcp_endpoint(request: Request, db: Session = Depends(get_db)):
+async def mcp_endpoint(request: Request):
+    """Async shell only: cap + read the body, then run the blocking
+    DB dispatch in the threadpool (P7 load hardening - an async
+    endpoint doing sync SQLAlchemy serializes every client on the
+    event loop and resets connections under concurrency)."""
+    declared = request.headers.get("content-length")
+    if declared and declared.isdigit() \
+            and int(declared) > MAX_MCP_BODY_BYTES:
+        return _rpc_error(
+            None, -32000, "Request body too large", status=413,
+            data={"code": "validation_failed",
+                  "max_bytes": MAX_MCP_BODY_BYTES})
+    raw = await request.body()
+    if len(raw) > MAX_MCP_BODY_BYTES:
+        return _rpc_error(
+            None, -32000, "Request body too large", status=413,
+            data={"code": "validation_failed",
+                  "max_bytes": MAX_MCP_BODY_BYTES})
+    from types import SimpleNamespace
+    from starlette.concurrency import run_in_threadpool
+    shim = SimpleNamespace(
+        headers={k.lower(): v for k, v in request.headers.items()},
+        client=request.client)
+    return await run_in_threadpool(
+        _mcp_dispatch, shim, raw,
+        getattr(request.state, "request_id", None))
+
+
+def _mcp_dispatch(request, raw, request_id):
+    from ..db import SessionLocal
+    db = SessionLocal()
+    try:
+        return _mcp_dispatch_inner(db, request, raw, request_id)
+    finally:
+        db.close()
+
+
+def _mcp_dispatch_inner(db, request, raw, request_id):
     try:
         caller = _authenticate(db, request)
     except HTTPException as exc:
@@ -106,7 +160,7 @@ async def mcp_endpoint(request: Request, db: Session = Depends(get_db)):
                      'Bearer resource_metadata='
                      '"/.well-known/oauth-protected-resource"'})
     try:
-        payload = await request.json()
+        payload = json.loads(raw) if raw else None
     except Exception:
         db.rollback()
         return _rpc_error(None, -32700, "Parse error", status=400)
@@ -116,17 +170,28 @@ async def mcp_endpoint(request: Request, db: Session = Depends(get_db)):
     rpc_id = payload.get("id")
     method = payload.get("method")
     params = payload.get("params") or {}
+    if not isinstance(method, str) or not method \
+            or not isinstance(params, dict) \
+            or not (rpc_id is None or isinstance(rpc_id, (str, int))
+                    and not isinstance(rpc_id, bool)):
+        db.rollback()
+        return _rpc_error(
+            rpc_id if isinstance(rpc_id, (str, int)) else None,
+            -32600, "Invalid Request", status=400)
     if rpc_id is None:  # notification, e.g. notifications/initialized
         db.commit()
         return Response(status_code=202)
-    request_id = getattr(request.state, "request_id", None)
     try:
         if method == "initialize":
             requested = params.get("protocolVersion")
             version = requested if requested in PROTOCOL_VERSIONS \
                 else PROTOCOL_VERSIONS[1]
             result = {"protocolVersion": version,
-                      "capabilities": {"tools": {"listChanged": False}},
+                      "capabilities": {
+                          "tools": {"listChanged": False},
+                          "resources": {"subscribe": False,
+                                        "listChanged": False},
+                          "prompts": {"listChanged": False}},
                       "serverInfo": SERVER_INFO}
             db.commit()
             return JSONResponse(
@@ -141,8 +206,11 @@ async def mcp_endpoint(request: Request, db: Session = Depends(get_db)):
             return {"jsonrpc": "2.0", "id": rpc_id,
                     "result": {"tools": tools}}
         if method == "tools/call":
-            name = params.get("name") or ""
+            name = params.get("name")
             arguments = params.get("arguments") or {}
+            if not isinstance(name, str) or not name:
+                raise ToolError("validation_failed",
+                                "name must be a string", status=422)
             if not isinstance(arguments, dict):
                 raise ToolError("validation_failed",
                                 "arguments must be an object", status=422)
@@ -153,12 +221,53 @@ async def mcp_endpoint(request: Request, db: Session = Depends(get_db)):
                 "content": [{"type": "text",
                              "text": json.dumps(result, default=str)}],
                 "structuredContent": result, "isError": False}}
+        if method == "resources/list":
+            resources = mcp_resources.list_resources(db, caller)
+            db.commit()
+            return {"jsonrpc": "2.0", "id": rpc_id,
+                    "result": {"resources": resources}}
+        if method == "resources/templates/list":
+            templates = mcp_resources.list_resource_templates(db, caller)
+            db.commit()
+            return {"jsonrpc": "2.0", "id": rpc_id,
+                    "result": {"resourceTemplates": templates}}
+        if method == "resources/read":
+            result = mcp_resources.read_resource(
+                db, caller, params.get("uri"), request_id=request_id)
+            db.commit()
+            return {"jsonrpc": "2.0", "id": rpc_id, "result": result}
+        if method == "prompts/list":
+            prompts = mcp_resources.list_prompts(db, caller)
+            db.commit()
+            return {"jsonrpc": "2.0", "id": rpc_id,
+                    "result": {"prompts": prompts}}
+        if method == "prompts/get":
+            result = mcp_resources.get_prompt(
+                db, caller, params.get("name"),
+                params.get("arguments") or {}, request_id=request_id)
+            db.commit()
+            return {"jsonrpc": "2.0", "id": rpc_id, "result": result}
         db.rollback()
         return _rpc_error(rpc_id, -32601, f"Method not found: {method}")
     except ToolError as exc:
         db.commit()  # persist usage/audit row for the rejection
         return _rpc_error(rpc_id, -32000, exc.message, status=exc.status,
                           data={"code": exc.code, **exc.details})
+    except Exception:
+        # Never leak internals (P7 fuzzing): generic error, details
+        # only in server logs via the app's system-log capture.
+        db.rollback()
+        return _rpc_error(rpc_id, -32603, "Internal error", status=500,
+                          data={"code": "internal_error"})
+
+
+@router.get("/mcp")
+def mcp_get_not_supported():
+    """Stateless server: no SSE stream to open (Streamable HTTP GET
+    is optional; clients must use POST)."""
+    return _rpc_error(None, -32601,
+                      "GET not supported; use POST /mcp", status=405,
+                      data={"code": "validation_failed"})
 
 
 # ------------------------------------------------------------- admin plane
@@ -353,11 +462,48 @@ def list_tools_admin(business_id: str | None = None,
             "setting": _setting_dict(group_row),
             "business_setting": _setting_dict(group_business_row),
             "tools": tools})
+    def _extra(definition, kind, toggle_name, label, uri_template=None,
+               arguments=None):
+        stat = stats.get(toggle_name, {})
+        item = {
+            "name": label, "toggle_name": toggle_name, "kind": kind,
+            "group": definition.group, "scope": definition.scope,
+            "description": definition.description,
+            "default_enabled": definition.default_enabled,
+            "setting": _setting_dict(
+                by_key.get(("global", "tool", toggle_name))),
+            "business_setting": _setting_dict(
+                by_key.get(("business", "tool", toggle_name))),
+            "effective_enabled": mcp_resources._enabled(
+                db, definition, business_id),
+            "effective_enabled_external": bool(
+                channel_enabled(db, "mcp_external", business_id,
+                                settings)
+                and mcp_resources._enabled(db, definition,
+                                           business_id)),
+            "last_used_at": stat["last_used_at"].isoformat()
+            if stat.get("last_used_at") else None,
+            "calls_30d": stat.get("calls_30d", 0),
+            "calls_total": stat.get("calls_total", 0)}
+        if uri_template:
+            item["uri_template"] = uri_template
+        if arguments is not None:
+            item["arguments"] = arguments
+        return item
+
     payload = {"business_id": business_id,
                "master_enabled": settings.enabled,
                "external_enabled": settings.external_enabled,
                "chatbot_enabled": settings.chatbot_enabled,
-               "groups": groups}
+               "groups": groups,
+               "resources": [
+                   _extra(d, "resource", d.name, d.slug,
+                          uri_template=d.uri_template)
+                   for d in mcp_resources.all_resources()],
+               "prompts": [
+                   _extra(d, "prompt", d.toggle_name, d.name,
+                          arguments=d.arguments)
+                   for d in mcp_resources.all_prompts()]}
     db.commit()
     return payload
 
@@ -376,7 +522,10 @@ def _patch_tool(body: ToolPatchIn, user, db):
             "validation_failed",
             "Provide exactly one of tool_name or group.", 422)
     tool = get_tool(body.tool_name) if body.tool_name else None
-    if body.tool_name and tool is None:
+    # P7: resource:/prompt: toggle keys share this endpoint/table.
+    extra = mcp_resources.get_toggle_definition(body.tool_name) \
+        if body.tool_name and tool is None else None
+    if body.tool_name and tool is None and extra is None:
         return _error_response("not_found",
                                f"Unknown tool: {body.tool_name}", 404)
     if body.group and body.group not in GROUP_LABELS:
@@ -398,6 +547,12 @@ def _patch_tool(body: ToolPatchIn, user, db):
                 f"{tool.name} cannot go below its tier floor "
                 f"'{tool.tier_floor}'.", 422,
                 {"tier_floor": tool.tier_floor})
+        if extra is not None and body.approval_tier != "auto":
+            return _error_response(
+                "validation_failed",
+                "Resources/prompts are read-only templates; their "
+                "approval tier is always auto (the tools they expand "
+                "to keep their own tiers).", 422)
     enabled = body.enabled if "enabled" in body.model_fields_set else ...
     tier = body.approval_tier \
         if "approval_tier" in body.model_fields_set else ...
@@ -420,6 +575,9 @@ def _patch_tool(body: ToolPatchIn, user, db):
             db, tool, body.business_id)
         result["effective_approval_tier"] = effective_tier(
             db, tool, body.business_id)
+    if extra is not None:
+        result["effective_enabled"] = mcp_resources._enabled(
+            db, extra, body.business_id)
     return result
 
 
@@ -514,6 +672,9 @@ def usage(days: int = Query(default=30, ge=1, le=365),
             args = {}
         recent.append({
             "id": log.id, "source": log.source, "tool": log.tool_name,
+            "kind": ("resource" if log.tool_name.startswith("resource:")
+                     else "prompt"
+                     if log.tool_name.startswith("prompt:") else "tool"),
             "group": log.group_name, "business_id": log.business_id,
             "business_name": business_names.get(log.business_id),
             "user_id": log.user_id,
@@ -537,8 +698,14 @@ def usage(days: int = Query(default=30, ge=1, le=365),
                    "p95_latency_ms": _percentile(latencies, 95),
                    "last_used_at": aware(logs[0].created_at).isoformat()
                    if logs else None},
-        "by_tool": aggregate(lambda log: log.tool_name,
-                             lambda key: {"tool": key}),
+        "by_tool": aggregate(
+            lambda log: log.tool_name,
+            lambda key: {"tool": key,
+                         "kind": ("resource"
+                                  if key.startswith("resource:")
+                                  else "prompt"
+                                  if key.startswith("prompt:")
+                                  else "tool")}),
         "by_user": aggregate(lambda log: log.user_id,
                              lambda key: {"user_id": key,
                                           "user_name": user_names.get(key)}),

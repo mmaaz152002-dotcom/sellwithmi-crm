@@ -1834,6 +1834,21 @@ def _mcp_settings_payload(ctx, args):
             "effective_enabled": tool_enabled(ctx.db, tool, target),
             "effective_approval_tier": effective_tier(
                 ctx.db, tool, target)})
+    from . import mcp_resources
+    resources = [{
+        "name": d.slug, "toggle_name": d.name, "group": d.group,
+        "scope": d.scope, "uri_template": d.uri_template,
+        "default_enabled": d.default_enabled,
+        "effective_enabled": mcp_resources._enabled(ctx.db, d, target)}
+        for d in mcp_resources.all_resources()
+        if not group_filter or d.group == group_filter]
+    prompts = [{
+        "name": d.name, "toggle_name": d.toggle_name,
+        "group": d.group, "scope": d.scope,
+        "default_enabled": d.default_enabled,
+        "effective_enabled": mcp_resources._enabled(ctx.db, d, target)}
+        for d in mcp_resources.all_prompts()
+        if not group_filter or d.group == group_filter]
     return {"enabled": settings.enabled,
             "external_enabled": settings.external_enabled,
             "chatbot_enabled": settings.chatbot_enabled,
@@ -1841,7 +1856,8 @@ def _mcp_settings_payload(ctx, args):
             "businesses": businesses,
             "groups": [{"group": name, "label": label}
                        for name, label in GROUP_LABELS.items()],
-            "tools": tools, "tool_count": len(tools)}
+            "tools": tools, "tool_count": len(tools),
+            "resources": resources, "prompts": prompts}
 
 
 def _mcp_plan(ctx, args):
@@ -1894,6 +1910,12 @@ def _mcp_plan(ctx, args):
     if action == "set_tool":
         tool_name = _str(args, "tool_name", 120, required=True)
         tool = get_tool(tool_name)
+        if tool is None:
+            # P7: resource:<slug> / prompt:<name> toggle keys.
+            from . import mcp_resources
+            extra = mcp_resources.get_toggle_definition(tool_name)
+            if extra is not None:
+                tool = mcp_resources.toggle_view(extra)
         if tool is None:
             raise _not_found("Tool")
         plan["tool"] = tool

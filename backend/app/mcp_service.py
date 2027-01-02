@@ -10,7 +10,7 @@ tool-level enable: enabling their group alone never exposes them.
 Approval tiers resolve the same way and are clamped to the tool's
 tier_floor; the admin API rejects below-floor values outright.
 """
-import hashlib, hmac, json, re, secrets, time
+import hashlib, hmac, json, re, secrets, threading, time
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -31,6 +31,7 @@ SOURCES = ("mcp_external", "chatbot")
 RATE_LIMITS = {"read": 120, "write": 30, "bulk": 2, "send": 5}  # per caller/min
 CONFIRM_TTL_SECONDS = 600
 _rate_hits: dict[str, deque] = defaultdict(deque)
+_rate_lock = threading.Lock()
 
 
 def now():
@@ -76,16 +77,48 @@ class Caller:
 
 # --------------------------------------------------------------- settings
 def get_mcp_settings(db: Session) -> McpSettings:
+    cache = db.info.get("mcp_settings_cache")
+    if cache is not None and cache["settings"] is not None:
+        return cache["settings"]
     row = db.query(McpSettings).filter_by(singleton_key="global").first()
     if not row:
         row = McpSettings(singleton_key="global")
         db.add(row); db.flush()
+    if cache is not None:
+        cache["settings"] = row
     return row
 
 
 def get_business_settings(db: Session, business_id: str):
+    cache = db.info.get("mcp_settings_cache")
+    if cache is not None:
+        return cache["business"].get(business_id)
     return db.query(McpBusinessSettings).filter_by(
         business_id=business_id).first()
+
+
+from contextlib import contextmanager
+
+
+@contextmanager
+def settings_cache(db: Session):
+    """Request-scoped preload of MCP settings/toggle rows (P7 load
+    hardening): listing 118 tools otherwise runs ~3 settings queries
+    per tool. Scoped to one listing call and always cleared, so a
+    toggle change still takes effect on the very next request."""
+    if "mcp_settings_cache" in db.info:
+        yield
+        return
+    db.info["mcp_settings_cache"] = {
+        "settings": None,
+        "business": {row.business_id: row for row in
+                     db.query(McpBusinessSettings).all()},
+        "tool_rows": db.query(McpToolSetting).all(),
+    }
+    try:
+        yield
+    finally:
+        db.info.pop("mcp_settings_cache", None)
 
 
 def channel_enabled(db, source, business_id=None, settings=None) -> bool:
@@ -109,9 +142,15 @@ def channel_enabled(db, source, business_id=None, settings=None) -> bool:
 def _setting_rows(db, tool: ToolDef, business_id=None) -> dict:
     """Explicit rows keyed business_tool/business_group/global_tool/
     global_group (only rows that exist)."""
-    rows = db.query(McpToolSetting).filter(
-        (McpToolSetting.tool_name == tool.name)
-        | (McpToolSetting.group_name == tool.group)).all()
+    cache = db.info.get("mcp_settings_cache")
+    if cache is not None:
+        rows = [row for row in cache["tool_rows"]
+                if row.tool_name == tool.name
+                or row.group_name == tool.group]
+    else:
+        rows = db.query(McpToolSetting).filter(
+            (McpToolSetting.tool_name == tool.name)
+            | (McpToolSetting.group_name == tool.group)).all()
     out = {}
     for row in rows:
         if row.business_id and row.business_id != business_id:
@@ -226,24 +265,37 @@ def make_confirmation_token(caller: Caller, tool: ToolDef, args: dict,
     return f"{encoded}.{_confirm_signature(payload)}"
 
 
-def verify_confirmation_token(token, caller: Caller, tool: ToolDef,
-                              args: dict, business_id) -> bool:
+def parse_confirmation_token(token, caller: Caller, tool: ToolDef,
+                             args: dict, business_id) -> dict | None:
+    """Verified token body, or None (tampered/expired/mismatched).
+    Tokens are bound to credential + tool + business + payload hash
+    and expire in 10 minutes; execute_tool additionally consumes the
+    nonce so a token cannot be replayed after a successful execution
+    (P7 hardening)."""
     import base64
     try:
         encoded, signature = str(token).rsplit(".", 1)
         payload = base64.urlsafe_b64decode(encoded.encode()).decode()
         if not hmac.compare_digest(signature, _confirm_signature(payload)):
-            return False
+            return None
         body = json.loads(payload)
     except Exception:
-        return False
+        return None
     args_hash = hashlib.sha256(json.dumps(
         args, sort_keys=True, default=str).encode()).hexdigest()
-    return (body.get("tool") == tool.name
+    if (body.get("tool") == tool.name
             and body.get("business_id") == business_id
             and body.get("caller") == caller.rate_key
             and body.get("args_hash") == args_hash
-            and body.get("exp", 0) >= int(now().timestamp()))
+            and body.get("exp", 0) >= int(now().timestamp())):
+        return body
+    return None
+
+
+def verify_confirmation_token(token, caller: Caller, tool: ToolDef,
+                              args: dict, business_id) -> bool:
+    return parse_confirmation_token(
+        token, caller, tool, args, business_id) is not None
 
 
 # ------------------------------------------------------------------ callers
@@ -347,10 +399,12 @@ def can_satisfy_tier(db, caller: Caller, tool: ToolDef,
 def visible_tools(db, caller: Caller) -> list[ToolDef]:
     """Listed = caller could call it AND admin left it enabled."""
     out = []
-    for tool in all_tools():
-        authorized = authorized_businesses(db, caller, tool)
-        if authorized and can_satisfy_tier(db, caller, tool, authorized):
-            out.append(tool)
+    with settings_cache(db):
+        for tool in all_tools():
+            authorized = authorized_businesses(db, caller, tool)
+            if authorized and can_satisfy_tier(db, caller, tool,
+                                              authorized):
+                out.append(tool)
     return out
 
 
@@ -364,15 +418,23 @@ def _rate_check(caller: Caller, tool: ToolDef, args=None,
     else:
         rate_class = tool.rate_class_for(args)
         limit = tool.rate_limit_per_minute or RATE_LIMITS[rate_class]
-    hits = _rate_hits[f"{caller.rate_key}:{rate_class}"]
-    cutoff = time.monotonic() - 60
-    while hits and hits[0] < cutoff:
-        hits.popleft()
-    if len(hits) >= limit:
-        raise ToolError("rate_limited",
-                        "Tool rate limit reached; try again shortly.",
-                        status=429, details={"retry_after_seconds": 60})
-    hits.append(time.monotonic())
+    key = f"{caller.rate_key}:{rate_class}"
+    with _rate_lock:
+        hits = _rate_hits[key]
+        cutoff = time.monotonic() - 60
+        while hits and hits[0] < cutoff:
+            hits.popleft()
+        if len(hits) >= limit:
+            raise ToolError("rate_limited",
+                            "Tool rate limit reached; try again shortly.",
+                            status=429,
+                            details={"retry_after_seconds": 60})
+        hits.append(time.monotonic())
+        # Bound memory: drop other credentials' fully-expired buckets.
+        if len(_rate_hits) > 4096:
+            for stale in [k for k, v in _rate_hits.items()
+                          if k != key and (not v or v[-1] < cutoff)]:
+                del _rate_hits[stale]
 
 
 def _log_call(db, caller, tool_name, group_name, business_id, success,
@@ -615,13 +677,14 @@ def execute_tool(db, caller: Caller, tool_name: str, args: dict | None,
                 result = {**result, "idempotent_replay": True}
                 log(True, None, clean)
                 return result
+        token_body = None
+        if caller.source != "chatbot" and args.get("confirmation_token"):
+            token_body = parse_confirmation_token(
+                args["confirmation_token"], caller, tool, clean,
+                business_id)
         will_preview = dry_run or (
             TIER_RANK[tier] >= TIER_RANK["confirm"] and not confirmed
-            and (caller.source == "chatbot"
-                 or not args.get("confirmation_token")
-                 or not verify_confirmation_token(
-                     args["confirmation_token"], caller, tool, clean,
-                     business_id)))
+            and (caller.source == "chatbot" or token_body is None))
         _rate_check(caller, tool, clean, preview=will_preview)
         if dry_run:
             preview = _run_preview(db, tool, ctx, clean, authorized)
@@ -630,10 +693,7 @@ def execute_tool(db, caller: Caller, tool_name: str, args: dict | None,
             log(True, None, clean)
             return result
         if TIER_RANK[tier] >= TIER_RANK["confirm"] and not confirmed:
-            token = args.get("confirmation_token")
-            if caller.source == "chatbot" or not token or \
-                    not verify_confirmation_token(
-                        token, caller, tool, clean, business_id):
+            if caller.source == "chatbot" or token_body is None:
                 # Validate + exact preview before asking to confirm;
                 # an invalid payload fails here, never after confirm.
                 preview = _run_preview(db, tool, ctx, clean, authorized)
@@ -653,6 +713,35 @@ def execute_tool(db, caller: Caller, tool_name: str, args: dict | None,
                 return result
         try:
             with db.begin_nested():
+                if token_body is not None and not confirmed \
+                        and TIER_RANK[tier] >= TIER_RANK["confirm"]:
+                    # Single-use confirmation (P7 hardening): consume
+                    # the nonce in the execution savepoint. A replay
+                    # (or concurrent duplicate) hits the unique
+                    # constraint instead of re-executing; a handler
+                    # failure rolls the consumption back with it, so
+                    # the human can retry after fixing the cause.
+                    # Stored in the idempotency table under a reserved
+                    # tool name - no schema change.
+                    from sqlalchemy.exc import IntegrityError
+                    nonce_hash = hashlib.sha256(
+                        str(token_body.get("nonce", "")).encode()
+                    ).hexdigest()
+                    db.add(McpIdempotencyRecord(
+                        business_id=business_id,
+                        credential_key=caller.rate_key,
+                        tool_name=f"__confirm__:{tool.name}",
+                        idempotency_key=nonce_hash,
+                        request_hash=_idem_hash(clean, business_id),
+                        response_body="{}"))
+                    try:
+                        db.flush()
+                    except IntegrityError:
+                        raise ToolError(
+                            "confirmation_expired",
+                            "This confirmation was already used. "
+                            "Request a fresh preview and confirm again.",
+                            status=409)
                 if idempotency_key and tool.is_write_mode(clean):
                     # Placeholder first: a concurrent duplicate hits the
                     # unique constraint instead of double-executing;
