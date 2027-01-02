@@ -120,7 +120,7 @@ def test_funnel_cohort_conversion_lost_and_avg_days():
     assert r.status_code == 200, r.text
     stages = {s["stage_name"]: s for s in r.json()["stages"]}
     new = stages["New Lead"]
-    assert new["entered_in_period"] == 5 and new["current_count"] == 2
+    assert new["entered_in_period"] == 5 and new["current_count"] == 1  # C only; E exited lost in place
     # A,B,D entered Contacted; E exited from New; C stayed -> 3/5 = 60%
     assert new["converted_to_next"] == 3
     assert new["conversion_to_next_percent"] == 60.0
@@ -141,21 +141,23 @@ def test_funnel_cohort_conversion_lost_and_avg_days():
     assert trial["mrr_minor"] == 4000           # A
     assert stages["Won"]["current_count"] == 1
     assert stages["Won"]["conversion_to_next_percent"] is None
-    assert stages["Lost"]["current_count"] == 1  # B (E exited without moving)
-    assert stages["Lost"]["conversion_to_next_percent"] is None
+    # Funnel ends at Won: no Lost segment in stages at all.
+    assert "Lost" not in stages
+    assert [s["stage_name"] for s in r.json()["stages"]][-1] == "Won"
     assert r.json()["totals"]["exited_lost_in_period"] == 2
     # Lost is a separate counter, not a funnel segment: current lost,
     # period exits, closed-outcome rate (2 lost / (1 won + 2 lost)),
-    # current lost value (B: 5000 MRR + 9900 one-time), top reasons.
+    # current lost covers B (in Lost stage) + E (exit-only, still in
+    # New Lead): 7000 MRR + 19800 one-time. Top reasons below.
     lost = r.json()["lost_summary"]
-    assert lost["stage_name"] == "Lost" and lost["current_count"] == 1
+    assert lost["stage_name"] == "Lost" and lost["current_count"] == 2
     assert lost["lost_in_period"] == 2 and lost["won_entered_in_period"] == 1
     assert lost["lost_rate_percent"] == 66.7
-    assert lost["mrr_minor"] == 5000 and lost["one_time_minor"] == 9900
+    assert lost["mrr_minor"] == 7000 and lost["one_time_minor"] == 19800
     assert {x["reason_name"]: x["count"] for x in lost["top_reasons"]} == {
         "Price": 1, "Timing": 1}
     # Funnel totals exclude the lost stage (2 New + 1 Trial + 1 Won).
-    assert r.json()["totals"]["current_deals"] == 4
+    assert r.json()["totals"]["current_deals"] == 3
     # date range filtering: a past window sees no entries
     past = client.get(f"/api/v1/businesses/{kh()}/analytics/funnel"
                       f"?pipeline_id={setup()['pipe']['id']}"

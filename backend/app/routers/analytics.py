@@ -574,7 +574,11 @@ def funnel_data(db, business_id, pipeline_id, start, end):
 
     rows = []
     for idx, stage in enumerate(stages):
-        current = deals_by_stage.get(stage.id, [])
+        # A deal exited as lost without moving into a Lost stage (direct
+        # /exit, or a pipeline with no Lost stage) must not inflate the
+        # snapshot count of the stage it still sits in.
+        current = [d for d in deals_by_stage.get(stage.id, [])
+                   if stage.is_lost or d.status != "lost"]
         entered_ids = entered_period.get(stage.id, set())
         # Funnel ends at Won: lost stages are never a conversion target.
         next_stage = next((s for s in stages[idx + 1:] if not s.is_lost), None) \
@@ -624,12 +628,17 @@ def funnel_data(db, business_id, pipeline_id, start, end):
     lost_in_period = sum(r["exited_lost"] for r in rows)
     won_entered = sum(r["entered_in_period"] for r in rows if r["is_won"])
     closed = won_entered + lost_in_period
+    # Lost counter covers every lost deal in the pipeline, including
+    # exit-only lost deals still sitting in an open stage.
+    lost_deals = [d for d in deals
+                  if d.deleted_at is None and d.status == "lost"]
     lost_values: dict[str, dict] = defaultdict(
         lambda: {"mrr_minor": 0, "one_time_minor": 0})
-    for r in lost_rows:
-        for currency, vals in r["values_by_currency"].items():
-            lost_values[currency]["mrr_minor"] += vals["mrr_minor"]
-            lost_values[currency]["one_time_minor"] += vals["one_time_minor"]
+    for deal in lost_deals:
+        totals = line_totals(items_by_deal.get(deal.id, []))
+        lost_values[deal.currency]["mrr_minor"] += totals["mrr_minor"]
+        lost_values[deal.currency]["one_time_minor"] += (
+            totals["one_time_minor"] + totals["setup_fee_minor"])
     lost_primary = primary_currency(set(lost_values))
     reason_counts: dict[str, int] = defaultdict(int)
     for e in period_exits:
@@ -637,7 +646,7 @@ def funnel_data(db, business_id, pipeline_id, start, end):
     lost_summary = {
         "stage_ids": [r["stage_id"] for r in lost_rows],
         "stage_name": lost_rows[0]["stage_name"] if lost_rows else None,
-        "current_count": sum(r["current_count"] for r in lost_rows),
+        "current_count": len(lost_deals),
         "lost_in_period": lost_in_period,
         "won_entered_in_period": won_entered,
         "lost_rate_percent": round(lost_in_period * 100 / closed, 1) if closed else None,
@@ -653,12 +662,18 @@ def funnel_data(db, business_id, pipeline_id, start, end):
                         for name, count in sorted(
                             reason_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:3]],
     }
-    funnel_rows = [r for r in rows if not r["is_lost"]]
+    funnel_rows = []
+    for r in rows:
+        if r["is_lost"]:
+            continue
+        funnel_rows.append(r)
+        if r["is_won"]:
+            break  # funnel ends at Won
     return {
         "business_id": business_id, "business_name": business_name(db, business_id),
         "pipeline_id": pipeline.id, "pipeline_name": pipeline.name,
         "period": {"start": iso(start), "end": iso(end)},
-        "stages": rows,
+        "stages": funnel_rows,
         "lost_summary": lost_summary,
         "totals": {
             "current_deals": sum(r["current_count"] for r in funnel_rows),

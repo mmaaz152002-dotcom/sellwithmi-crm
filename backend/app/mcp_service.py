@@ -83,8 +83,17 @@ def get_mcp_settings(db: Session) -> McpSettings:
         return cache["settings"]
     row = db.query(McpSettings).filter_by(singleton_key="global").first()
     if not row:
-        row = McpSettings(singleton_key="global")
-        db.add(row); db.flush()
+        # Parallel first requests (Settings tab fires settings+tools+
+        # usage together) can race the lazy singleton insert; the loser
+        # must re-read the winner's row, not 500 on the unique key.
+        from sqlalchemy.exc import IntegrityError
+        try:
+            with db.begin_nested():
+                row = McpSettings(singleton_key="global")
+                db.add(row); db.flush()
+        except IntegrityError:
+            row = db.query(McpSettings).filter_by(
+                singleton_key="global").first()
     if cache is not None:
         cache["settings"] = row
     return row
@@ -711,7 +720,7 @@ def execute_tool(db, caller: Caller, tool_name: str, args: dict | None,
                     "expires_in_seconds": CONFIRM_TTL_SECONDS}
                 if generated_idempotency_key:
                     result["idempotency_key"] = generated_idempotency_key
-                log(False, "confirmation_required", clean)
+                log(True, "confirmation_required", clean)  # preview, not error
                 return result
         try:
             with db.begin_nested():
@@ -779,7 +788,7 @@ def execute_tool(db, caller: Caller, tool_name: str, args: dict | None,
         log(True, None, clean)
         return annotate_money(result)
     except PendingConfirmation:
-        log(False, "confirmation_required", args)
+        log(True, "confirmation_required", args)  # preview, not error
         raise
     except ToolError as exc:
         log(False, exc.code, args)

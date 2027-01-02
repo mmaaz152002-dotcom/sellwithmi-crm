@@ -696,9 +696,12 @@ function CampaignWizard({ businessId, initial, accounts, lists, tags, segments,
       {step > 0 && <button className="btn-ghost text-sm"
         onClick={() => setStep(step - 1)}>Back</button>}
       <button className="btn-ghost text-sm" onClick={onClose}>Cancel</button>
-      {step < 2 && <button className="btn-primary text-sm"
-        disabled={!name.trim()} onClick={() => setStep(step + 1)}>
-        Continue to {steps[step + 1]}</button>}
+      {step < 2 && <>
+        {!name.trim() && <span className="text-xs text-[#666] self-center">
+          Name the campaign to continue</span>}
+        <button className="btn-primary text-sm"
+          disabled={!name.trim()} onClick={() => setStep(step + 1)}>
+          Continue to {steps[step + 1]}</button></>}
       {step === 2 && <button className="btn-primary text-sm"
         disabled={!name.trim()} onClick={goReview}>Continue to Review</button>}
       {step === 3 && <button className="btn-primary text-sm flex items-center gap-1"

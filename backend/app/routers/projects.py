@@ -1417,6 +1417,23 @@ def current_timer(business_id: str,
     return time_dict(db, entry) if entry else None
 
 
+@router.get("/api/v1/time-entries/timer/current")
+def current_timer_global(user: User = Depends(current_user),
+                         db: Session = Depends(get_db)):
+    """The header timer pill polls this across businesses; it must
+    answer 200 {"timer": null} when nothing runs, not 404."""
+    member_business_ids = [m.business_id for m in db.query(Membership)
+                           .filter_by(user_id=user.id).all()]
+    entry = (db.query(TimeEntry)
+             .filter(TimeEntry.business_id.in_(member_business_ids),
+                     TimeEntry.user_id == user.id,
+                     TimeEntry.ended_at.is_(None))
+             .filter(TimeEntry.deleted_at.is_(None))
+             .order_by(TimeEntry.started_at.desc()).first()) \
+        if member_business_ids else None
+    return {"timer": time_dict(db, entry) if entry else None}
+
+
 @router.get(B + "/time-entries")
 def list_time_entries(business_id: str, project_id: str | None = None,
                       task_id: str | None = None, user_id: str | None = None,

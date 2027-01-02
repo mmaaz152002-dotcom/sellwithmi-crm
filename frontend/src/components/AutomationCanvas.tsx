@@ -854,7 +854,14 @@ const NUMERIC_FIELDS = new Set(["lead_score", "deal_value_minor", "mrr_minor",
 function ConditionRows({ value, onChange, pickers, depth = 0 }: {
   value: Conditions; onChange: (c: Conditions) => void;
   pickers: Pickers; depth?: number }) {
-  const rows = value.conditions || [];
+  // Backend accepts legacy aliases (lifecycle, tags, stage_name…);
+  // show them under their canonical field instead of "unknown field".
+  const FIELD_ALIASES: Record<string, string> = {
+    lifecycle: "lifecycle_stage", tags: "tag", lists: "list",
+    stage_name: "deal_stage", product: "product_owned",
+    classification: "reply_classification" };
+  const rows = (value.conditions || []).map((r) =>
+    FIELD_ALIASES[r.field] ? { ...r, field: FIELD_ALIASES[r.field] } : r);
   const groups = value.groups || [];
   const customFields = pickers.customFields.data;
   const setRows = (next: typeof rows) => onChange({ ...value, conditions: next });

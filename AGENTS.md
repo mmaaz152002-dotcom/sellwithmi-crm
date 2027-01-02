@@ -128,6 +128,30 @@ Contact/Company → Deal (sales Kanban, product line items with prices)
 
 ## Current status
 
+- QA sweep live click-through (2027-01-02): every route in All +
+  specific business, Settings LLM/MCP/Email wizard/Logs/API keys,
+  Assistant chat (fake OpenRouter), automation canvas + all node
+  panels incl. Send-custom-email drag-resize (860->1060px, persisted),
+  Finance Sheet keyboard edit+Save, campaign wizard incl. paced plan,
+  contacts bulk bar, inbox add-to-pipeline, funnel Won/Lost, nav
+  transitions (shell persists), external MCP client (initialize,
+  103 tools, read, confirm-tier delete, disabled-tool rejection).
+  Bugs fixed: (1) Settings->MCP first load 500 — parallel requests
+  raced lazy singleton insert (MCP + AI settings now savepoint/re-read);
+  (2) OpenRouter httpx inherited proxy env, malformed NO_PROXY broke
+  all AI calls — trust_env=False; (3) funnel API returned Lost stage
+  and exit-only lost deals inflated snapshot counts while Lost counter
+  missed them — stages end at Won, lost counter covers all lost deals;
+  (4) header timer pill polled a non-existent global endpoint (404
+  every 30s) — GET /api/v1/time-entries/timer/current returns
+  {"timer": null|entry}; (5) MCP usage counted confirmation previews
+  as errors — previews log success with error_code=
+  confirmation_required; (6) automation condition legacy aliases
+  (lifecycle etc.) showed "unknown field" — normalized in builder;
+  (7) campaign Continue disabled with no hint when name empty — hint
+  added. Regression tests: backend/tests/test_qa_sweep.py + funnel/
+  chatbot assertions updated.
+
 - Navigation white-flash fix + transitions (2027-01-02, frontend
   only): root cause was the top-level Suspense in main.tsx wrapping
   the whole Shell, so a lazy route chunk unmounted sidebar/header

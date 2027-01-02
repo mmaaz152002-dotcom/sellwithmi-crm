@@ -115,16 +115,28 @@ def is_configured() -> bool:
 def get_ai_settings(db: Session, business_id: str) -> AiBusinessSettings:
     row = db.query(AiBusinessSettings).filter_by(business_id=business_id).first()
     if not row:
-        row = AiBusinessSettings(business_id=business_id)
-        db.add(row); db.flush()
+        from sqlalchemy.exc import IntegrityError
+        try:
+            with db.begin_nested():
+                row = AiBusinessSettings(business_id=business_id)
+                db.add(row); db.flush()
+        except IntegrityError:
+            row = db.query(AiBusinessSettings).filter_by(
+                business_id=business_id).first()
     return row
 
 
 def get_global_settings(db: Session) -> AiGlobalSettings:
     row = db.query(AiGlobalSettings).filter_by(singleton_key="global").first()
     if not row:
-        row = AiGlobalSettings(singleton_key="global")
-        db.add(row); db.flush()
+        from sqlalchemy.exc import IntegrityError
+        try:
+            with db.begin_nested():
+                row = AiGlobalSettings(singleton_key="global")
+                db.add(row); db.flush()
+        except IntegrityError:
+            row = db.query(AiGlobalSettings).filter_by(
+                singleton_key="global").first()
     return row
 
 
@@ -307,7 +319,7 @@ def _check_limits(db, business_id, user_id):
 
 def _default_transport(payload, headers, timeout):
     cfg = get_settings()
-    with httpx.Client(timeout=timeout) as client:
+    with httpx.Client(timeout=timeout, trust_env=False) as client:
         resp = client.post(f"{cfg.openrouter_base_url.rstrip('/')}/chat/completions",
                            json=payload, headers=headers)
         resp.raise_for_status()
@@ -316,7 +328,7 @@ def _default_transport(payload, headers, timeout):
 
 def _default_get_transport(path, headers, timeout):
     cfg = get_settings()
-    with httpx.Client(timeout=timeout) as client:
+    with httpx.Client(timeout=timeout, trust_env=False) as client:
         resp = client.get(f"{cfg.openrouter_base_url.rstrip('/')}{path}",
                           headers=headers)
         resp.raise_for_status()

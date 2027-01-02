@@ -212,7 +212,7 @@ def test_confirm_pause_resume_and_reject():
         db = SessionLocal()
         before = db.query(McpCallLog).filter_by(
             source="chatbot", tool_name="crm_health",
-            success=True).count()
+            success=True, error_code=None).count()
         db.close()
         r = s["sales_client"].post(
             f"/api/v1/businesses/{s['a']}/chat/confirm",
@@ -225,7 +225,7 @@ def test_confirm_pause_resume_and_reject():
         db = SessionLocal()
         after = db.query(McpCallLog).filter_by(
             source="chatbot", tool_name="crm_health",
-            success=True).count()
+            success=True, error_code=None).count()
         db.close()
         assert after == before + 1
         # Reject path: nothing executes.
@@ -240,7 +240,7 @@ def test_confirm_pause_resume_and_reject():
         db = SessionLocal()
         final = db.query(McpCallLog).filter_by(
             source="chatbot", tool_name="crm_health",
-            success=True).count()
+            success=True, error_code=None).count()
         db.close()
         assert final == after
     finally:
